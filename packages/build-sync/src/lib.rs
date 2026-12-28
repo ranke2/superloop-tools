@@ -13,8 +13,11 @@ pub mod identity;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -108,7 +111,10 @@ fn publish(
     };
 
     let identity_changed = !record_identity_matches(&record_path, identity)?;
-    if should_rewrite_record(change, record_missing) || identity_changed {
+    if should_rewrite_record(change, record_missing)
+        || identity_changed
+        || !record_names_digest(&record_path, &built)
+    {
         // Query both versions before publishing either file, so a failed query leaves both alone.
         let cargo_version = version(
             args.cargo,
@@ -248,6 +254,23 @@ fn record_identity_matches(path: &Path, identity: &identity::Identity) -> Result
         .all(|(key, value)| record.get(key) == Some(value)))
 }
 
+/// Unix replaces a record whatever its mode or its readers, so identity alone decides a rewrite.
+#[cfg(unix)]
+const fn record_names_digest(_path: &Path, _output: &[u8]) -> bool {
+    true
+}
+
+/// Windows refuses to replace a record that another process holds open, after the output is
+/// already published. The recorded digest exposes that record to the next run; one that cannot
+/// be read or decoded names no digest.
+#[cfg(windows)]
+fn record_names_digest(path: &Path, output: &[u8]) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|record| record["sha256"] == digest(output))
+}
+
 fn run_cargo(args: &SyncArgs<'_>) -> Result<(PathBuf, u64), String> {
     let started = Instant::now();
     let mut child = Command::new(args.cargo)
@@ -321,7 +344,91 @@ fn read_existing(path: &Path) -> Result<Option<(Vec<u8>, u32)>, String> {
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(|error| format!("read output: {error}"))?;
-    Ok(Some((bytes, metadata.permissions().mode() & 0o7777)))
+    Ok(Some((bytes, mode_of(&metadata))))
+}
+
+/// Unix records the published mode in the file's permission bits.
+#[cfg(unix)]
+fn mode_of(metadata: &fs::Metadata) -> u32 {
+    metadata.permissions().mode() & 0o7777
+}
+
+/// Windows stores no permission bits and decides executability by file name. The owner write
+/// bit is the one part of a mode it measures: the read-only attribute reports it as cleared.
+#[cfg(windows)]
+fn mode_of(metadata: &fs::Metadata) -> u32 {
+    if metadata.permissions().readonly() {
+        0o555
+    } else {
+        0o755
+    }
+}
+
+/// Unix applies every permission bit of the mode.
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+/// Windows applies the owner write bit through the read-only attribute and leaves the file's
+/// modification time alone. The other bits have no counterpart; access follows the directory.
+#[cfg(windows)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(mode & 0o200 == 0);
+    fs::set_permissions(path, permissions)
+}
+
+/// Unix renames the staged file over its destination, whatever the destination's mode.
+#[cfg(unix)]
+fn replace(staged: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    staged.persist(path).map(drop).map_err(|error| error.error)
+}
+
+/// Windows refuses to rename over a read-only file, so the attribute is cleared first and set
+/// again when the replacement fails. A destination that is running or held open still refuses.
+#[cfg(windows)]
+fn replace(staged: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    let read_only = fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.permissions().readonly());
+    if read_only {
+        set_mode(path, 0o644)?;
+    }
+    let result = staged
+        .persist(path)
+        .map(drop)
+        .map_err(|error| with_next_step(error.error, path));
+    if let Err(error) = &result
+        && read_only
+        && let Err(restore) = set_mode(path, 0o444)
+    {
+        return Err(std::io::Error::other(format!(
+            "{error}; restore read-only attribute: {restore}"
+        )));
+    }
+    result
+}
+
+/// Tell what to do about a destination that Windows does not replace. It answers for a running
+/// program, a file held open and a missing right alike, so the advice depends on what is found.
+#[cfg(windows)]
+fn with_next_step(error: std::io::Error, path: &Path) -> std::io::Error {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    if !matches!(
+        error.raw_os_error(),
+        Some(ACCESS_DENIED | SHARING_VIOLATION)
+    ) {
+        return error;
+    }
+    std::io::Error::new(
+        error.kind(),
+        format!(
+            "{error}; if {} runs or is open in another program, end that program and repeat the \
+             command",
+            path.display()
+        ),
+    )
 }
 
 fn decide(existing: Option<(&[u8], u32)>, built: &[u8]) -> Change {
@@ -353,19 +460,12 @@ fn copy_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .as_file()
         .sync_all()
         .map_err(|error| format!("flush output: {error}"))?;
-    staged
-        .as_file()
-        .set_permissions(Permissions::from_mode(0o755))
-        .map_err(|error| format!("set output mode: {error}"))?;
-    staged
-        .persist(path)
-        .map_err(|error| format!("publish output: {}", error.error))?;
-    Ok(())
+    set_mode(staged.path(), 0o755).map_err(|error| format!("set output mode: {error}"))?;
+    replace(staged, path).map_err(|error| format!("publish output: {error}"))
 }
 
 fn repair_mode(path: &Path) -> Result<(), String> {
-    fs::set_permissions(path, Permissions::from_mode(0o755))
-        .map_err(|error| format!("repair output mode: {error}"))
+    set_mode(path, 0o755).map_err(|error| format!("repair output mode: {error}"))
 }
 
 fn record_path(output: &Path) -> PathBuf {
@@ -394,14 +494,8 @@ fn write_record(path: &Path, record: &BuildRecord<'_>) -> Result<(), String> {
         .as_file()
         .sync_all()
         .map_err(|error| format!("flush build record: {error}"))?;
-    staged
-        .as_file()
-        .set_permissions(Permissions::from_mode(0o644))
-        .map_err(|error| format!("set build record mode: {error}"))?;
-    staged
-        .persist(path)
-        .map_err(|error| format!("publish build record: {}", error.error))?;
-    Ok(())
+    set_mode(staged.path(), 0o644).map_err(|error| format!("set build record mode: {error}"))?;
+    replace(staged, path).map_err(|error| format!("publish build record: {error}"))
 }
 
 fn version(
@@ -497,5 +591,123 @@ pub fn probe(stamp: &Path) -> bool {
         .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == 0)
 }
 
+/// Unix path text is already the spelling used by ledger rows.
+#[cfg(unix)]
+pub(crate) fn slashed(text: &str) -> String {
+    text.to_owned()
+}
+
+/// Windows accepts both separators; ledger rows use the forward slash.
+#[cfg(windows)]
+pub(crate) fn slashed(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
+/// Unix canonicalization returns the spelling that Cargo and Meson report.
+#[cfg(unix)]
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+}
+
+/// Windows canonicalization returns a verbatim path, while Cargo and Meson report the drive or
+/// share form. The shorter form is used only when it resolves to the same verbatim path.
+#[cfg(windows)]
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    let verbatim = path.canonicalize()?;
+    let mut components = verbatim.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(verbatim);
+    };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            root
+        }
+        _ => return Ok(verbatim),
+    };
+    plain.push(components.as_path());
+    let plain = PathBuf::from(plain);
+    if plain
+        .canonicalize()
+        .is_ok_and(|resolved| resolved == verbatim)
+    {
+        Ok(plain)
+    } else {
+        Ok(verbatim)
+    }
+}
+
+/// Unix compares the exact path text reported by another tool.
+#[cfg(unix)]
+pub(crate) fn same_path(measured: &Path, reported: Option<&str>) -> bool {
+    measured.to_str() == reported
+}
+
+/// Windows compares path components, because tools mix both separators in one path.
+#[cfg(windows)]
+pub(crate) fn same_path(measured: &Path, reported: Option<&str>) -> bool {
+    reported.is_some_and(|reported| Path::new(reported) == measured)
+}
+
+/// Unix keeps drive and backslash text inside one path component below the joined root.
+#[cfg(unix)]
+pub(crate) const fn stays_below_root(_path: &str) -> bool {
+    true
+}
+
+/// Windows replaces the joined root at a drive prefix and reads a backslash as a separator, so
+/// a ledger path with either can leave the source root that its forward-slash spelling names.
+#[cfg(windows)]
+pub(crate) fn stays_below_root(path: &str) -> bool {
+    !path.contains('\\')
+        && !matches!(
+            Path::new(path).components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod replacement_tests {
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    /// A held destination keeps its bytes and names the next step; after its release the same
+    /// call replaces it. Another failure carries no advice.
+    /// ´test:unit:windows-refusal-of-a-held-destination-names-the-next-step´
+    #[test]
+    fn windows_refusal_of_a_held_destination_names_the_next_step() {
+        const SHARE_READ_AND_WRITE: u32 = 3;
+        let root = tempfile::tempdir().expect("temporary directory");
+        let output = root.path().join("output");
+        fs::write(&output, b"old").expect("output");
+        let holder = fs::File::options()
+            .read(true)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(&output)
+            .expect("holder");
+        let refused = super::copy_executable(&output, b"new").expect_err("held output");
+        assert!(refused.starts_with("publish output: "), "{refused}");
+        let advice = format!(
+            "; if {} runs or is open in another program, end that program and repeat the command",
+            output.display()
+        );
+        assert!(refused.ends_with(&advice), "{refused}");
+        assert_eq!(fs::read(&output).expect("output"), b"old");
+        drop(holder);
+        super::copy_executable(&output, b"new").expect("released output");
+        assert_eq!(fs::read(&output).expect("output"), b"new");
+
+        let absent = std::io::Error::from_raw_os_error(2);
+        let other = super::with_next_step(absent, &output).to_string();
+        assert!(!other.contains("repeat the command"), "{other}");
+    }
+}

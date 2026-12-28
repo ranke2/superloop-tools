@@ -47,7 +47,7 @@ fn visit(root: &Path, directory: &Path, output: &mut Vec<Value>) -> Result<()> {
                     .map_err(|error| error.to_string())?
                     .to_str()
                     .ok_or("non-UTF-8 payload path")?;
-                output.push(json!({"path":relative,"form":form,"sha256":crate::digest(&bytes)}));
+                output.push(json!({"path":crate::slashed(relative),"form":form,"sha256":crate::digest(&bytes)}));
             }
         }
     }

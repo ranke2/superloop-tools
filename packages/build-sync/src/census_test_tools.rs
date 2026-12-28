@@ -34,7 +34,10 @@ fn environment(
         return Ok(());
     }
     let expected = build.join(text(program, "output")?);
-    if matches[0]["env"].get(binding).and_then(Value::as_str) != expected.to_str() {
+    if !crate::same_path(
+        &expected,
+        matches[0]["env"].get(binding).and_then(Value::as_str),
+    ) {
         findings.push(format!(
             "test-tool environment differs: {suite} {binding}; expected {}",
             expected.display()
@@ -98,6 +101,60 @@ fn selected_external(row: &Value, tests: &Value, findings: &mut Vec<String>) -> 
     }
     Ok(())
 }
+
+/// Test programs a package needs although no call row of the ledger names them.
+const REQUIRED_BINDINGS: [(&str, &str, &str); 10] = [
+    (
+        "superloop-pack",
+        "PUBLIC_PACK_TEST_LINTER",
+        "bin/superloop-lint",
+    ),
+    (
+        "superloop-lane",
+        "SUPERLOOP_TEST_REQUESTS_HELPER",
+        "libexec/requests-helper",
+    ),
+    (
+        "lane-gateway",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "permission-triage",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "staff-provision",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "superloop-antigravity-hook",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "superloop-claude-hook",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "superloop-lane",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "superloop-node-status",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+    (
+        "superloop-runtime",
+        "SUPERLOOP_TEST_STAND_IN",
+        "build/superloop-test-stand-in",
+    ),
+];
 
 pub fn check(
     build: &Path,
@@ -173,18 +230,7 @@ pub fn check(
             }
         }
     }
-    for (consumer, binding, callee) in [
-        (
-            "superloop-pack",
-            "PUBLIC_PACK_TEST_LINTER",
-            "bin/superloop-lint",
-        ),
-        (
-            "superloop-lane",
-            "SUPERLOOP_TEST_REQUESTS_HELPER",
-            "libexec/requests-helper",
-        ),
-    ] {
+    for (consumer, binding, callee) in REQUIRED_BINDINGS {
         if ledger
             .iter()
             .any(|row| row["kind"] == "package" && row["name"] == consumer)

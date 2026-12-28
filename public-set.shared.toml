@@ -130,6 +130,9 @@ pattern = "packages/superloop-test-support/README.md"
 [[include.rows]]
 pattern = "packages/superloop-test-support/src/"
 
+[[include.rows]]
+pattern = "packages/superloop-test-support/tests/"
+
 [[exclude.rows]]
 pattern = "packages/superloop-test-support/meson.build"
 reason = "Meson belongs to the tools build"

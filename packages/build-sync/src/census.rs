@@ -17,6 +17,9 @@ fn read(path: &Path) -> Result<String> {
 // manifest has consumed the source exclusions, so their absent inputs have no
 // class here. Repositories without a manifest retain the strict source contract.
 pub(crate) fn expects_source(root: &Path, path: &str) -> Result<bool> {
+    if !crate::stays_below_root(path) {
+        return Err(format!("ledger path leaves the source root: {path}"));
+    }
     if root.join(path).exists() || !root.join("public-set.toml").exists() {
         return Ok(true);
     }
@@ -153,9 +156,7 @@ pub fn run(
 }
 
 fn measure_installations(root: &Path, configured_ledger: &Path) -> Result<Value> {
-    let root = root
-        .canonicalize()
-        .map_err(|error| format!("root: {error}"))?;
+    let root = crate::canonical(root).map_err(|error| format!("root: {error}"))?;
     let ledger = rows(&root.join("meson.build"))?;
     check_configured_ledger(configured_ledger, &ledger)?;
     let mut findings = Vec::new();
@@ -168,9 +169,7 @@ fn measure_installations(root: &Path, configured_ledger: &Path) -> Result<Value>
 }
 
 fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value> {
-    let root = root
-        .canonicalize()
-        .map_err(|error| format!("root: {error}"))?;
+    let root = crate::canonical(root).map_err(|error| format!("root: {error}"))?;
     let workspace = manifest(&root.join("Cargo.toml"))?;
     let members = workspace["workspace"]["members"]
         .as_array()
@@ -185,7 +184,7 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
             let path = path
                 .as_str()
                 .ok_or("when_source_absent must name a source path")?;
-            if !superloop_publication_profile::safe_path(path) {
+            if !superloop_publication_profile::safe_path(path) || !crate::stays_below_root(path) {
                 return Err("when_source_absent must be a normalized relative path".into());
             }
         }
@@ -243,9 +242,9 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
     crate::census_install::programs(&programs, &installations, &mut findings);
     let build = configured_ledger
         .parent()
-        .ok_or("configured ledger has no build directory")?
-        .canonicalize()
-        .map_err(|error| format!("configured build directory: {error}"))?;
+        .ok_or("configured ledger has no build directory")?;
+    let build =
+        crate::canonical(build).map_err(|error| format!("configured build directory: {error}"))?;
     let test_tools = crate::census_test_tools::check(&build, &ledger, &metadata, &mut findings)?;
     let result = json!({"schema":1,"packages":roster,"internal_edges":internal_edges,
         "tier_debt":tier_debt,"unaccounted":findings,"unexplained_lock":unexplained_lock,
@@ -957,7 +956,7 @@ fn package_census(
             || !row["tier"].is_u64()
             || row["release_group"] != authority["release-group"]
             || row["version_authority"] != path
-            || root.join(path).to_str() != package["manifest_path"].as_str()
+            || !crate::same_path(&root.join(path), package["manifest_path"].as_str())
             || crate::census_programs::manifest_version(root, &document)?.as_str()
                 != package["version"].as_str()
         {
@@ -1085,6 +1084,24 @@ fn tier_census(
 #[cfg(test)]
 mod publication_tests {
     use super::expects_source;
+
+    /// A drive or backslash spelling is refused before it is measured outside the source root.
+    ///
+    /// # Panics
+    /// Panics only if such a path is measured or a ledger spelling is refused.
+    /// ´test:unit:census-inputs-on-windows-refuse-paths-that-leave-the-root´
+    #[cfg(windows)]
+    #[test]
+    fn census_inputs_on_windows_refuse_paths_that_leave_the_root() {
+        let root = tempfile::tempdir().expect("fixture");
+        for path in ["C:/Windows", "C:Windows", r"\Windows", r"..\outside"] {
+            assert_eq!(
+                expects_source(root.path(), path),
+                Err(format!("ledger path leaves the source root: {path}"))
+            );
+        }
+        assert_eq!(expects_source(root.path(), "docs/absent.md"), Ok(true));
+    }
 
     /// Publication classes keep missing declared inputs strict in both trees.
     ///

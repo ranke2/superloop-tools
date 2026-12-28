@@ -38,7 +38,10 @@ fn input_paths(ledger: &[Value], field: &str) -> Result<Vec<String>> {
         .ok_or_else(|| format!("installation-inputs lacks {field}"))?
     {
         let path = value.as_str().ok_or("installation input must be a path")?;
-        if !superloop_publication_profile::safe_path(path) || !paths.insert(path.to_owned()) {
+        if !superloop_publication_profile::safe_path(path)
+            || !crate::stays_below_root(path)
+            || !paths.insert(path.to_owned())
+        {
             return Err(format!("invalid or duplicate installation input: {field}"));
         }
     }
@@ -52,9 +55,8 @@ fn map_inventory(root: &Path, paths: &[String]) -> Result<Vec<Value>> {
             continue;
         }
         let path = root.join(relative);
-        let resolved = path
-            .canonicalize()
-            .map_err(|error| format!("map {relative}: {error}"))?;
+        let resolved =
+            crate::canonical(&path).map_err(|error| format!("map {relative}: {error}"))?;
         if !resolved.starts_with(root) || !resolved.is_file() {
             return Err(format!(
                 "map must be a file within the source root: {relative}"
@@ -101,6 +103,30 @@ fn configured_destination(value: &str, options: &Value) -> Result<String> {
     Ok(format!("{}{suffix}", directory.display()))
 }
 
+/// Unix destinations are distinct when their normalized paths differ.
+#[cfg(unix)]
+fn destination_identity(path: &Path) -> std::path::PathBuf {
+    path.to_owned()
+}
+
+/// Windows file systems fold case, so spellings that differ only in case share a destination.
+#[cfg(windows)]
+fn destination_identity(path: &Path) -> std::path::PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
+/// Unix resolves home-relative destinations through `HOME`.
+#[cfg(unix)]
+fn user_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(Into::into)
+}
+
+/// Windows resolves home-relative destinations through the profile directory.
+#[cfg(windows)]
+fn user_root() -> Option<std::path::PathBuf> {
+    std::env::home_dir()
+}
+
 fn destination_collisions(
     rows: &[Value],
     home: Option<&Path>,
@@ -126,10 +152,10 @@ fn destination_collisions(
             }
         }
         let route = text(row, "route")?;
-        if let Some(previous) = destinations.insert(normalized.clone(), route) {
+        if let Some(previous) = destinations.insert(destination_identity(&normalized), route) {
             findings.push(format!(
                 "installation destination collision: {} ({previous}, {route})",
-                normalized.display()
+                crate::slashed(&normalized.display().to_string())
             ));
         }
     }
@@ -231,8 +257,7 @@ pub fn inventory(
             configured_ledger.display()
         )
     })?;
-    let build = build
-        .canonicalize()
+    let build = crate::canonical(build)
         .map_err(|error| format!("docs-prose-unreadable: {error} in {}", build.display()))?;
     let maps = input_paths(ledger, "maps")?;
     let roots = input_paths(ledger, "document_roots")?;
@@ -246,9 +271,9 @@ pub fn inventory(
     {
         let path = Path::new(source);
         let source = if let Ok(relative) = path.strip_prefix(&build) {
-            format!("build:{}", relative.display())
+            format!("build:{}", crate::slashed(&relative.display().to_string()))
         } else if let Ok(relative) = path.strip_prefix(root) {
-            format!("source:{}", relative.display())
+            format!("source:{}", crate::slashed(&relative.display().to_string()))
         } else {
             findings.push(format!(
                 "native install source outside source and build roots: {source}"
@@ -257,8 +282,7 @@ pub fn inventory(
         };
         measured.push(json!({"route":"native","source":source,"destination":destination}));
     }
-    let home = std::env::var_os("HOME");
-    destination_collisions(&measured, home.as_deref().map(Path::new), findings)?;
+    destination_collisions(&measured, user_root().as_deref(), findings)?;
     documents(root, &declared_documents, &measured, findings)?;
     let mut expected = BTreeMap::new();
     for row in ledger.iter().filter(|row| row["kind"] == "installation") {
@@ -279,7 +303,7 @@ pub fn inventory(
         }
         let destination = configured_destination(text(row, "destination")?, &options)?;
         let route = text(row, "route")?;
-        let key = format!("{route}:{destination}");
+        let key = format!("{route}:{}", crate::slashed(&destination));
         if expected.insert(key.clone(), row).is_some() {
             findings.push(format!("duplicate installation declaration: {key}"));
         }
@@ -291,7 +315,7 @@ pub fn inventory(
         let key = format!(
             "{}:{}",
             text(actual, "route")?,
-            text(actual, "destination")?
+            crate::slashed(text(actual, "destination")?)
         );
         if let Some(row) = expected.remove(&key) {
             let fields: &[&str] = if actual["route"] == "map" {
@@ -388,6 +412,33 @@ mod tests {
             .expect("absolute destination needs no home");
         assert_eq!(findings, Vec::<String>::new());
         assert!(super::destination_collisions(&rows[..1], None, &mut findings).is_err());
+    }
+
+    /// Case, separators and drive spelling cannot hide one Windows destination from another.
+    ///
+    /// # Panics
+    /// Panics only if the fixture destinations cannot be read or the collision is missed.
+    /// ´test:unit:windows-spellings-share-one-destination-space´
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_share_one_destination_space() {
+        let rows = [
+            json!({"route":"map", "destination":"~/.local/share/Tools/doc.md"}),
+            json!({"route":"native", "destination":r"c:\fixture\.local\share/tools\.\DOC.md"}),
+        ];
+        let mut findings = Vec::new();
+        super::destination_collisions(
+            &rows,
+            Some(std::path::Path::new(r"C:\Fixture")),
+            &mut findings,
+        )
+        .expect("destinations");
+        assert_eq!(
+            findings,
+            [
+                "installation destination collision: c:/fixture/.local/share/tools/DOC.md (map, native)"
+            ]
+        );
     }
 
     /// ´test:unit:optional-installation-requires-an-explicit-boolean-option´

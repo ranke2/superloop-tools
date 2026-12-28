@@ -26,6 +26,7 @@ The manifest census checks this complete member table against the package rows i
 |`request-core`|1|`request-core`|
 |`superloop-install`|2|`superloop-install`|
 |`superloop-run-report`|2|`superloop-run-report`|
+|`superloop-entry`|2|`superloop-entry`|
 |`run-worker`|3|`run-worker`|
 |`session-core`|1|`session-core`|
 |`staff-provision`|3|`staff-provision`|

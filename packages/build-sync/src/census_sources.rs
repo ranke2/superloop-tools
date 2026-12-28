@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::str::FromStr as _;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -65,23 +65,31 @@ fn visit(root: &Path, directory: &Path, output: &mut Vec<Value>) -> Result<()> {
                 .map_err(|error| error.to_string())?
                 .to_str()
                 .ok_or("non-UTF-8 source")?;
+            let relative = crate::slashed(relative);
             let package = relative.split('/').nth(1).ok_or("source package missing")?;
             for included in paths {
-                // Only a parent traversal or absolute path can cross a package boundary.
-                if !included.contains("..") && !Path::new(&included).is_absolute() {
+                // Only a parent traversal or rooted path can cross a package boundary. A Windows
+                // path can start at a root or a drive without being absolute.
+                if !included.contains("..")
+                    && !matches!(
+                        Path::new(&included).components().next(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    )
+                {
                     continue;
                 }
-                let resolved = path
+                let included = path
                     .parent()
                     .ok_or("source parent missing")?
-                    .join(&included)
-                    .canonicalize()
+                    .join(&included);
+                let resolved = crate::canonical(&included)
                     .map_err(|error| format!("source inclusion {relative}: {error}"))?;
                 let target = resolved
                     .strip_prefix(root)
                     .map_err(|_| format!("source inclusion leaves repository: {relative}"))?
                     .to_str()
                     .ok_or("non-UTF-8 inclusion")?;
+                let target = crate::slashed(target);
                 let target_package = target
                     .strip_prefix("packages/")
                     .and_then(|path| path.split('/').next())
@@ -131,4 +139,30 @@ pub fn check(root: &Path, ledger: &[Value], findings: &mut Vec<String>) -> Resul
             .map(|key| format!("stale source import: {key}")),
     );
     Ok(measured)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A rooted inclusion is resolved and refused instead of being taken for a package-local path.
+    ///
+    /// # Panics
+    /// Panics only if fixture setup fails or the rooted inclusion is skipped.
+    /// ´test:unit:rooted-source-inclusion-is-never-skipped´
+    #[test]
+    fn rooted_source_inclusion_is_never_skipped() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = crate::canonical(fixture.path()).expect("fixture root");
+        let sources = root.join("packages/tool/src");
+        std::fs::create_dir_all(&sources).expect("sources");
+        std::fs::write(
+            sources.join("lib.rs"),
+            "#[path = \"/build-sync-absent-fixture/shared.rs\"]\nmod shared;\n",
+        )
+        .expect("rooted inclusion");
+        let refusal = super::check(&root, &[], &mut Vec::new()).expect_err("rooted inclusion");
+        assert!(
+            refusal.starts_with("source inclusion packages/tool/src/lib.rs:"),
+            "{refusal}"
+        );
+    }
 }

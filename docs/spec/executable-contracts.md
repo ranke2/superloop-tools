@@ -19,6 +19,9 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |`lane-verify`|`superloop-gate-submit`|search path|
 |new capture admission program|`superloop-capture-admit`|search path|
 |new credential rehearsal fixture|`credential-fixture`|build tree only; not installed|
+|new Windows entry programs|`superloop-entry`, `superloop-entry-measure`|build tree only; `superloop-entry` runs from a copy beside `superloop` for the lock boundary|
+|new stand-in for external programs in tests|`superloop-test-stand-in`|build tree only; not installed|
+|new Windows gateway runner|`gateway-runner`|build tree only; the gateway of a Windows host names the program through `LANE_GATEWAY_RUNNER_ARGV`|
 |new credential observation program|`superloop-credential-custody`|search path|
 |`run-worker`|private `worker-run`; `superloop-lane launch`|private directory; search path|
 |`lane-gateway`, `gateway-runner`|private `gateway-service`, `gateway-runner`; `superloop-lane gateway`|private directory; search path|

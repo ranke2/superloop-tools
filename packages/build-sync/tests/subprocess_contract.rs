@@ -2,6 +2,7 @@
 mod temporary_root;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -9,6 +10,26 @@ use std::sync::{Mutex, PoisonError};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_build-sync");
 static STUB_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Unix launches the stub through its interpreter line.
+#[cfg(unix)]
+const STUB_NAME: &str = "cargo-stub";
+
+/// Windows launches the stub as a batch file, selected by its extension.
+#[cfg(windows)]
+const STUB_NAME: &str = "cargo-stub.cmd";
+
+/// Unix fixtures run the POSIX shell form of a stub.
+#[cfg(unix)]
+const fn script<'a>(posix: &'a [u8], _batch: &'a [u8]) -> &'a [u8] {
+    posix
+}
+
+/// Windows fixtures run the batch form of a stub.
+#[cfg(windows)]
+const fn script<'a>(_posix: &'a [u8], batch: &'a [u8]) -> &'a [u8] {
+    batch
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -21,7 +42,7 @@ impl Fixture {
     fn new() -> Self {
         let root =
             tempfile::tempdir_in(temporary_root::temporary_root()).expect("temporary directory");
-        let cargo = root.path().join("cargo-stub");
+        let cargo = root.path().join(STUB_NAME);
         let artifact = root.path().join("artifact");
         let output = root.path().join("declared-output");
         fs::create_dir(root.path().join("packages")).expect("fixture packages");
@@ -33,7 +54,7 @@ impl Fixture {
         )
         .expect("fixture rosters");
         fs::write(root.path().join("dependency-ledger.jsonl"), serde_json::json!({"kind":"program","identity":"build/superloop-run-report","output":"declared-output","package":"superloop-run-report","version_authority":"packages/superloop-run-report/Cargo.toml","form":"rust"}).to_string()).expect("program identity");
-        write_executable(&cargo, br#"#!/bin/sh
+        write_executable(&cargo, script(br#"#!/bin/sh
 set -eu
 case "$1" in
   --version)
@@ -51,7 +72,20 @@ case "$1" in
     ;;
   *) exit 7 ;;
 esac
-"#, 0o755);
+"#, br#"@echo off
+if "%~1"=="--version" goto version
+if "%~1"=="build" goto build
+exit /b 7
+:version
+if "%STUB_VERSION_DELAY%"=="yes" ping -n 2 127.0.0.1 >nul
+echo stub-tool 1.0
+exit /b 0
+:build
+if not "%STUB_STATUS%"=="0" exit /b %STUB_STATUS%
+<nul set /p "=%STUB_BYTES%">"%STUB_ARTIFACT%"
+if "%STUB_MESSAGE%"=="yes" echo {"reason":"compiler-artifact","target":{"name":"superloop-run-report"},"executable":"%STUB_ARTIFACT:\=\\%"}
+exit /b 0
+"#), 0o755);
         Self {
             root,
             cargo,
@@ -159,7 +193,10 @@ fn staging_records_source_toolchain() {
     fs::write(build.join("compiler-version"), "build-toolchain 2.0\n").expect("build toolchain");
     write_executable(
         &fixture.cargo,
-        b"#!/bin/sh\nset -eu\ncat compiler-version\n",
+        script(
+            b"#!/bin/sh\nset -eu\ncat compiler-version\n",
+            b"@type compiler-version\n",
+        ),
         0o755,
     );
     fs::write(&fixture.artifact, b"workspace artifact").expect("artifact");
@@ -194,7 +231,7 @@ fn staging_reuses_artifact_without_building() {
         fs::read(&fixture.output).expect("output"),
         b"workspace artifact"
     );
-    assert_eq!(mode(&fixture.output), 0o755);
+    assert_published_mode(&fixture.output);
     let before = fs::read(fixture.record()).expect("record");
     let record: serde_json::Value = serde_json::from_slice(&before).expect("JSON");
     assert!(
@@ -215,12 +252,24 @@ fn staging_reuses_artifact_without_building() {
     );
 }
 
+/// Unix marks the stub executable through its mode.
+#[cfg(unix)]
 fn write_executable(path: &Path, bytes: &[u8], mode: u32) {
     let _guard = STUB_PROCESS_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     fs::write(path, bytes).expect("write executable stub");
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set executable stub mode");
+}
+
+/// Windows takes executability from the stub's extension; the batch interpreter reads CRLF lines.
+#[cfg(windows)]
+fn write_executable(path: &Path, bytes: &[u8], _mode: u32) {
+    let _guard = STUB_PROCESS_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let text = String::from_utf8_lossy(bytes).replace('\n', "\r\n");
+    fs::write(path, text).expect("write executable stub");
 }
 
 fn output_serialized(command: &mut Command) -> Output {
@@ -236,6 +285,20 @@ fn output_serialized(command: &mut Command) -> Output {
     child.wait_with_output().expect("wait for build-sync")
 }
 
+/// Unix publishes the executable mode.
+#[cfg(unix)]
+fn assert_published_mode(path: &Path) {
+    assert_eq!(mode(path), 0o755);
+}
+
+/// Windows publishes a writable file; executability is not a file mode there.
+#[cfg(windows)]
+fn assert_published_mode(path: &Path) {
+    let metadata = fs::metadata(path).expect("file metadata");
+    assert!(!metadata.permissions().readonly());
+}
+
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("file metadata")
@@ -256,7 +319,7 @@ fn new_output_is_executable_with_build_record() {
     );
     assert_eq!(run.stdout, [] as [u8; 0]);
     assert_eq!(fs::read(&fixture.output).expect("output bytes"), b"first");
-    assert_eq!(mode(&fixture.output), 0o755);
+    assert_published_mode(&fixture.output);
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.record()).expect("build record"))
             .expect("record JSON");
@@ -294,6 +357,7 @@ fn changed_bytes_replace_output_and_record() {
 }
 
 /// ´test:integration:equal-bytes-repair-mode-without-changing-mtime-or-record´
+#[cfg(unix)]
 #[test]
 fn equal_bytes_repair_mode_without_changing_mtime_or_record() {
     let fixture = Fixture::new();
@@ -309,7 +373,7 @@ fn equal_bytes_repair_mode_without_changing_mtime_or_record() {
         .modified()
         .expect("output mtime");
     assert!(fixture.sync("same", 0, true).status.success());
-    assert_eq!(mode(&fixture.output), 0o755);
+    assert_published_mode(&fixture.output);
     assert_eq!(
         fs::metadata(&fixture.output)
             .expect("output metadata")
@@ -325,6 +389,133 @@ fn equal_bytes_repair_mode_without_changing_mtime_or_record() {
         record_mtime
     );
     assert_eq!(fs::read(fixture.record()).expect("record"), before_record);
+}
+
+/// Equal bytes with the read-only attribute become writable without a new output or record.
+/// ´test:integration:equal-bytes-clear-read-only-attribute-without-changing-mtime-or-record´
+#[cfg(windows)]
+#[test]
+fn equal_bytes_clear_read_only_attribute_without_changing_mtime_or_record() {
+    let fixture = Fixture::new();
+    assert!(fixture.sync("same", 0, true).status.success());
+    let modified = |path: &Path| {
+        fs::metadata(path)
+            .expect("file metadata")
+            .modified()
+            .expect("file mtime")
+    };
+    let before_record = fs::read(fixture.record()).expect("record");
+    let record_mtime = modified(&fixture.record());
+    let mut permissions = fs::metadata(&fixture.output)
+        .expect("output metadata")
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&fixture.output, permissions).expect("read-only output");
+    let output_mtime = modified(&fixture.output);
+    assert!(fixture.sync("same", 0, true).status.success());
+    assert_published_mode(&fixture.output);
+    assert_eq!(modified(&fixture.output), output_mtime);
+    assert_eq!(modified(&fixture.record()), record_mtime);
+    assert_eq!(fs::read(fixture.record()).expect("record"), before_record);
+}
+
+/// Set the read-only attribute that Windows checks before a file is replaced.
+#[cfg(windows)]
+fn set_read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).expect("file metadata").permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).expect("read-only file");
+}
+
+/// Open a file for reading while denying its replacement, like an editor or a scanner.
+#[cfg(windows)]
+fn hold_open(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .expect("held file")
+}
+
+/// Different bytes replace an output and record that both carry the read-only attribute.
+/// ´test:integration:read-only-output-and-record-are-replaced-on-windows´
+#[cfg(windows)]
+#[test]
+fn read_only_output_and_record_are_replaced_on_windows() {
+    let fixture = Fixture::new();
+    assert!(fixture.sync("first", 0, true).status.success());
+    set_read_only(&fixture.output);
+    set_read_only(&fixture.record());
+    let run = fixture.sync("second", 0, true);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(fs::read(&fixture.output).expect("output"), b"second");
+    assert_published_mode(&fixture.output);
+    assert_published_mode(&fixture.record());
+    assert_eq!(recorded_digest(&fixture), SECOND_DIGEST);
+}
+
+/// Different bytes are refused by an output held open, which keeps its bytes, attribute and record.
+/// ´test:integration:held-output-refuses-different-bytes-on-windows´
+#[cfg(windows)]
+#[test]
+fn held_output_refuses_different_bytes_on_windows() {
+    let fixture = Fixture::new();
+    assert!(fixture.sync("first", 0, true).status.success());
+    let record = fs::read(fixture.record()).expect("record");
+    set_read_only(&fixture.output);
+    let held = hold_open(&fixture.output);
+    let refused = fixture.sync("second", 0, true);
+    drop(held);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("publish output:"));
+    assert_eq!(fs::read(&fixture.output).expect("output"), b"first");
+    assert!(
+        fs::metadata(&fixture.output)
+            .expect("output metadata")
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(fs::read(fixture.record()).expect("record"), record);
+    // The equal-bytes repair leaves a writable output for the fixture's removal.
+    assert!(fixture.sync("first", 0, true).status.success());
+    assert_published_mode(&fixture.output);
+}
+
+/// A record that could not be replaced beside its new output is rewritten by the next equal run.
+/// ´test:integration:held-record-is-rewritten-by-the-next-run-on-windows´
+#[cfg(windows)]
+#[test]
+fn held_record_is_rewritten_by_the_next_run_on_windows() {
+    let fixture = Fixture::new();
+    assert!(fixture.sync("first", 0, true).status.success());
+    let record = fs::read(fixture.record()).expect("record");
+    let held = hold_open(&fixture.record());
+    let refused = fixture.sync("second", 0, true);
+    drop(held);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("publish build record:"));
+    assert_eq!(fs::read(&fixture.output).expect("output"), b"second");
+    assert_eq!(fs::read(fixture.record()).expect("record"), record);
+    assert!(fixture.sync("second", 0, true).status.success());
+    assert_eq!(recorded_digest(&fixture), SECOND_DIGEST);
+}
+
+/// The SHA-256 digest of the bytes `second`.
+#[cfg(windows)]
+const SECOND_DIGEST: &str = "16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4";
+
+#[cfg(windows)]
+fn recorded_digest(fixture: &Fixture) -> String {
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.record()).expect("record")).expect("record JSON");
+    record["sha256"].as_str().expect("digest").to_owned()
 }
 
 /// ´test:integration:equal-output-leaves-both-mtimes-untouched´
@@ -485,9 +676,13 @@ fn record_mode_writes_generated_record_beside_output() {
     );
     write_executable(
         &fixture.cargo,
-        br#"#!/bin/sh
+        script(
+            br#"#!/bin/sh
 printf '%s\n' '{"schema":1,"command":"stub","kind":"version","message":"version requested","fields":{"type":"version","version":"stub-tool 2.0"}}' >&2
 "#,
+            br#"@>&2 echo {"schema":1,"command":"stub","kind":"version","message":"version requested","fields":{"type":"version","version":"stub-tool 2.0"}}
+"#,
+        ),
         0o755,
     );
     assert!(fixture.record_generated().status.success());
@@ -560,12 +755,20 @@ fn record_mode_refuses_missing_and_nonregular_output() {
 fn record_mode_refuses_producer_without_version() {
     let fixture = Fixture::new();
     fs::write(&fixture.output, b"generated").expect("generated output");
-    write_executable(&fixture.cargo, b"#!/bin/sh\nexit 7\n", 0o755);
+    write_executable(
+        &fixture.cargo,
+        script(b"#!/bin/sh\nexit 7\n", b"@exit /b 7\n"),
+        0o755,
+    );
     let run = fixture.record_generated();
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("producer version query exited"));
     assert!(!fixture.record().exists());
-    write_executable(&fixture.cargo, b"#!/bin/sh\nexit 0\n", 0o755);
+    write_executable(
+        &fixture.cargo,
+        script(b"#!/bin/sh\nexit 0\n", b"@exit /b 0\n"),
+        0o755,
+    );
     let silent = fixture.record_generated();
     assert_eq!(silent.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&silent.stderr).contains("returned no version"));

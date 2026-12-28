@@ -4,6 +4,7 @@ mod temporary_root;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -16,6 +17,24 @@ use serde_json::{Value, json};
 // Release the lock after spawn has completed exec, before waiting for the child.
 static STUB_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+/// Unix launches the fixture through its interpreter line.
+#[cfg(unix)]
+const CARGO_FIXTURE: (&str, &[u8]) = ("cargo-fixture", b"#!/bin/sh\n[ \"$*\" = 'metadata --locked --format-version 1' ] || exit 19\ncat metadata.json\n");
+
+/// Windows launches the fixture as a batch file, selected by its extension.
+#[cfg(windows)]
+const CARGO_FIXTURE: (&str, &[u8]) = ("cargo-fixture.cmd", b"@echo off\r\nif not \"%*\"==\"metadata --locked --format-version 1\" exit /b 19\r\ntype metadata.json\r\n");
+
+/// Unix names the absent program in the system's message.
+#[cfg(unix)]
+const MISSING_PROGRAM: &str = "No such file or directory";
+
+/// Windows translates its message, so the stable part is the error number.
+#[cfg(windows)]
+const MISSING_PROGRAM: &str = "(os error 2)";
+
+/// Unix marks the fixture executable after its writer is closed.
+#[cfg(unix)]
 fn write_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _guard = STUB_PROCESS_LOCK
         .lock()
@@ -25,6 +44,17 @@ fn write_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     writer.sync_all()?;
     drop(writer);
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+/// Windows takes executability from the fixture's extension.
+#[cfg(windows)]
+fn write_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _guard = STUB_PROCESS_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut writer = fs::File::create(path)?;
+    writer.write_all(bytes)?;
+    writer.sync_all()
 }
 
 fn output_serialized(command: &mut Command) -> io::Result<Output> {
@@ -133,8 +163,8 @@ impl Fixture {
             ],"features":[]},
             {"id":"petgraph","deps":[],"features":["serde-1"]}
         ]}});
-        let cargo = root.path().join("cargo-fixture");
-        write_executable(&cargo, b"#!/bin/sh\n[ \"$*\" = 'metadata --locked --format-version 1' ] || exit 19\ncat metadata.json\n").expect("cargo fixture");
+        let (name, script) = CARGO_FIXTURE;
+        write_executable(&root.path().join(name), script).expect("cargo fixture");
         Self { root, metadata }
     }
 
@@ -178,7 +208,7 @@ impl Fixture {
                 .arg("--root")
                 .arg(self.root.path())
                 .arg("--cargo")
-                .arg(self.root.path().join("cargo-fixture"))
+                .arg(self.root.path().join(CARGO_FIXTURE.0))
                 .arg("--ledger")
                 .arg(ledger)
                 .arg("--report")
@@ -557,7 +587,7 @@ fn census_retains_report_before_metadata_can_start() {
     assert_eq!(retained["complete"], false);
     let reason = retained["error"].as_str().expect("refusal reason");
     assert!(reason.starts_with("cargo metadata:"), "{retained}");
-    assert!(reason.contains("No such file or directory"), "{retained}");
+    assert!(reason.contains(MISSING_PROGRAM), "{retained}");
     let diagnostic = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -597,6 +627,51 @@ fn census_refuses_unaccounted_native_install() {
             .to_string()
             .contains("unaccounted installation: native:/prefix/bin/tool")
     );
+}
+
+/// Backslashes in Meson's installed paths name the same source and destination as ledger rows.
+/// ´test:integration:census-admits-native-install-in-windows-spelling´
+#[cfg(windows)]
+#[test]
+fn census_admits_native_install_in_windows_spelling() {
+    let fixture = Fixture::new();
+    let source = format!(r"{}\packages/tool\tool", fixture.root.path().display());
+    fs::write(
+        fixture.root.path().join("meson-info/intro-installed.json"),
+        json!({source:r"C:/prefix\bin\tool"}).to_string(),
+    )
+    .expect("native output");
+    let path = fixture.root.path().join("meson.build");
+    let mut ledger = fs::read_to_string(&path).expect("ledger");
+    let row = json!({"kind":"installation","route":"native","source":"build:packages/tool/tool",
+        "destination":"C:/prefix/bin/tool","owner":"tool"});
+    writeln!(ledger, "\ndependency_ledger += ['''\n{row}\n''']").expect("declaration");
+    fs::write(path, ledger).expect("installation ledger");
+    let report = fixture.run();
+    assert_eq!(report["unaccounted"], json!([]));
+    assert_eq!(
+        report["installations"][0]["source"],
+        "build:packages/tool/tool"
+    );
+}
+
+/// Source paths in the report use the ledger's separator on Windows.
+/// ´test:integration:census-reports-windows-sources-in-ledger-spelling´
+#[cfg(windows)]
+#[test]
+fn census_reports_windows_sources_in_ledger_spelling() {
+    let fixture = Fixture::new();
+    let directory = fixture.root.path().join("packages/tool/src");
+    fs::create_dir(&directory).expect("source directory");
+    fs::write(
+        directory.join("lib.rs"),
+        "fn run() { std::process::Command::new(\"git\").status(); }\n",
+    )
+    .expect("source");
+    fs::write(directory.join("probe.py"), "pass\n").expect("payload");
+    let report = fixture.run();
+    assert_eq!(report["calls"][0]["path"], "packages/tool/src/lib.rs");
+    assert_eq!(report["payloads"][0]["path"], "packages/tool/src/probe.py");
 }
 
 /// Migration map outputs are measured even when the configured domain does not install them.
@@ -757,6 +832,32 @@ fn census_refuses_invalid_installation_inputs() {
             .expect("ledger")
             .replace("\"maps\":[]", &format!("\"maps\":{maps}"));
         fs::write(path, source).expect("invalid declaration");
+        fixture.run_at(fixture.root.path(), Some(error));
+    }
+}
+
+/// A drive path in a ledger row is refused instead of being measured outside the source root.
+/// ´test:integration:census-refuses-drive-paths-in-ledger-rows´
+#[cfg(windows)]
+#[test]
+fn census_refuses_drive_paths_in_ledger_rows() {
+    for (from, to, error) in [
+        (
+            r#""kind":"admission""#,
+            r#""when_source_absent":"C:/Windows","kind":"admission""#,
+            "when_source_absent must be a normalized relative path",
+        ),
+        (
+            r#""maps":[]"#,
+            r#""maps":["C:/maps/a.toml"]"#,
+            "invalid or duplicate installation input: maps",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.root.path().join("meson.build");
+        let source = fs::read_to_string(&path).expect("ledger");
+        assert!(source.contains(from));
+        fs::write(path, source.replace(from, to)).expect("drive path declaration");
         fixture.run_at(fixture.root.path(), Some(error));
     }
 }

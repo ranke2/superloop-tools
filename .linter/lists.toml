@@ -1119,3 +1119,36 @@ allowances = []
 
 [SUPERLOOPSOURCEIDENTITY."profile.tests-conform"]
 allowances = []
+
+[SUPERLOOPENTRY."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPENTRY."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPENTRY."profile.tests-conform"]
+allowances = []

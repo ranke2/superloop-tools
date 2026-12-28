@@ -87,7 +87,7 @@ fn directory(root: &Path, current: &Path, output: &mut Vec<Value>) -> Result<()>
                 TokenStream::from_str(&source).map_err(|error| format!("{relative}: {error}"))?;
             let mut names = BTreeSet::new();
             command_names(parsed.clone(), &mut names);
-            tokens(parsed, relative, &names, output);
+            tokens(parsed, &crate::slashed(relative), &names, output);
         }
     }
     Ok(())

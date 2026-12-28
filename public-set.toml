@@ -283,16 +283,25 @@ pattern = "packages/build-sync/src/tests/mod.rs"
 pattern = "packages/build-sync/tests/census_contract.rs"
 
 [[include.rows]]
+pattern = "packages/build-sync/tests/container_profile_consent.rs"
+
+[[include.rows]]
 pattern = "packages/build-sync/tests/declared_surface.rs"
 
 [[include.rows]]
 pattern = "packages/build-sync/tests/owner_reconciliation.rs"
 
 [[include.rows]]
+pattern = "packages/build-sync/tests/platform_boundary.rs"
+
+[[include.rows]]
 pattern = "packages/build-sync/tests/public_set_manifest.rs"
 
 [[include.rows]]
 pattern = "packages/build-sync/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/build-sync/tests/support/dependency_tables.rs"
 
 [[include.rows]]
 pattern = "packages/build-sync/tests/support/temporary_root.rs"
@@ -343,6 +352,9 @@ pattern = "packages/execute-command/src/lib.rs"
 pattern = "packages/execute-command/src/policy.rs"
 
 [[include.rows]]
+pattern = "packages/execute-command/src/posix.rs"
+
+[[include.rows]]
 pattern = "packages/execute-command/src/process.rs"
 
 [[include.rows]]
@@ -385,6 +397,9 @@ pattern = "packages/execute-command/tests/persistence.rs"
 pattern = "packages/execute-command/tests/policy_parity.rs"
 
 [[include.rows]]
+pattern = "packages/execute-command/tests/posix.rs"
+
+[[include.rows]]
 pattern = "packages/execute-command/tests/process.rs"
 
 [[include.rows]]
@@ -413,6 +428,9 @@ pattern = "packages/lane-gateway/src/README.md"
 
 [[include.rows]]
 pattern = "packages/lane-gateway/src/bin/README.md"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/bin/gateway-runner.rs"
 
 [[include.rows]]
 pattern = "packages/lane-gateway/src/bin/gateway-service.rs"
@@ -454,10 +472,37 @@ pattern = "packages/lane-gateway/src/tests.rs"
 pattern = "packages/lane-gateway/src/types.rs"
 
 [[include.rows]]
+pattern = "packages/lane-gateway/src/windows.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/runner.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/runner_tests.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/service.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/service_tests.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/tests.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/worker_files.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/src/windows/worker_files_tests.rs"
+
+[[include.rows]]
 pattern = "packages/lane-gateway/tests/README.md"
 
 [[include.rows]]
 pattern = "packages/lane-gateway/tests/command_surface.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/tests/gateway_runner.rs"
 
 [[include.rows]]
 pattern = "packages/lane-gateway/tests/serve_generations.rs"
@@ -470,6 +515,12 @@ pattern = "packages/lane-gateway/tests/support/README.md"
 
 [[include.rows]]
 pattern = "packages/lane-gateway/tests/support/mod.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/tests/windows_refusal.rs"
+
+[[include.rows]]
+pattern = "packages/lane-gateway/tests/windows_serve.rs"
 
 [[include.rows]]
 pattern = "packages/lane-lifecycle/Cargo.toml"
@@ -499,6 +550,18 @@ pattern = "packages/lane-lifecycle/src/monitor_lock.rs"
 pattern = "packages/lane-lifecycle/src/observation.rs"
 
 [[include.rows]]
+pattern = "packages/lane-lifecycle/src/windows/mod.rs"
+
+[[include.rows]]
+pattern = "packages/lane-lifecycle/src/windows/step.rs"
+
+[[include.rows]]
+pattern = "packages/lane-lifecycle/src/windows/storage.rs"
+
+[[include.rows]]
+pattern = "packages/lane-lifecycle/tests/windows_step.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/Cargo.toml"
 
 [[include.rows]]
@@ -509,6 +572,9 @@ pattern = "packages/loop-home/meson.build"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/allocations.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/allocations/windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/ancestor.rs"
@@ -526,13 +592,28 @@ pattern = "packages/loop-home/src/anchor/tests.rs"
 pattern = "packages/loop-home/src/anchor/transport.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/anchor/windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/anchor/windows/tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/app.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/app/windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/app/windows_entry.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/cache_migration.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/custody.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/custody/windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/door_entry.rs"
@@ -553,10 +634,25 @@ pattern = "packages/loop-home/src/door_frame/tests.rs"
 pattern = "packages/loop-home/src/driver_host.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/driver_host/windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/driver_launch.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/driver_launch/windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/ensure.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/ensure/windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/ensure/windows_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/entry_listing/windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/error.rs"
@@ -566,6 +662,9 @@ pattern = "packages/loop-home/src/lib.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/acl.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/acl_windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/activity.rs"
@@ -580,6 +679,9 @@ pattern = "packages/loop-home/src/mail/birth_tests.rs"
 pattern = "packages/loop-home/src/mail/command.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/command_windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/configuration.rs"
 
 [[include.rows]]
@@ -589,10 +691,22 @@ pattern = "packages/loop-home/src/mail/configuration_store.rs"
 pattern = "packages/loop-home/src/mail/configuration_store_tests.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration_store_windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration_store_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/configuration_tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/directory.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/directory_windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/directory_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/entry_anchors.rs"
@@ -608,6 +722,9 @@ pattern = "packages/loop-home/src/mail/journal.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/journal_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/journal_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/migration.rs"
@@ -673,10 +790,16 @@ pattern = "packages/loop-home/src/mail/node_sending/recovery.rs"
 pattern = "packages/loop-home/src/mail/notify.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/notify_windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/preparation_index.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/provision.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/provision_windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/publication.rs"
@@ -685,7 +808,16 @@ pattern = "packages/loop-home/src/mail/publication.rs"
 pattern = "packages/loop-home/src/mail/publication_tests.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/publication_windows.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/publication_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/refusal.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/refusal_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/reply_entry.rs"
@@ -703,6 +835,9 @@ pattern = "packages/loop-home/src/mail/service_runtime_tests.rs"
 pattern = "packages/loop-home/src/mail/service_tests.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/service_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/steering.rs"
 
 [[include.rows]]
@@ -715,10 +850,19 @@ pattern = "packages/loop-home/src/mail/worker_anchors.rs"
 pattern = "packages/loop-home/src/mail/worker_provision.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/worker_provision_windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/planner.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/planner/windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/program_selection.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/program_selection/windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/registry.rs"
@@ -727,7 +871,16 @@ pattern = "packages/loop-home/src/registry.rs"
 pattern = "packages/loop-home/src/runner.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/runner/agent.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/runner/agent_output.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/runner/agent_runner.py"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/runner/policy.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/runner/program_policy.py"
@@ -739,10 +892,16 @@ pattern = "packages/loop-home/src/runner/sign_in_policy.py"
 pattern = "packages/loop-home/src/runner/signals.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/runner/windows.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/tests/mod.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/verify.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/verify/windows.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/waits.rs"
@@ -760,7 +919,16 @@ pattern = "packages/loop-home/tests/driver_host.rs"
 pattern = "packages/loop-home/tests/reply_custody.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/tests/reply_custody/main.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/tests/support/bounded.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/tests/windows_entry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/tests/windows_refusals.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/Cargo.toml"
@@ -805,10 +973,25 @@ pattern = "packages/permission-triage/src/bin/requests-helper.rs"
 pattern = "packages/permission-triage/src/command_checks.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/entry/assemble.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/entry/assemble/windows.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/entry/assemble/windows/tests.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/entry/topology.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/evidence.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/hook.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/hook/windows.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/hook_entry.rs"
@@ -853,10 +1036,19 @@ pattern = "packages/permission-triage/src/journal/requests.rs"
 pattern = "packages/permission-triage/src/journal/requests_index_tests.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/journal/windows.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/windows/tests.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/lib.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/model.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/model/windows.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/proc.rs"
@@ -871,7 +1063,19 @@ pattern = "packages/permission-triage/src/requests.rs"
 pattern = "packages/permission-triage/src/review.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/review/windows.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/review/windows/tests.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/role.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/role/windows.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/role/windows/tests.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/rubric.rs"
@@ -889,10 +1093,16 @@ pattern = "packages/permission-triage/src/tests/journal.rs"
 pattern = "packages/permission-triage/src/tests/mod.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/tests/request.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/tests/review.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/tests/rubric_model.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/tests/rubric_windows.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/tests/topology.rs"
@@ -955,6 +1165,15 @@ pattern = "packages/permission-triage/tests/topology/project/data.json"
 pattern = "packages/permission-triage/tests/topology/project/readable.txt"
 
 [[include.rows]]
+pattern = "packages/permission-triage/tests/windows_assemble.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/tests/windows_refusals.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/tests/windows_requests_helper.rs"
+
+[[include.rows]]
 pattern = "packages/request-core/Cargo.toml"
 
 [[include.rows]]
@@ -962,6 +1181,9 @@ pattern = "packages/request-core/README.md"
 
 [[include.rows]]
 pattern = "packages/request-core/meson.build"
+
+[[include.rows]]
+pattern = "packages/request-core/src/directory.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/gateway.rs"
@@ -1069,10 +1291,34 @@ pattern = "packages/run-worker/src/tests/mod.rs"
 pattern = "packages/run-worker/src/watch.rs"
 
 [[include.rows]]
+pattern = "packages/run-worker/src/windows.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/src/windows/app.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/src/windows/app_tests.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/src/windows/layout.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/src/windows/plan.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/src/windows/store.rs"
+
+[[include.rows]]
 pattern = "packages/run-worker/tests/mail_anchors.rs"
 
 [[include.rows]]
 pattern = "packages/run-worker/tests/settings_contract.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/tests/windows_refusal.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/tests/windows_worker.rs"
 
 [[include.rows]]
 pattern = "packages/session-core/Cargo.toml"
@@ -1088,6 +1334,12 @@ pattern = "packages/session-core/src/heartbeat.rs"
 
 [[include.rows]]
 pattern = "packages/session-core/src/heartbeat_toggle.rs"
+
+[[include.rows]]
+pattern = "packages/session-core/src/host.rs"
+
+[[include.rows]]
+pattern = "packages/session-core/src/host/tests.rs"
 
 [[include.rows]]
 pattern = "packages/session-core/src/letters.rs"
@@ -1213,6 +1465,9 @@ pattern = "packages/superloop-capture-admit/src/store.rs"
 pattern = "packages/superloop-capture-admit/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-capture-admit/tests/windows_contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-chat-export/Cargo.toml"
 
 [[include.rows]]
@@ -1307,6 +1562,9 @@ pattern = "packages/superloop-chat-export/src/tests/render.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-chat-export/src/tests/tree.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-chat-export/src/tests/windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-chat-export/src/tree.rs"
@@ -1432,10 +1690,16 @@ pattern = "packages/superloop-claude-desktop/src/codec.rs"
 pattern = "packages/superloop-claude-desktop/src/files.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-desktop/src/files_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-desktop/src/groups.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-desktop/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-claude-desktop/src/roots_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-desktop/src/sessions.rs"
@@ -1445,6 +1709,12 @@ pattern = "packages/superloop-claude-desktop/tests/fixture.py"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-desktop/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-claude-desktop/tests/windows_read_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-claude-desktop/tests/windows_refusals.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-antigravity-hook/Cargo.toml"
@@ -1475,6 +1745,9 @@ pattern = "packages/superloop-antigravity-hook/tests/fixtures/desktop-2.41.1-sys
 
 [[include.rows]]
 pattern = "packages/superloop-antigravity-hook/tests/graph_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/windows_letters.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-hook/Cargo.toml"
@@ -1534,6 +1807,9 @@ pattern = "packages/superloop-claude-hook/src/orchestrator.rs"
 pattern = "packages/superloop-claude-hook/src/permission.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-hook/src/permission/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/tests/adapter_contract.rs"
 
 [[include.rows]]
@@ -1573,6 +1849,9 @@ pattern = "packages/superloop-claude-hook/tests/heartbeat/graph_contract.rs"
 pattern = "packages/superloop-claude-hook/tests/heartbeat/letters_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-hook/tests/heartbeat/letters_windows_contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/tests/heartbeat/oracle_fixtures.rs"
 
 [[include.rows]]
@@ -1589,6 +1868,9 @@ pattern = "packages/superloop-claude-hook/tests/heartbeat/subprocess_contract.rs
 
 [[include.rows]]
 pattern = "packages/superloop-claude-hook/tests/heartbeat/support/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-claude-hook/tests/host_support/mod.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-hook/tests/inbox_wait.py"
@@ -1657,6 +1939,9 @@ pattern = "packages/superloop-claude-hook/tests/orchestrator/subprocess_contract
 pattern = "packages/superloop-claude-hook/tests/orchestrator/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-hook/tests/windows_permission.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-cli-common/Cargo.toml"
 
 [[include.rows]]
@@ -1676,6 +1961,63 @@ pattern = "packages/superloop-cli-common/src/host_priority.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/access.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/channel.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/clock.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/collect.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/confine.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/console.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/dir.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/entry_mark.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/ffi.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/handle.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/identity.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/lock.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/named_unit.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/process.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/publish.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/trusted.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/platform/unit.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/tests/windows_console_visible.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-correspondence/Cargo.toml"
@@ -1895,6 +2237,162 @@ pattern = "packages/superloop-credential-custody/tests/support/sealer_native.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-credential-custody/tests/support/startup_native.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/windows_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/build.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/area.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/command_line.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/configuration.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/entry_mark.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/exposure.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/invocation.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/measure_main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/measurement.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/refusal.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/strength.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/token_facts.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/accounts.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/area.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/client.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/directory.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/dispatch.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/exposure.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/handle.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/held.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/job.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/lock.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/logon.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/caller.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/coordinator.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/host.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/probe.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/service.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/measure/task.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/pipe.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/program.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/security.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/service.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/setup.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/sid.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/stage.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/start.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/status.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/token.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/tree.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/windows/wide.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/src/wire.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/tests/contained_caller.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-entry/tests/library_search.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-execwrap/Cargo.toml"
@@ -2242,6 +2740,9 @@ pattern = "packages/superloop-gate-submit/tests/subprocess_contract.rs"
 pattern = "packages/superloop-gate-submit/tests/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-gate-submit/tests/windows_contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-install/Cargo.toml"
 
 [[include.rows]]
@@ -2263,7 +2764,19 @@ pattern = "packages/superloop-install/src/retirement.rs"
 pattern = "packages/superloop-install/src/retirement/filesystem.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-install/src/retirement/filesystem_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-install/src/retirement/selection_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-install/src/retirement/windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-install/src/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-install/src/windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-install/tests/fixtures/maps/charter.toml"
@@ -2290,6 +2803,12 @@ pattern = "packages/superloop-install/tests/fixtures/repository/overlay.md"
 pattern = "packages/superloop-install/tests/retirement_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-install/tests/retirement_windows_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-install/tests/selection_windows_contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-install/tests/subprocess_contract.rs"
 
 [[include.rows]]
@@ -2314,6 +2833,9 @@ pattern = "packages/superloop-lane/data/codex-config.toml"
 pattern = "packages/superloop-lane/data/vendor-proxy.service.in"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/data/worker-AGENTS-confined.md"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/data/worker-AGENTS.md"
 
 [[include.rows]]
@@ -2321,6 +2843,9 @@ pattern = "packages/superloop-lane/data/worker.service.in"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/account.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/bin/door-service.rs"
@@ -2332,10 +2857,16 @@ pattern = "packages/superloop-lane/src/bin/door-ssh.rs"
 pattern = "packages/superloop-lane/src/bin/node-exec.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/box_entry_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/build.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/build_payload.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/build_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/claude_image_probe.py"
@@ -2347,16 +2878,40 @@ pattern = "packages/superloop-lane/src/container_entry.rs"
 pattern = "packages/superloop-lane/src/container_helper.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/container_helper_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/container_helper_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/creation_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/credential.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/credential/form.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/credential/pool_placement.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/credential/tests/transaction.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/credential/tests_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/credential_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/credential_windows/claude.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/credential_windows/claude_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/credential_windows/door.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door.rs"
@@ -2366,6 +2921,9 @@ pattern = "packages/superloop-lane/src/door/agent.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door/agent/usage.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/door/agent/windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door/agent_exercise.rs"
@@ -2419,10 +2977,19 @@ pattern = "packages/superloop-lane/src/door/retirement.rs"
 pattern = "packages/superloop-lane/src/door/route_tests.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/door/service_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/door/service_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/door/startup_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door/transport.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/door/windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door/workspace_adapter.rs"
@@ -2432,6 +2999,9 @@ pattern = "packages/superloop-lane/src/door/workspace_tables.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door_node.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/door_peer.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/door_sign_in_private.py"
@@ -2449,6 +3019,9 @@ pattern = "packages/superloop-lane/src/driver/agy/home.rs"
 pattern = "packages/superloop-lane/src/driver/agy/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/agy/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/driver/claude/README.md"
 
 [[include.rows]]
@@ -2461,7 +3034,13 @@ pattern = "packages/superloop-lane/src/driver/claude/home.rs"
 pattern = "packages/superloop-lane/src/driver/claude/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/claude/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/driver/claude/workspace.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/driver/claude/workspace_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/driver/codex/README.md"
@@ -2485,6 +3064,9 @@ pattern = "packages/superloop-lane/src/driver/follow/mod.rs"
 pattern = "packages/superloop-lane/src/driver/follow/tests/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/follow/tests/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/driver/mod.rs"
 
 [[include.rows]]
@@ -2500,6 +3082,15 @@ pattern = "packages/superloop-lane/src/driver/status/mod.rs"
 pattern = "packages/superloop-lane/src/driver/status/tests/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/status/windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/engine.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/engine_gate.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/error.rs"
 
 [[include.rows]]
@@ -2509,16 +3100,43 @@ pattern = "packages/superloop-lane/src/fixture_exec.rs"
 pattern = "packages/superloop-lane/src/gateway_dispatch.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/held.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/home.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/home_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/host_refusal.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/install.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/install/form.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/install_door.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/install_door/form.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/install_door_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/install_door_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/install_private.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/install_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/install_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch.rs"
@@ -2543,6 +3161,12 @@ pattern = "packages/superloop-lane/src/launch/checkout.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/checkpoint.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/checkpoint_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/checkpoint_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/door_scope.rs"
@@ -2602,6 +3226,12 @@ pattern = "packages/superloop-lane/src/launch/follow.rs"
 pattern = "packages/superloop-lane/src/launch/harvest.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/harvest_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/harvest_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/imports.rs"
 
 [[include.rows]]
@@ -2626,6 +3256,12 @@ pattern = "packages/superloop-lane/src/launch/reader_entry.rs"
 pattern = "packages/superloop-lane/src/launch/reaping.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/reaping_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/reaping_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/repin_door.rs"
 
 [[include.rows]]
@@ -2642,6 +3278,12 @@ pattern = "packages/superloop-lane/src/launch/report/tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/reservation_census.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/reservation_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/reservation_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/retire.rs"
@@ -2665,16 +3307,46 @@ pattern = "packages/superloop-lane/src/launch/retire_proof.rs"
 pattern = "packages/superloop-lane/src/launch/retire_rewrite.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/retire_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/retire_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/rotation.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/rotation_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/rotation_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/rounds.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/rounds_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/rounds_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/seed.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/seed_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/settle.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/settle_windows_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/start_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/start_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/steering.rs"
@@ -2692,7 +3364,13 @@ pattern = "packages/superloop-lane/src/lib.rs"
 pattern = "packages/superloop-lane/src/main.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/main_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/pinned.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/pinned_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/placement.rs"
@@ -2713,7 +3391,16 @@ pattern = "packages/superloop-lane/src/placement/tests.rs"
 pattern = "packages/superloop-lane/src/plan.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/plan_confined.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/plan_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/prepare.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/program_start.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/repair.rs"
@@ -2726,6 +3413,9 @@ pattern = "packages/superloop-lane/src/requests/channel.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel_client.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/channel_client_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel_commands.rs"
@@ -2752,7 +3442,13 @@ pattern = "packages/superloop-lane/src/requests/modes.rs"
 pattern = "packages/superloop-lane/src/requests/provision.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/requests/provision_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/requests/rewrite.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/rewrite_windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/store.rs"
@@ -2773,6 +3469,9 @@ pattern = "packages/superloop-lane/src/requests/store/snapshot.rs"
 pattern = "packages/superloop-lane/src/requests/store/view.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/requests/store/windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/requests/test_helper.rs"
 
 [[include.rows]]
@@ -2780,6 +3479,9 @@ pattern = "packages/superloop-lane/src/requests/view_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/workspace_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/route_child.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/routes.rs"
@@ -2797,6 +3499,9 @@ pattern = "packages/superloop-lane/src/runtime_entry.rs"
 pattern = "packages/superloop-lane/src/settings.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/shared_names.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/sign_in.rs"
 
 [[include.rows]]
@@ -2807,6 +3512,9 @@ pattern = "packages/superloop-lane/src/signin_home/claude.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/signin_home/claude_fs.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/claude_fs_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/signin_home/claude_move.rs"
@@ -2821,10 +3529,31 @@ pattern = "packages/superloop-lane/src/signin_home/claude_rewrite.rs"
 pattern = "packages/superloop-lane/src/signin_home/claude_scan.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/claude_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/signin_home/reconcile.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/signin_home/repair.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/ssh_text.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/upkeep_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/supervise.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/supervise/windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/supervise/windows_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/tests/helper_admission.rs"
@@ -2851,10 +3580,19 @@ pattern = "packages/superloop-lane/src/tests/reader_custody.rs"
 pattern = "packages/superloop-lane/src/tests/runtime_preparation.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/tool_folder_windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/tool_folder_windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/vendor_net.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/vendor_proxy.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/vendor_proxy_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/worker_launch.rs"
@@ -2908,6 +3646,9 @@ pattern = "packages/superloop-lane/tests/door_signal_entry.rs"
 pattern = "packages/superloop-lane/tests/driver_agy/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_agy_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_claude/README.md"
 
 [[include.rows]]
@@ -2918,6 +3659,9 @@ pattern = "packages/superloop-lane/tests/driver_claude/subprocess_contract.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_claude/support/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_claude_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_codex/README.md"
@@ -3196,6 +3940,9 @@ pattern = "packages/superloop-lane/tests/driver_codex/support/mod.rs"
 pattern = "packages/superloop-lane/tests/driver_codex/timing.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_codex_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_follow/fixtures/README.md"
 
 [[include.rows]]
@@ -3203,6 +3950,9 @@ pattern = "packages/superloop-lane/tests/driver_follow/subprocess_contract.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_follow/support/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_follow_windows.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_status/fixtures/README.md"
@@ -3328,6 +4078,9 @@ pattern = "packages/superloop-lane/tests/driver_status/subprocess_contract.rs"
 pattern = "packages/superloop-lane/tests/driver_status/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_status_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/failed_dispatch_entry.rs"
 
 [[include.rows]]
@@ -3356,6 +4109,12 @@ pattern = "packages/superloop-lane/tests/fixtures/plan-claude-door-hosts.json"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/plan-claude.json"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/plan-confined-claude.json"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/plan-confined-codex.json"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/plan-door-hosts.json"
@@ -3442,6 +4201,9 @@ pattern = "packages/superloop-lane/tests/support/temporary_root.rs"
 pattern = "packages/superloop-lane/tests/support/vendor_fixture.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/support/windows_refusal.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/test_release_admission.py"
 
 [[include.rows]]
@@ -3449,6 +4211,42 @@ pattern = "packages/superloop-lane/tests/vendor_build_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/vendor_install_entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_bound_roots.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_census.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_dispatch.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_door_entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_install.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_lane_flow.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_refusals.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_requests_entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_signin_home.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_supervise.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_vendor_container.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_vendor_proxy_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-machine-output/Cargo.toml"
@@ -3580,6 +4378,9 @@ pattern = "packages/superloop-run-report/src/tests/mod.rs"
 pattern = "packages/superloop-run-report/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-run-report/tests/windows_refusal.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-runtime/Cargo.toml"
 
 [[include.rows]]
@@ -3587,6 +4388,9 @@ pattern = "packages/superloop-runtime/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-runtime/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-runtime/src/direct_host.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-runtime/src/main.rs"
@@ -3598,10 +4402,19 @@ pattern = "packages/superloop-runtime/src/prepare.sh"
 pattern = "packages/superloop-runtime/src/runtime.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-runtime/src/runtime_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-runtime/src/watchdog.sh"
 
 [[include.rows]]
 pattern = "packages/superloop-runtime/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-runtime/tests/windows_direct_host.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-runtime/tests/windows_refusals.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-source-identity/Cargo.toml"
@@ -3628,6 +4441,9 @@ pattern = "packages/superloop-steward/meson.build"
 pattern = "packages/superloop-steward/src/cursor.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-steward/src/host.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-steward/src/main.rs"
 
 [[include.rows]]
@@ -3643,7 +4459,13 @@ pattern = "packages/superloop-steward/src/ssh.rs"
 pattern = "packages/superloop-steward/src/transcript.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-steward/src/windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-steward/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-steward/tests/windows_contract.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-test-support/Cargo.toml"
@@ -3658,7 +4480,16 @@ pattern = "packages/superloop-test-support/meson.build"
 pattern = "packages/superloop-test-support/src/lib.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-test-support/src/stand_in.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/stand_in_main.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-test-support/src/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/tests/stand_in_program.rs"
 
 [[include.rows]]
 pattern = "packages/superloop/Cargo.toml"
@@ -3679,6 +4510,9 @@ pattern = "packages/superloop/src/bin/superloop-mail.rs"
 pattern = "packages/superloop/src/bridges.rs"
 
 [[include.rows]]
+pattern = "packages/superloop/src/bridges/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/src/command.rs"
 
 [[include.rows]]
@@ -3697,13 +4531,25 @@ pattern = "packages/superloop/src/command/policy/objects.rs"
 pattern = "packages/superloop/src/command/policy/objects/tests.rs"
 
 [[include.rows]]
+pattern = "packages/superloop/src/command/policy/windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/src/command/protocol_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop/src/command/store.rs"
 
 [[include.rows]]
+pattern = "packages/superloop/src/command/windows_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/src/dispatch.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/src/dispatch/windows.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/src/host_refusal.rs"
 
 [[include.rows]]
 pattern = "packages/superloop/src/main.rs"
@@ -3746,6 +4592,18 @@ pattern = "packages/superloop/tests/subprocess_contract/termination.rs"
 
 [[include.rows]]
 pattern = "packages/superloop/tests/support/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/windows_bridges.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/windows_command.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/windows_mail.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/windows_refusals.rs"
 
 [[include.rows]]
 pattern = "public-set.shared.toml"

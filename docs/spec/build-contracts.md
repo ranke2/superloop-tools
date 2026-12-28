@@ -92,6 +92,7 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`superloop-node-status`|Tier 2; release group `node-status`.|
 |`superloop-pack`|Tier 2; release group `superloop-pack`.|
 |`superloop-run-report`|Tier 2; release group `superloop-run-report`.|
+|`superloop-entry`|Tier 2; release group `superloop-entry`.|
 |`superloop-runtime`|Tier 2; release group `runtime`.|
 |`superloop-steward`|Tier 2; release group `steward`.|
 

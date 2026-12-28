@@ -94,6 +94,18 @@ policies = [
   { owner = "SUPERLOOPANTIGRAVITYHOOK", policy = "labels.generated-regions-conform" },
   { owner = "SUPERLOOPANTIGRAVITYHOOK", policy = "labels.outlines-conform" },
 
+  { owner = "SUPERLOOPENTRY", policy = "labels.mints-well-formed" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.mints-kind-conform" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.mints-unique" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.heads-conform" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.citations-local-resolve" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.citations-import-form" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.citations-imported-resolve" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.citations-layer-conform" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.generated-regions-conform" },
+  { owner = "SUPERLOOPENTRY", policy = "labels.outlines-conform" },
+  { owner = "SUPERLOOPENTRY", policy = "profile.tests-conform" },
+
   { owner = "SESSIONCORE", policy = "labels.mints-well-formed" },
   { owner = "SESSIONCORE", policy = "labels.mints-kind-conform" },
   { owner = "SESSIONCORE", policy = "labels.mints-unique" },
