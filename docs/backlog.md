@@ -730,7 +730,9 @@ We can leave operations in charge when every account reaches the intended server
 
 **Follow mail across machines**
 
-**Open Question (What does host mail need from the node sender?)** · `open:mail:host-mail-sequence-and-service-view` **PARKED.** The host mail contract is adopted in generic v0.6.0; the tools design record for its build is owed, covering mount covers, private process, network and IPC views, socket and namespace filtering, keyrings, the planted-socket observation and the restart table. Revisit when the node sender is built. Done when the design record lands, and its acceptance includes a wake that visits only the outboxes its events name, with per-letter cost independent of the mailbox count.
+**Open Question (What does host mail need from the node sender?)** · `open:mail:host-mail-sequence-and-service-view` **PARKED.** Generic v0.6.0 defines host mail. The design for (`prob:mail:host-service-and-coordinated-migration`) must cover mount covers, private process, network and IPC views, socket and namespace filtering, keyrings, the planted-socket observation and the restart table. Revisit when the node sender is built. Done when the design record lands, and its acceptance includes a wake that visits only the outboxes its events name, with per-letter cost independent of the mailbox count.
+
+**Problem (I need to move every loop to host mail together)** · `prob:mail:host-service-and-coordinated-migration` **PARKED.** An operator needs one command to switch all loops to host mail and a way to verify that replies survive a restart. Revisit when the node sender is built. Build the host service and its unit ``req:mail:service-and-unit``, durable recovery and retention ``req:mail:records-recovery-retention``, the mailbox mount inside the box ``req:mail:box-mount`` and round delivery ``req:mail:round-transport``. Done when one coordinated conversion under ``req:mail:migration-command`` moves all loops together, a restart recovers pending letters without duplicate delivery and a boxed worker can send a reply that reaches its owner.
 
 **On return** · before storage timer activation
 

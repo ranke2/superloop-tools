@@ -113,7 +113,13 @@ pattern = "docs/public/unpublished-labels.toml"
 pattern = "docs/shared/CHANGELOG.md"
 
 [[include.rows]]
+pattern = "docs/shared/CONTRIBUTING.md"
+
+[[include.rows]]
 pattern = "docs/shared/README.md"
+
+[[include.rows]]
+pattern = "docs/shared/gitattributes"
 
 [[include.rows]]
 pattern = "docs/shared/gitignore"

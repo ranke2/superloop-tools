@@ -1,6 +1,6 @@
 # The plan for superloop-tools · `plan:toolsplan:superloop-tools`
 
-**Pick up yesterday’s work by name. Publish a reviewed change without retyping the steps.** On 2026-12-27 the plan has 311 outstanding items. Since 0.31.0, 74 arrived and 292 left. Work on the shared Codex sign-in continues alongside both improvements.
+**Pick up yesterday’s work by name. Publish a reviewed change without retyping the steps.** On 2026-12-27 the plan has 312 outstanding items. Since 0.34.0, one arrived and none left. Work on the shared Codex sign-in continues alongside both improvements.
 
 Named host steps now have a list and a deadline after a restart. Work still in flight on the server needs a way back to the same worker.
 

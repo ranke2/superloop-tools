@@ -70,6 +70,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `superloop-file-publication`: on Windows, output roles whose paths differ only in letter case, the kind of separator, trailing dots or spaces, a verbatim prefix or a drive-relative spelling are refused as one destination.
 
+## [0.34.1] - 2026-12-28
+
+If you are upgrading from 0.31.0, follow the 0.34.0 procedure below with tools 0.34.1 and keep `superloop-lint` at 0.34.0.
+
+**Compatibility.** From 0.34.0, install the matching lane and entry together. At idle, review the door artifact digests for each door loop and run `install-door LOOP --dry-run`. If the bytes or protected inputs differ, follow the door rollout in the lane guide before resuming.
+
+### Changed
+
+- The tools already include the non-Unix Clippy fix for `superloop-file-publication`. The shared changelog now explains how library users can take the fix. Installed commands behave as before.
+
+### Backlog
+
+- Since 0.34.0, one work item entered the backlog and none left. The ten chapters now hold 312 items.
+
 ## [0.34.0] - 2026-12-27
 
 **Private Claude accounts.** If a loop already uses private Claude, stay on 0.31.0. Look for `lanes/.claude-private-active` in its entered home. This version cannot migrate that sign-in. Private dispatch would refuse `claude-pool-member-absent`. For all other loops, defer import even if the lane guide describes it. We still need to verify that renewal cannot block import completion or a repeated return. Keep the existing journals separate. Import requires host-held sources and an empty private source.
@@ -1846,7 +1860,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.34.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.34.1...HEAD
+[0.34.1]: https://github.com/coraxloop/superloop-tools/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/coraxloop/superloop-tools/compare/v0.31.0...v0.34.0
 [0.31.0]: https://github.com/coraxloop/superloop-tools/compare/v0.30.1...v0.31.0
 [0.30.1]: https://github.com/coraxloop/superloop-tools/compare/v0.30.0...v0.30.1

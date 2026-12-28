@@ -7,7 +7,7 @@ may_cite = []
 [[partitions]]
 name = "root-files"
 owner = "TOOLS"
-pattern = '( %s".gitignore" / %s"Cargo.toml" / %s"CHANGELOG.md" / %s"README.md" / %s"LICENSE-CODE" / %s"LICENSE-DOCS" / %s"public-set.toml" / %s"rust-toolchain.toml" )'
+pattern = '( %s".gitattributes" / %s".gitignore" / %s"CONTRIBUTING.md" / %s"Cargo.toml" / %s"CHANGELOG.md" / %s"README.md" / %s"LICENSE-CODE" / %s"LICENSE-DOCS" / %s"public-set.toml" / %s"rust-toolchain.toml" )'
 
 [[partitions]]
 name = "declarations"

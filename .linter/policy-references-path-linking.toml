@@ -13,6 +13,8 @@ exclude = [
   { name = "documents-licence-text", pattern = '%s"LICENSE-DOCS"' },
   # Publication selectors are data, not document citations.
   { name = "public-set-manifest", pattern = '%s"public-set.toml"' },
+  # The shared Git attributes input only declares checkout normalization.
+  { name = "shared-gitattributes", pattern = '%s"docs/shared/gitattributes"' },
   # The shared Git ignore input has no region reader; its paths are ignore patterns.
   { name = "shared-gitignore", pattern = '%s"docs/shared/gitignore"' },
   # Generated resolution rows carry addresses and selector data, not authored prose.
