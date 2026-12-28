@@ -302,3 +302,61 @@ where
     };
     Ok(Invocation { action })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Forms outside the grammar refuse with a usage status and name what is wrong.
+    ///
+    /// ´claim:runworker:a-form-outside-the-grammar-refuses-with-status-two-and-names-its-cause´
+    /// ´test:unit:forms-outside-the-grammar-refuse-by-name´
+    #[test]
+    fn forms_outside_the_grammar_refuse_by_name() {
+        for (arguments, message) in [
+            (
+                vec!["fetch", "alpha", "rw1"],
+                format!("fetch: {SECOND_BITE}"),
+            ),
+            (
+                vec!["launch", "alpha", "rw1", "--driver", "codex"],
+                format!("driver codex is not the Claude driver: {SECOND_BITE}"),
+            ),
+            (
+                vec!["prepare", "alpha", "rw1", "c0ffee"],
+                format!("missing --hub: {USAGE}"),
+            ),
+            (
+                vec!["watch", "alpha", "rw1", "--stall", "soon"],
+                String::from("--stall takes whole seconds"),
+            ),
+            (
+                vec!["watch", "alpha", "rw1", "--nope", "1"],
+                format!("unknown option --nope: {USAGE}"),
+            ),
+        ] {
+            let failure = parse_invocation(arguments).expect_err("a refused form");
+            assert_eq!(failure.status(), 2);
+            assert_eq!(failure.message(), message);
+        }
+    }
+
+    /// An accepted form carries its options, and an omitted one takes its default.
+    ///
+    /// ´claim:runworker:a-watch-carries-its-given-budget-and-the-default-stall´
+    /// ´test:unit:an-accepted-watch-carries-its-options-and-defaults´
+    #[test]
+    fn an_accepted_watch_carries_its_options_and_defaults() {
+        let invocation =
+            parse_invocation(["watch", "alpha", "rw1", "--budget=60"]).expect("an accepted form");
+        assert_eq!(
+            invocation.action,
+            Action::Watch {
+                loop_name: String::from("alpha"),
+                lane: String::from("rw1"),
+                stall: DEFAULT_STALL,
+                budget: Some(60),
+            }
+        );
+    }
+}

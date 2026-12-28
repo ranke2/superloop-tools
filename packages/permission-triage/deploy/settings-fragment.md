@@ -95,3 +95,5 @@ Rollback reverses that order: stop bypass sessions or restore their ordinary har
 /usr/bin/cp -p "$TRIAGE_STAGE/settings.before.json" "$HOME/.claude/settings.json"
 /usr/bin/cmp "$TRIAGE_STAGE/settings.before.json" "$HOME/.claude/settings.json"
 ```
+
+On Windows no fragment is rendered. The quoting shown here is that of a POSIX shell, and how the harness starts a hook command there is not measured, so the assembler refuses with `host-unsupported`. Do not register the hook by hand: how a Windows harness reads its answer, and what it decides when the hook exceeds its ceiling, is not measured.

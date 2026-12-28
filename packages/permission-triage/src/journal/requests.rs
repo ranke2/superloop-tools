@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use request_core::{Collection, Decision, Error, Request, State, transaction::Transaction};
+use request_core::{
+    Collection, Decision, Directory, Error, Request, State, transaction::Transaction,
+};
 use serde_json::{Value, json};
 
 use super::{CallerRole, DispositionDetail, DispositionOutcome, Journal, Scope};
@@ -279,6 +281,7 @@ impl Journal {
             return Err(failure("adjudicator has no registered loop authority"));
         }
         let directory = self.request_directory()?;
+        request_core::transaction::require_publication(&directory)?;
         let _lock = super::request_lock::acquire(&directory, self)?;
         let snapshot =
             request_core::transaction::snapshot(&directory, super::journal_filename(self.scope))?;
@@ -328,7 +331,9 @@ impl Journal {
         )
     }
 
-    pub(super) fn request_directory(&self) -> Result<std::fs::File, Error> {
+    /// The held root for one storage operation, after its owner uid is checked.
+    #[cfg(unix)]
+    pub(super) fn request_directory(&self) -> Result<Directory, Error> {
         let directory = self
             .root_descriptor()
             .ok_or_else(|| failure("registered descriptor absent"))?;
@@ -338,6 +343,20 @@ impl Journal {
             return Err(failure("request root owner differs"));
         }
         Ok(directory)
+    }
+
+    /// The held root for one storage operation, after its identity, owner and complete access rule
+    /// are checked.
+    ///
+    /// The journal keeps the directory's name in place, so its path selects the same directory
+    /// while this journal lives.
+    #[cfg(windows)]
+    pub(super) fn request_directory(&self) -> Result<Directory, Error> {
+        if self.root_handle.is_none() {
+            return Err(failure("registered descriptor absent"));
+        }
+        super::verify_held_root(self).map_err(failure)?;
+        Directory::open(self.state_root().map_err(failure)?).map_err(failure)
     }
 }
 

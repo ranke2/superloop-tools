@@ -263,7 +263,7 @@ impl Fixture {
         );
         let gateway = configured_gateway(state);
         let mut registration = registration(&worktree);
-        registration.mirror_remote = mirror_text.to_owned();
+        mirror_text.clone_into(&mut registration.mirror_remote);
         gateway
             .register(&registration)
             .expect("registration succeeds");
@@ -361,8 +361,8 @@ impl GitFixture {
         let gateway = configured_gateway(directory.path().join("state"));
         let mut registration = registration(&worktree);
         registration.base_commit = base_commit;
-        registration.mirror_remote = mirror_text.to_owned();
-        registration.mirror_checkout = checkout.clone();
+        mirror_text.clone_into(&mut registration.mirror_remote);
+        registration.mirror_checkout.clone_from(&checkout);
         gateway
             .register(&registration)
             .expect("Git fixture registration succeeds");
@@ -6008,7 +6008,7 @@ struct RunnerTreeGuard {
 }
 
 impl RunnerTreeGuard {
-    fn new(record: PathBuf) -> Self {
+    const fn new(record: PathBuf) -> Self {
         Self {
             record,
             armed: true,

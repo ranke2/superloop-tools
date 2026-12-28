@@ -1,13 +1,23 @@
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`changed_paths_are_judged_as_git_paths`] |  | — |
+//! | [`windows_junctions_are_omitted_from_the_snapshot`] |  | — |
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use execute_command::posix;
 
 use crate::gateway::Gateway;
 use crate::types::{Operation, OperationResult, Refusal, RefusalRule, Registration};
@@ -249,7 +259,9 @@ fn placeholder_paths(work: &mut PushWork, worktree: &Path) -> Result<Vec<String>
     candidates.dedup();
     let mut placeholders = Vec::new();
     for path in candidates {
-        if Path::new(&path).starts_with(".lane") {
+        let transport = Path::new(&path).starts_with(".lane");
+        // A link below .lane is kept on Windows, where staging could follow it.
+        if cfg!(unix) && transport {
             continue;
         }
         let metadata = match fs::symlink_metadata(worktree.join(&path)) {
@@ -262,7 +274,8 @@ fn placeholder_paths(work: &mut PushWork, worktree: &Path) -> Result<Vec<String>
         };
         let kind = metadata.file_type();
         let special = is_special_file(kind);
-        let masked_dotfile = kind.is_file()
+        let masked_dotfile = !transport
+            && kind.is_file()
             && metadata.len() == 0
             && !tracked.contains(&path)
             && Path::new(&path).components().next().is_some_and(|component| {
@@ -293,8 +306,10 @@ fn special_paths(work: &mut PushWork, worktree: &Path) -> Result<Vec<String>, i3
             let path = entry.path();
             let relative = path.strip_prefix(worktree).map_err(|_error| 1)?;
             if relative.starts_with(".git")
-                || relative.starts_with(".lane")
-                || relative == Path::new("target")
+                // Windows searches .lane as well, where staging could follow a link.
+                || (cfg!(unix) && relative.starts_with(".lane"))
+                // A linked target directory is not skipped on Windows, where staging could follow it.
+                || (relative == Path::new("target") && !(cfg!(windows) && path.is_symlink()))
             {
                 continue;
             }
@@ -305,19 +320,39 @@ fn special_paths(work: &mut PushWork, worktree: &Path) -> Result<Vec<String>, i3
             if kind.is_dir() {
                 directories.push(path);
             } else if is_special_file(kind) {
-                let name = relative.to_str().ok_or_else(|| {
+                let name = git_path(relative).ok_or_else(|| {
                     work.note_error("sandbox placeholder path is not valid UTF-8");
                     1
                 })?;
-                special.push(name.to_owned());
+                special.push(name);
             }
         }
     }
     Ok(special)
 }
 
+/// Spell a worktree-relative path the way Git lists it, with `/` between components.
+fn git_path(relative: &Path) -> Option<String> {
+    let names: Option<Vec<_>> = relative
+        .components()
+        .map(|component| component.as_os_str().to_str())
+        .collect();
+    names.map(|names| names.join("/"))
+}
+
+/// Whether Git cannot stage this file: a device node, a FIFO or a socket.
+#[cfg(unix)]
 pub fn is_special_file(kind: fs::FileType) -> bool {
     kind.is_char_device() || kind.is_fifo() || kind.is_socket()
+}
+
+/// Whether staging this entry could take in content from outside the worktree.
+///
+/// Windows files have no device, FIFO or socket type. A junction or symbolic link names
+/// another place instead, and the standard library reports both as a symbolic link.
+#[cfg(windows)]
+pub fn is_special_file(kind: fs::FileType) -> bool {
+    kind.is_symlink()
 }
 
 fn listed_paths(
@@ -486,14 +521,20 @@ fn changed_paths(
 }
 
 fn path_is_allowed(path: &str, package_paths: &[PathBuf]) -> bool {
-    let path = Path::new(path);
-    let is_repo_relative = !path.is_absolute()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::CurDir | Component::Normal(_)));
+    let components: Vec<_> = posix::components(path).collect();
+    let is_below =
+        |prefix: &str| components.starts_with(&posix::components(prefix).collect::<Vec<_>>());
+    let is_repo_relative = components.iter().all(|component| {
+        matches!(
+            component,
+            posix::Component::Current | posix::Component::Normal(_)
+        )
+    });
     is_repo_relative
-        && (path.starts_with(Path::new(".lane"))
-            || package_paths.iter().any(|prefix| path.starts_with(prefix)))
+        && (is_below(".lane")
+            || package_paths
+                .iter()
+                .any(|prefix| prefix.to_str().is_some_and(is_below)))
 }
 
 fn arguments<const N: usize>(values: [&str; N]) -> Vec<OsString> {
@@ -596,6 +637,8 @@ fn git_output(
     identity: bool,
 ) -> io::Result<Output> {
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    crate::windows::own_console_group(&mut command);
     command.arg("-C").arg(worktree).args(arguments);
     for variable in [
         "GIT_DIR",
@@ -688,4 +731,77 @@ struct PushFailure {
 
 pub fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Git path is below a package only by whole `/`-separated components.
+    ///
+    /// ´test:unit:changed-paths-are-judged-as-git-paths´
+    #[test]
+    fn changed_paths_are_judged_as_git_paths() {
+        let packages = [PathBuf::from("packages/one")];
+        for (path, allowed) in [
+            ("packages/one/src/lib.rs", true),
+            (".lane/request.json", true),
+            ("packages/one-more/src/lib.rs", false),
+            ("packages\\one\\src\\lib.rs", false),
+            ("packages/one/../two", false),
+            ("/packages/one/src/lib.rs", false),
+        ] {
+            assert_eq!(path_is_allowed(path, &packages), allowed, "{path}");
+        }
+        assert!(path_is_allowed("anything", &[PathBuf::new()]));
+    }
+
+    /// A junction is omitted in Git's spelling and its target is never entered.
+    ///
+    /// This covers the transport directory `.lane` as a junction and a junction inside it.
+    ///
+    /// ´test:unit:windows-junctions-are-omitted-from-the-snapshot´
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_are_omitted_from_the_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "lane-gateway-windows-junction-{}",
+            std::process::id()
+        ));
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("outside directory");
+        fs::write(outside.join("secret"), b"outside\n").expect("outside file");
+        let mut observed = Vec::new();
+        for (name, links) in [
+            ("linked-lane", [".lane", "nested/link", "target"]),
+            ("link-in-lane", [".lane/link", "nested/link", "target"]),
+        ] {
+            let worktree = root.join(name);
+            fs::create_dir(&worktree).expect("worktree");
+            let created = git_output(&worktree, arguments(["init", "--quiet"]), None, false)
+                .expect("git init command");
+            assert!(created.status.success(), "{created:?}");
+            for link in links {
+                // `mklink` reads a slash as the start of a switch.
+                let link: PathBuf = worktree.join(link).components().collect();
+                fs::create_dir_all(link.parent().expect("link parent")).expect("link parent");
+                crate::windows::junction(&link, &outside);
+            }
+            // An empty transport file is no sandbox placeholder.
+            if name == "link-in-lane" {
+                fs::write(worktree.join(".lane").join("empty"), b"").expect("transport file");
+            }
+            let mut work = PushWork::default();
+            let special = special_paths(&mut work, &worktree).map(BTreeSet::from_iter);
+            let omitted = placeholder_paths(&mut work, &worktree).map(BTreeSet::from_iter);
+            observed.push((links, special, omitted));
+        }
+
+        fs::remove_dir_all(&root).expect("fixture cleanup");
+        for (links, special, omitted) in observed {
+            let expected = BTreeSet::from(links.map(String::from));
+            assert_eq!(special.as_ref(), Ok(&expected));
+            assert_eq!(omitted, Ok(expected));
+        }
+    }
 }

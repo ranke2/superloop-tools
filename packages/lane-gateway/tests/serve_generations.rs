@@ -21,6 +21,9 @@
 //! |------|------|-------|
 //! | [`every_serve_generation_blocks_the_watched_signals_on_its_own_thread`] |  | — |
 
+// Unix signals and masks; windows_refusal.rs covers the refusal on Windows.
+#![cfg(unix)]
+
 use std::fs;
 mod support;
 use std::path::{Path, PathBuf};

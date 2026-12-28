@@ -1,28 +1,47 @@
 use std::any::Any;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+#[cfg(unix)]
+use std::sync::OnceLock;
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::signal::{SigSet, Signal};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, mkdirat};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::Serialize;
 
-use crate::gateway::{Gateway, GatewayError};
+use crate::gateway::{Gateway, GatewayError, replace_state_file};
 use crate::push::elapsed_millis;
 use crate::types::{
     AuditEvent, Operation, OperationResult, OutputChunk, OutputChunkRef, OutputStream,
     RESULT_SCHEMA, Refusal, RefusalRule, ServeActivity, ServeCrashReport, ServeDeathReason,
     ServeFailureKind, ServeHeartbeat, ServeLiveness, ServeProcessState, ServeStopReason,
     ValidationOutcome, WorkerFileFailure, WorkerPathClass, WorkerPathDefect, parse_request,
+};
+#[cfg(windows)]
+pub use crate::windows::read_worker_regular;
+#[cfg(windows)]
+use crate::windows::{
+    ensure_worker_directory, install_signal_watch, observed_termination_signal, prepare_state_root,
+    write_json,
 };
 
 const DEFAULT_POLL_INTERVAL_MILLIS: u64 = 500;
@@ -47,6 +66,7 @@ const HEARTBEAT_INTERVAL_ENVIRONMENT: &str = "LANE_GATEWAY_HEARTBEAT_MILLIS";
 const RUNNER_ARGV_ENVIRONMENT: &str = "LANE_GATEWAY_RUNNER_ARGV";
 const RESULT_SIZE_LIMIT_ENVIRONMENT: &str = "LANE_GATEWAY_RESULT_SIZE_LIMIT_BYTES";
 const TARGET_ROOT_ENVIRONMENT: &str = "LANE_GATEWAY_TARGET_ROOT";
+#[cfg(unix)]
 static RESULT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVE_STATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Termination signals the serve loop observes instead of dying under.
@@ -54,10 +74,13 @@ static SERVE_STATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// SIGHUP belongs here with the two deliberate stops: a serve started from a
 /// session that later goes away is sent SIGHUP by the kernel, and its default
 /// disposition ends the process just as silently as SIGTERM's would.
+#[cfg(unix)]
 const WATCHED_SIGNALS: [Signal; 3] = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP];
 /// Latest watched signal number the watch thread accepted, or zero.
+#[cfg(unix)]
 static OBSERVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// Whether this process installed the signal watch, resolved once.
+#[cfg(unix)]
 static SIGNAL_WATCH: OnceLock<bool> = OnceLock::new();
 
 /// Polling and shutdown-file settings for the gateway serve loop.
@@ -394,7 +417,11 @@ impl Gateway {
     /// failed audit/result storage, heartbeat publication, a caught panic, or
     /// an inaccessible shutdown flag path. Every returned failure attempts to
     /// publish the fixed crash report before control returns to the caller.
+    /// On Windows a request journal that admits no change ends the start before
+    /// anything is written, and therefore without that report.
     pub fn serve(&self, config: &ServeConfig) -> Result<(), GatewayError> {
+        #[cfg(windows)]
+        self.admit_request_journal()?;
         supervise_serve(self, config, |publisher| {
             self.serve_inner(config, publisher)
         })
@@ -463,6 +490,22 @@ impl Gateway {
             let started = Instant::now();
             let read = match read_request_file(&registration.worktree) {
                 Ok(read) => read,
+                // Nothing was read, so the lane keeps its state until the holder is gone.
+                Err(GatewayError::WorkerFile(failure))
+                    if failure.defect == WorkerPathDefect::Held =>
+                {
+                    if let Entry::Vacant(fault) = state.faults.entry(registration.lane.clone()) {
+                        fault.insert(failure);
+                        self.audit_worker_file_failure(
+                            &registration.lane,
+                            None,
+                            failure.path_class,
+                            failure.defect,
+                            false,
+                        )?;
+                    }
+                    continue;
+                }
                 Err(GatewayError::WorkerFile(failure)) => {
                     if state.faults.get(&registration.lane) == Some(&failure) {
                         continue;
@@ -608,7 +651,13 @@ impl Gateway {
         let mut state = ServeRequestState::default();
         for registration in self.registrations()? {
             let request = match read_request_file(&registration.worktree) {
-                Err(GatewayError::WorkerFile(_failure)) => continue,
+                Err(GatewayError::WorkerFile(failure)) => {
+                    // The loop decides on the first read after the holder is gone.
+                    if failure.defect == WorkerPathDefect::Held {
+                        state.deferred_seed.insert(registration.lane);
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
                 Ok(read) => match read {
                     RequestRead::Absent => continue,
@@ -740,9 +789,9 @@ struct ServeRequestState {
     seen: BTreeMap<String, Vec<u8>>,
     /// Consecutive unfinished reads of the current episode, per lane.
     unfinished_cycles: BTreeMap<String, u32>,
-    /// Lanes whose startup read found a file its writer had not finished.
+    /// Lanes whose startup read found an unfinished or held file.
     deferred_seed: BTreeSet<String>,
-    /// The last path defect already refused for this lane.
+    /// The last path defect already refused, or recorded as held, for this lane.
     faults: BTreeMap<String, WorkerFileFailure>,
 }
 
@@ -788,6 +837,7 @@ fn read_request_file(worktree: &Path) -> Result<RequestRead, GatewayError> {
 /// # Errors
 ///
 /// Returns a typed worker failure for a refused path or read error.
+#[cfg(unix)]
 pub fn read_worker_regular(
     worktree: &Path,
     relative: &str,
@@ -840,6 +890,7 @@ pub fn read_worker_regular(
     Ok(Some(bytes))
 }
 
+#[cfg(unix)]
 fn file_type_defect(kind: fs::FileType) -> WorkerPathDefect {
     if kind.is_fifo() {
         WorkerPathDefect::Fifo
@@ -852,10 +903,12 @@ fn file_type_defect(kind: fs::FileType) -> WorkerPathDefect {
     }
 }
 
+#[cfg(unix)]
 const fn worker_failure(path_class: WorkerPathClass, defect: WorkerPathDefect) -> GatewayError {
     GatewayError::WorkerFile(WorkerFileFailure { path_class, defect })
 }
 
+#[cfg(unix)]
 fn worker_errno(
     path_class: WorkerPathClass,
     error: nix::errno::Errno,
@@ -879,6 +932,7 @@ fn worker_errno(
     worker_failure(path_class, defect)
 }
 
+#[cfg(unix)]
 fn worker_io(path_class: WorkerPathClass, error: &io::Error, write: bool) -> GatewayError {
     match error.raw_os_error() {
         Some(code) => worker_errno(path_class, nix::errno::Errno::from_raw(code), write),
@@ -1065,15 +1119,17 @@ where
             );
         }
     };
-    let outcome = catch_unwind(AssertUnwindSafe(|| serve_inner(&publisher)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        serve_inner(&publisher).and_then(|()| observed_termination_signal())
+    }));
     publisher.mark_stopped(match &outcome {
-        Ok(Ok(())) => observed_termination_signal().unwrap_or(ServeStopReason::ShutdownFlag),
+        Ok(Ok(signal)) => signal.unwrap_or(ServeStopReason::ShutdownFlag),
         Ok(Err(_error)) => ServeStopReason::Error,
         Err(_payload) => ServeStopReason::Panic,
     });
     let publisher_result = publisher.stop_and_join();
     let failure = match outcome {
-        Ok(Ok(())) => match publisher_result {
+        Ok(Ok(_signal)) => match publisher_result {
             Ok(()) => return Ok(()),
             Err(error) => SupervisedFailure::Error(error),
         },
@@ -1163,8 +1219,12 @@ pub fn write_state_json_atomic(
     let parent = path
         .parent()
         .ok_or(GatewayError::CorruptState("serve_state_path"))?;
+    #[cfg(unix)]
     fs::create_dir_all(parent)
         .map_err(|source| GatewayError::io("create_serve_state_directory", source))?;
+    // The heartbeat can be the first file of a new state root.
+    #[cfg(windows)]
+    prepare_state_root(parent)?;
     let sequence = SERVE_STATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(
         ".{temporary_stem}.{}.{sequence}.tmp",
@@ -1181,7 +1241,7 @@ pub fn write_state_json_atomic(
         return Err(GatewayError::io("write_serve_state", source));
     }
     drop(file);
-    if let Err(source) = fs::rename(&temporary, path) {
+    if let Err(source) = replace_state_file(&temporary, path) {
         drop(fs::remove_file(&temporary));
         return Err(GatewayError::io("publish_serve_state", source));
     }
@@ -1201,6 +1261,7 @@ pub fn write_state_json_atomic(
 /// stops at its next check and exits through the ordinary stopped-heartbeat
 /// path. `std::process::Command` restores an empty mask in each child before
 /// exec, so a runner subprocess is unaffected by the block.
+#[cfg(unix)]
 fn install_signal_watch() -> Result<(), GatewayError> {
     let mut watched = SigSet::empty();
     for signal in WATCHED_SIGNALS {
@@ -1233,6 +1294,7 @@ fn install_signal_watch() -> Result<(), GatewayError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn signal_watch_error() -> GatewayError {
     GatewayError::io(
         "install_signal_watch",
@@ -1241,13 +1303,30 @@ fn signal_watch_error() -> GatewayError {
 }
 
 /// The stop reason of a watched signal this process has already accepted.
-fn observed_termination_signal() -> Option<ServeStopReason> {
-    match Signal::try_from(OBSERVED_SIGNAL.load(Ordering::Relaxed)) {
-        Ok(Signal::SIGTERM) => Some(ServeStopReason::SignalTerminate),
-        Ok(Signal::SIGINT) => Some(ServeStopReason::SignalInterrupt),
-        Ok(Signal::SIGHUP) => Some(ServeStopReason::SignalHangup),
-        _ => None,
-    }
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // The Windows sibling can fail.
+fn observed_termination_signal() -> Result<Option<ServeStopReason>, GatewayError> {
+    Ok(
+        match Signal::try_from(OBSERVED_SIGNAL.load(Ordering::Relaxed)) {
+            Ok(Signal::SIGTERM) => Some(ServeStopReason::SignalTerminate),
+            Ok(Signal::SIGINT) => Some(ServeStopReason::SignalInterrupt),
+            Ok(Signal::SIGHUP) => Some(ServeStopReason::SignalHangup),
+            _ => None,
+        },
+    )
+}
+
+/// Whether procfs has no entry for the publisher.
+#[cfg(unix)]
+fn publisher_is_gone(pid: u32) -> bool {
+    !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Whether the host shows that the publisher has ended. A refused observation does not.
+#[cfg(windows)]
+fn publisher_is_gone(pid: u32) -> bool {
+    use superloop_cli_common::bound_roots::{ProcessObservation, pid_live_from_proc};
+    pid_live_from_proc(pid) == ProcessObservation::Dead
 }
 
 /// Judge one published heartbeat without trusting its writer to still exist.
@@ -1262,7 +1341,7 @@ pub fn heartbeat_liveness(heartbeat: &ServeHeartbeat, now_unix_ms: u64) -> Serve
     if heartbeat.process_state == ServeProcessState::Stopped {
         return ServeLiveness::Stopped;
     }
-    if !Path::new("/proc").join(heartbeat.pid.to_string()).exists() {
+    if publisher_is_gone(heartbeat.pid) {
         return ServeLiveness::Dead(ServeDeathReason::ProcessGone);
     }
     if now_unix_ms.saturating_sub(heartbeat.heartbeat_unix_ms)
@@ -1280,7 +1359,7 @@ pub fn heartbeat_liveness(heartbeat: &ServeHeartbeat, now_unix_ms: u64) -> Serve
 /// would say an operator asked for the stop when nothing did, and the reader
 /// would have to consult `stop_reason` to find that out.
 fn stop_activity(shutdown_file: &Path) -> Result<Option<ServeActivity>, GatewayError> {
-    if observed_termination_signal().is_some() {
+    if observed_termination_signal()?.is_some() {
         return Ok(Some(ServeActivity::SignalStop));
     }
     if shutdown_requested(shutdown_file)? {
@@ -1439,6 +1518,7 @@ fn chunk_file_name(seq: Option<u64>, index: usize) -> String {
     format!("result-{sequence}-{index:04}.json")
 }
 
+#[cfg(unix)]
 fn write_json(
     worktree: &Path,
     relative: &str,
@@ -1529,6 +1609,7 @@ fn write_json(
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_worker_directory(worktree: &Path, relative: &str) -> Result<(), GatewayError> {
     let mut parent = open(
         worktree,
@@ -1567,4 +1648,267 @@ fn ensure_worker_directory(worktree: &Path, relative: &str) -> Result<(), Gatewa
         .map_err(|error| worker_errno(WorkerPathClass::ProtocolDirectory, error, true))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod held_file_tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+    use crate::types::Registration;
+
+    const LANE: &str = "lane-a";
+
+    struct Fixture {
+        root: PathBuf,
+        worktree: PathBuf,
+        gateway: Gateway,
+        registration: Registration,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "lane-gateway-held-files-{name}-{}",
+                std::process::id()
+            ));
+            let worktree = root.join("worktree");
+            fs::create_dir_all(worktree.join(".lane")).expect("worktree");
+            // The request journal of this loop is empty.
+            let helper = root.join("requests.cmd");
+            fs::write(
+                &helper,
+                "@set /p input=\r\n@echo {\"rows\":[]}\r\n@exit /b 0\r\n",
+            )
+            .expect("request helper");
+            let channel = crate::RequestChannel::new(helper, root.clone(), "fixture".to_owned())
+                .expect("request channel");
+            let state = root.join("state");
+            let gateway = Gateway::new(&state).with_request_channel(channel);
+            gateway.ensure_layout().expect("state layout");
+            let source = crate::windows::registration_source(LANE, &worktree);
+            fs::write(state.join(format!("registrations/{LANE}.toml")), &source)
+                .expect("registration");
+            Self {
+                root,
+                worktree,
+                gateway,
+                registration: Registration::from_toml(&source).expect("valid registration"),
+            }
+        }
+
+        /// A publisher whose own cadence stays out of the test.
+        fn publisher(&self) -> ServeHeartbeatPublisher {
+            let heartbeat = ServeHeartbeat::new(std::process::id(), 0, 60_000);
+            ServeHeartbeatPublisher::start(
+                self.gateway.serve_heartbeat_path(),
+                60_000,
+                Arc::new(Mutex::new(heartbeat)),
+            )
+            .expect("publisher")
+        }
+
+        fn result(&self) -> Vec<u8> {
+            fs::read(self.worktree.join(".lane/result.json")).expect("result")
+        }
+
+        fn events(&self) -> Vec<AuditEvent> {
+            let records = self.gateway.audit_records(LANE).expect("audit");
+            records.into_iter().map(|record| record.event).collect()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.root));
+        }
+    }
+
+    /// Hold a file or directory without sharing, once a scanner has let go of it.
+    fn hold(path: &Path) -> fs::File {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        for _ in 0..200 {
+            if let Ok(held) = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+            {
+                return held;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} stays in use", path.display());
+    }
+
+    fn held_event(
+        seq: Option<u64>,
+        path_class: WorkerPathClass,
+        unpublishable: bool,
+    ) -> AuditEvent {
+        AuditEvent::WorkerFileRefused {
+            lane: LANE.to_owned(),
+            seq,
+            path_class,
+            defect: WorkerPathDefect::Held,
+            unpublishable,
+        }
+    }
+
+    /// A served request that another program holds for longer than the waiting bound stays
+    /// served, also when the hold covers startup or the whole worktree. Each episode leaves one
+    /// audit record, and the next request is answered.
+    ///
+    /// ´test:unit:windows-held-request-keeps-its-lane-state´
+    #[test]
+    fn windows_held_request_keeps_its_lane_state() {
+        let fixture = Fixture::new("request");
+        let gateway = &fixture.gateway;
+        let request = fixture.worktree.join(".lane/request.json");
+        let served = br#"{"schema":1,"seq":5,"op":"push"}"#;
+        fs::write(&request, served).expect("served request");
+        fs::write(fixture.worktree.join(".lane/result.json"), b"kept").expect("served result");
+        fs::write(gateway.state_dir().join("watermarks").join(LANE), b"5\n").expect("watermark");
+
+        let config = ServeConfig::for_gateway(gateway);
+        let publisher = fixture.publisher();
+        let mut state = ServeRequestState::default();
+        for held_at_start in [false, true] {
+            let held = held_at_start.then(|| hold(&request));
+            state = gateway.seed_seen_requests().expect("startup");
+            assert_eq!(state.seen.contains_key(LANE), !held_at_start);
+            drop(held);
+            for path in [&request, &fixture.worktree] {
+                let held = hold(path);
+                for _ in 0..INCOMPLETE_REQUEST_CYCLE_BOUND + 2 {
+                    gateway
+                        .serve_cycle(&mut state, &config, &publisher)
+                        .expect("cycle while held");
+                }
+                drop(held);
+                gateway
+                    .serve_cycle(&mut state, &config, &publisher)
+                    .expect("cycle after the release");
+                assert_eq!(state.seen.get(LANE).map(Vec::as_slice), Some(&served[..]));
+                assert_eq!(fixture.result(), b"kept");
+            }
+        }
+        let episodes = [WorkerPathClass::Request, WorkerPathClass::Worktree]
+            .map(|path_class| held_event(None, path_class, false));
+        assert_eq!(fixture.events(), [episodes.clone(), episodes].concat());
+
+        fs::write(&request, br#"{"schema":1,"seq":4,"op":"push"}"#).expect("next request");
+        gateway
+            .serve_cycle(&mut state, &config, &publisher)
+            .expect("cycle with the next request");
+        let answer: OperationResult = serde_json::from_slice(&fixture.result()).expect("answer");
+        assert_eq!(
+            answer.refusal.map(|refusal| refusal.rule),
+            Some(RefusalRule::SequenceRegression)
+        );
+        publisher.stop_and_join().expect("publisher stops");
+    }
+
+    /// Four cycles wait for the writer and the fifth refuses what it sees. A request that is
+    /// finished after the fourth is answered on its merits. Each episode leaves one record.
+    ///
+    /// ´test:unit:windows-unfinished-request-is-refused-in-its-fifth-cycle´
+    #[test]
+    fn windows_unfinished_request_is_refused_in_its_fifth_cycle() {
+        let fixture = Fixture::new("unfinished");
+        let gateway = &fixture.gateway;
+        let request = fixture.worktree.join(".lane/request.json");
+        let run = br#"{"schema":1,"seq":1,"op":"run","command":"clippy"}"#;
+        let config = ServeConfig::for_gateway(gateway);
+        let publisher = fixture.publisher();
+        let mut state = gateway.seed_seen_requests().expect("startup");
+        let mut cycles = |count| {
+            for _ in 0..count {
+                gateway
+                    .serve_cycle(&mut state, &config, &publisher)
+                    .expect("cycle");
+            }
+        };
+        let answered = || {
+            let answer: OperationResult =
+                serde_json::from_slice(&fixture.result()).expect("answer");
+            (answer.seq, answer.refusal.map(|refusal| refusal.rule))
+        };
+
+        fs::write(&request, b"").expect("empty request");
+        cycles(4);
+        assert!(!fixture.worktree.join(".lane/result.json").exists());
+        fs::write(&request, run).expect("finished request");
+        cycles(1);
+        let on_its_merits = (Some(1), Some(RefusalRule::NoSnapshot));
+        assert_eq!(answered(), on_its_merits);
+
+        fs::write(&request, &run[..20]).expect("request prefix");
+        cycles(4);
+        assert_eq!(answered(), on_its_merits);
+        cycles(1);
+        assert_eq!(answered(), (None, Some(RefusalRule::MalformedJson)));
+        cycles(6);
+
+        let mut unfinished = Vec::new();
+        let mut refusals = Vec::new();
+        for event in fixture.events() {
+            match event {
+                AuditEvent::RequestUnfinished { bytes, .. } => unfinished.push(bytes),
+                AuditEvent::Refusal { refusal } => refusals.push(refusal.rule),
+                _ => {}
+            }
+        }
+        assert_eq!(unfinished, [0, 20]);
+        assert_eq!(
+            refusals,
+            [RefusalRule::NoSnapshot, RefusalRule::MalformedJson]
+        );
+        publisher.stop_and_join().expect("publisher stops");
+    }
+
+    /// A newer shared result survives an older terminal result, whether its holder lets go
+    /// during the bounded wait or keeps it. A free older result is replaced.
+    ///
+    /// ´test:unit:windows-held-newer-result-is-never-replaced´
+    #[test]
+    fn windows_held_newer_result_is_never_replaced() {
+        let fixture = Fixture::new("result");
+        let result = |seq| {
+            OperationResult::completed_run(seq, 1, String::new(), 0, String::new(), String::new())
+        };
+        let publish = |seq| {
+            fixture
+                .gateway
+                .publish_terminal_proposal_result(&fixture.registration, &result(seq), 1024)
+                .expect("the service goes on");
+            let own = format!(".lane/proposals/{seq}.json");
+            assert!(fixture.worktree.join(own).is_file());
+        };
+        write_result(&fixture.worktree, &result(9), 1024).expect("newer result");
+        let newer = fixture.result();
+        let path = fixture.worktree.join(".lane/result.json");
+
+        let held = hold(&path);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        publish(3);
+        release.join().expect("release");
+        assert_eq!(fixture.result(), newer);
+        assert_eq!(fixture.events(), []);
+
+        let held = hold(&path);
+        publish(4);
+        drop(held);
+        assert_eq!(fixture.result(), newer);
+        assert_eq!(
+            fixture.events(),
+            [held_event(Some(4), WorkerPathClass::Result, true)]
+        );
+
+        publish(10);
+        assert_ne!(fixture.result(), newer);
+    }
 }

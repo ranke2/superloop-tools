@@ -1,3 +1,6 @@
+// Linux fixtures; windows_refusals.rs covers the refusals on Windows.
+#![cfg(target_os = "linux")]
+
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 

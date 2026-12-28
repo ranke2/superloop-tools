@@ -1351,6 +1351,7 @@ fn run_addressed_mutation(
         return Err(failure("operation identity"));
     }
     let directory = journal.request_directory()?;
+    request_core::transaction::require_publication(&directory)?;
     let _outer = super::request_lock::acquire(&directory, journal)?;
     let store = request_core::serial::open(&directory)?;
     let registry = kinds();
@@ -2988,6 +2989,7 @@ impl Journal {
         check_scoped_records(plan)?;
         let directory = self.request_directory()?;
         let _lock = if commit {
+            request_core::transaction::require_publication(&directory)?;
             Some(super::request_lock::acquire(&directory, self)?)
         } else {
             None
@@ -3067,6 +3069,22 @@ impl Journal {
     }
 }
 
+/// The directory that holds the journal fixtures.
+#[cfg(all(test, unix))]
+pub(super) fn fixture_base() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+/// The directory that holds the journal fixtures, in its plain form. A state root is refused
+/// under a link, a short name or a verbatim prefix.
+#[cfg(all(test, windows))]
+pub(super) fn fixture_base() -> std::path::PathBuf {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .expect("temporary directory");
+    crate::role::local_path(&base).expect("local temporary directory")
+}
+
 #[cfg(test)]
 #[path = "owner_index_tests.rs"]
 mod index_tests;
@@ -3074,15 +3092,27 @@ mod index_tests;
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)] // Fixture JSON has fixed fields and an absent one must fail visibly.
 mod addressed_tests {
+    #[cfg(unix)]
     use super::super::{approval_consumed_value, requests::disposition};
     use super::*;
+    #[cfg(unix)]
     use std::fs::File;
+    #[cfg(unix)]
     use std::io::Read as _;
+    #[cfg(unix)]
     use std::io::Write as _;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(windows)]
+    use superloop_cli_common::platform::{
+        access::{AccessPolicy, create_dir_with},
+        dir::Dir,
+        identity::Principal,
+    };
 
     fn routed_door(command: &str, document: &Value) -> Result<ValidatedServiceEnvelope, Error> {
         let id = "a".repeat(64);
@@ -3284,16 +3314,18 @@ mod addressed_tests {
             _: &ValidatedServiceCommand,
             _: Option<&CheckedRequest>,
         ) -> Result<StagedServiceAnswer, Error> {
-            panic!("a wrong gateway binding must refuse before staging")
+            panic!("a refused service command must not reach staging")
         }
     }
 
+    #[cfg(unix)]
     struct StageProbe<'a> {
         other_id: Option<&'a str>,
         omit_withdrawal: bool,
         false_claim: bool,
     }
 
+    #[cfg(unix)]
     impl ServiceStager for StageProbe<'_> {
         fn stage_service(
             &self,
@@ -3318,8 +3350,10 @@ mod addressed_tests {
         }
     }
 
+    #[cfg(unix)]
     struct SwallowedStageRefusal;
 
+    #[cfg(unix)]
     impl ServiceStager for SwallowedStageRefusal {
         fn stage_service(
             &self,
@@ -3340,11 +3374,13 @@ mod addressed_tests {
         }
     }
 
+    #[cfg(unix)]
     struct ExtraDecidedRow<'a> {
         other_id: &'a str,
         caller: &'a CallerRole,
     }
 
+    #[cfg(unix)]
     impl ServiceStager for ExtraDecidedRow<'_> {
         fn stage_service(
             &self,
@@ -3366,8 +3402,10 @@ mod addressed_tests {
         }
     }
 
+    #[cfg(unix)]
     struct ServiceDomains;
 
+    #[cfg(unix)]
     impl NestedSchemas for ServiceDomains {
         fn kind(&self, name: &str) -> Option<bool> {
             EmptyDomains.kind(name)
@@ -3401,6 +3439,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:service-stage-confines-the-named-row-and-engine-transition´
+    #[cfg(unix)]
     #[test]
     fn service_stage_confines_the_named_row_and_engine_transition() {
         let (directory, review, ids) = populated_owner(0);
@@ -3481,6 +3520,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:service-stage-refuses-a-suppressed-error-after-a-write´
+    #[cfg(unix)]
     #[test]
     fn service_stage_refuses_a_suppressed_error_after_a_write() {
         let (directory, review, ids) = populated_owner(0);
@@ -3521,6 +3561,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:service-stage-refuses-an-extra-decided-row´
+    #[cfg(unix)]
     #[test]
     fn service_stage_refuses_an_extra_decided_row() {
         let (directory, review, ids) = populated_owner(0);
@@ -3570,6 +3611,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:service-stage-refuses-an-unnecessary-departed-row-rewrite´
+    #[cfg(unix)]
     #[test]
     fn service_stage_refuses_an_unnecessary_departed_row_rewrite() {
         let (directory, _review, ids) = populated_owner(0);
@@ -3630,6 +3672,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-service-checks-gateway-binding-before-staging´
+    #[cfg(unix)]
     #[test]
     fn addressed_service_checks_gateway_binding_before_staging() {
         let (directory, review, ids) = populated_owner(0);
@@ -3672,6 +3715,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-service-refuses-an-unmatched-caller-before-replay´
+    #[cfg(unix)]
     #[test]
     fn addressed_service_refuses_an_unmatched_caller_before_replay() {
         let (directory, review, ids) = populated_owner(0);
@@ -3807,6 +3851,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:permission-evidence-commits-a-canonical-initial-source´
+    #[cfg(unix)]
     #[test]
     fn permission_evidence_commits_a_canonical_initial_source() {
         let (directory, review) = empty_owner();
@@ -3850,6 +3895,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-owner-requires-a-registered-orchestrator´
+    #[cfg(unix)]
     #[test]
     fn addressed_owner_requires_a_registered_orchestrator() {
         let (directory, review) = empty_owner();
@@ -3904,6 +3950,7 @@ mod addressed_tests {
         );
     }
 
+    #[cfg(unix)]
     fn approved_owner() -> (FixtureRoot, super::super::ReviewJournal, CallerRole, String) {
         let (directory, review) = empty_owner();
         let caller = addressed_caller(directory.path());
@@ -3954,6 +4001,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-audit-filing-without-approval-is-empty´
+    #[cfg(unix)]
     #[test]
     fn addressed_audit_filing_without_approval_is_empty() {
         let (directory, review) = empty_owner();
@@ -3988,6 +4036,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-without-store-grants-nothing´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_without_store_grants_nothing() {
         let directory = FixtureRoot::new();
@@ -4021,6 +4070,7 @@ mod addressed_tests {
         assert!(!directory.path().join("store").exists());
     }
 
+    #[cfg(unix)]
     fn approved_owner_for_real_hook(foreign: u32) -> (FixtureRoot, PathBuf) {
         let (directory, review) = empty_owner();
         let extras = directory.path().with_extension("hook-extras");
@@ -4079,6 +4129,7 @@ mod addressed_tests {
         (directory, checkout)
     }
 
+    #[cfg(unix)]
     fn add_foreign_history(
         directory: &FixtureRoot,
         review: &super::super::ReviewJournal,
@@ -4160,6 +4211,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-probe-fixture´
+    #[cfg(unix)]
     #[test]
     #[ignore = "manual helper startup measurement"]
     fn addressed_approval_probe_fixture() {
@@ -4175,6 +4227,7 @@ mod addressed_tests {
         std::mem::forget(directory);
     }
 
+    #[cfg(unix)]
     fn write_foreign_legacy_evidence(root: &Path, count: u32) {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -4201,6 +4254,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-probe-child´
+    #[cfg(unix)]
     #[test]
     #[ignore = "manual helper startup measurement"]
     fn addressed_approval_probe_child() {
@@ -4225,6 +4279,7 @@ mod addressed_tests {
         );
     }
 
+    #[cfg(unix)]
     fn approval_prefix() -> KeyPrefix {
         KeyPrefix::new(
             Table::Approvals,
@@ -4248,6 +4303,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-hook-escalation-files-once´
+    #[cfg(unix)]
     #[test]
     fn addressed_hook_escalation_files_once() {
         let (_directory, review, caller, _id) = approved_owner();
@@ -4290,6 +4346,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-helper-document-files-once´
+    #[cfg(unix)]
     #[test]
     fn addressed_helper_document_files_once() {
         let (_directory, _review, caller, _id) = approved_owner();
@@ -4331,6 +4388,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-helper-use-replays-without-second-consumption´
+    #[cfg(unix)]
     #[test]
     fn addressed_helper_use_replays_without_second_consumption() {
         let (_directory, _review, caller, _id) = approved_owner();
@@ -4379,6 +4437,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-hook-helper-child´
+    #[cfg(unix)]
     #[test]
     #[ignore = "invoked only as a real helper process"]
     fn addressed_hook_helper_child() {
@@ -4404,6 +4463,7 @@ mod addressed_tests {
             .expect("publish helper reply");
     }
 
+    #[cfg(unix)]
     fn real_helper_round(root: &Path, input: &[u8]) -> super::super::AddressedHookReply {
         let reply_path = root.join("addressed-helper-reply.json");
         let _cleanup = std::fs::remove_file(&reply_path);
@@ -4442,6 +4502,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-helper-process-checks-its-own-custody´
+    #[cfg(unix)]
     #[test]
     fn addressed_helper_process_checks_its_own_custody() {
         let (directory, _review, caller, _id) = approved_owner();
@@ -4471,6 +4532,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-sink-replays-an-identical-helper-answer´
+    #[cfg(unix)]
     #[test]
     fn addressed_sink_replays_an_identical_helper_answer() {
         use crate::hook::EscalationSink as _;
@@ -4500,6 +4562,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-real-hook-child´
+    #[cfg(unix)]
     #[test]
     #[ignore = "invoked only as a real hook process"]
     fn addressed_real_hook_child() {
@@ -4572,6 +4635,7 @@ mod addressed_tests {
         .expect("publish hook diagnostic");
     }
 
+    #[cfg(unix)]
     fn prepared_real_hook(foreign: u32) -> (FixtureRoot, PathBuf, PathBuf, PathBuf) {
         let (directory, checkout) = approved_owner_for_real_hook(foreign);
         let root = directory.path();
@@ -4600,6 +4664,7 @@ mod addressed_tests {
         (directory, checkout, registry, cli)
     }
 
+    #[cfg(unix)]
     fn real_hook_command(
         root: &Path,
         checkout: &Path,
@@ -4630,6 +4695,7 @@ mod addressed_tests {
         command
     }
 
+    #[cfg(unix)]
     fn real_hook_case(scenario: &str) -> (Value, String) {
         let (directory, checkout, registry, cli) = prepared_real_hook(0);
         let root = directory.path();
@@ -4653,6 +4719,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-real-hook-uses-approval-through-helper´
+    #[cfg(unix)]
     #[test]
     fn addressed_real_hook_uses_approval_through_helper() {
         let (answer, diagnostic) = real_hook_case("");
@@ -4664,6 +4731,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-real-hook-files-unapproved-escalation-through-helper´
+    #[cfg(unix)]
     #[test]
     fn addressed_real_hook_files_unapproved_escalation_through_helper() {
         let (directory, checkout, registry, cli) = prepared_real_hook(0);
@@ -4699,6 +4767,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-real-hook-refuses-uncertain-helper-answers´
+    #[cfg(unix)]
     #[test]
     fn addressed_real_hook_refuses_uncertain_helper_answers() {
         for scenario in [
@@ -4728,6 +4797,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:two-real-hooks-consume-only-one-approval´
+    #[cfg(unix)]
     #[test]
     fn two_real_hooks_consume_only_one_approval() {
         let (directory, checkout, registry, cli) = prepared_real_hook(0);
@@ -4777,6 +4847,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:uncertain-real-hook-repeat-never-credits-another-operation´
+    #[cfg(unix)]
     #[test]
     fn uncertain_real_hook_repeat_never_credits_another_operation() {
         let (directory, checkout, registry, cli) = prepared_real_hook(0);
@@ -4825,6 +4896,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-full-hook-measurement´
+    #[cfg(unix)]
     #[test]
     #[ignore = "manual hook and helper latency measurement"]
     fn addressed_full_hook_measurement() {
@@ -4860,6 +4932,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-audit-selects-without-consuming´
+    #[cfg(unix)]
     #[test]
     fn addressed_audit_selects_without_consuming() {
         let (directory, review, caller, _id) = approved_owner();
@@ -4940,6 +5013,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-audit-does-not-read-foreign-history´
+    #[cfg(unix)]
     #[test]
     #[cfg(debug_assertions)]
     fn addressed_audit_does_not_read_foreign_history() {
@@ -5012,6 +5086,7 @@ mod addressed_tests {
         )));
     }
 
+    #[cfg(unix)]
     #[cfg(debug_assertions)]
     fn access_counts(
         trace: &[request_core::serial::Access],
@@ -5032,6 +5107,7 @@ mod addressed_tests {
         counts
     }
 
+    #[cfg(unix)]
     #[cfg(debug_assertions)]
     fn traced_hook_changes(foreign: u32) -> [BTreeMap<(&'static str, &'static str), usize>; 2] {
         use request_core::serial::{start_test_trace, take_test_trace};
@@ -5068,6 +5144,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-hook-filing-and-use-ignore-foreign-events´
+    #[cfg(unix)]
     #[test]
     #[cfg(debug_assertions)]
     fn addressed_hook_filing_and_use_ignore_foreign_events() {
@@ -5097,6 +5174,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-permission-decision-binds-the-approval-member´
+    #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)] // The fixture files, decides and consumes one canonical source.
     fn addressed_permission_decision_binds_the_approval_member() {
@@ -5242,6 +5320,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-checks-digest-before-saved-replay´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_checks_digest_before_saved_replay() {
         let (_directory, review, caller, _id) = approved_owner();
@@ -5273,6 +5352,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-retries-an-empty-selection-under-the-same-identity´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_retries_an_empty_selection_under_the_same_identity() {
         let (directory, review) = empty_owner();
@@ -5348,6 +5428,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-bad-digest-and-leaves-nonmatching-source´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_bad_digest_and_leaves_nonmatching_source() {
         let (_directory, review, caller, _id) = approved_owner();
@@ -5406,6 +5487,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-has-one-consumer-under-contention´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_has_one_consumer_under_contention() {
         let (_directory, review, caller, _id) = approved_owner();
@@ -5457,8 +5539,10 @@ mod addressed_tests {
         );
     }
 
+    #[cfg(unix)]
     struct RejectSelectedAnswer;
 
+    #[cfg(unix)]
     impl NestedSchemas for RejectSelectedAnswer {
         fn kind(&self, name: &str) -> Option<bool> {
             ChangeDomains.kind(name)
@@ -5486,6 +5570,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-a-reached-invalid-answer´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_a_reached_invalid_answer() {
         let (_directory, review, caller, _id) = approved_owner();
@@ -5521,6 +5606,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-decision-disposition-divergence´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_decision_disposition_divergence() {
         let (directory, review, caller, id) = approved_owner();
@@ -5563,6 +5649,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-duplicate-disposition´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_duplicate_disposition() {
         let (directory, review, caller, id) = approved_owner();
@@ -5612,6 +5699,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-wrong-request-event´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_wrong_request_event() {
         let (directory, _review) = empty_owner();
@@ -5653,6 +5741,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-refuses-duplicate-consumption´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_refuses_duplicate_consumption() {
         let (directory, review, caller, id) = approved_owner();
@@ -5700,6 +5789,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-approval-does-not-recreate-consumed-membership´
+    #[cfg(unix)]
     #[test]
     fn addressed_approval_does_not_recreate_consumed_membership() {
         let (directory, review, caller, _id) = approved_owner();
@@ -5754,8 +5844,10 @@ mod addressed_tests {
         );
     }
 
+    #[cfg(unix)]
     struct ChangeDomains;
 
+    #[cfg(unix)]
     impl NestedSchemas for ChangeDomains {
         fn kind(&self, name: &str) -> Option<bool> {
             EmptyDomains.kind(name)
@@ -5789,10 +5881,13 @@ mod addressed_tests {
         }
     }
 
+    /// The orchestrator of the loop that registers `root`.
+    #[cfg(unix)]
     fn addressed_caller(root: &Path) -> CallerRole {
         addressed_caller_at(root, "/workspace/project")
     }
 
+    #[cfg(unix)]
     fn addressed_caller_at(root: &Path, cwd: &str) -> CallerRole {
         let entry = format!(
             "LOOP_NAME=loop-one\nLOOP_CWD={cwd}\nLOOP_SID=main\nLOOP_STATE_ROOT={}\n",
@@ -5801,6 +5896,27 @@ mod addressed_tests {
         let entries = BTreeMap::from([("loop-one.env".to_owned(), entry.into_bytes())]);
         let registry = crate::parse_registry(b"loop-one.env\n", &entries);
         let role = crate::resolve_role(Some(&registry), 4_000_000_000, "main", cwd, None, false);
+        assert!(role.is_orchestrator());
+        role
+    }
+
+    /// The orchestrator of the loop that registers `root`, known by this process's token.
+    #[cfg(windows)]
+    fn addressed_caller(root: &Path) -> CallerRole {
+        let entry = format!(
+            "LOOP_NAME=loop-one\nLOOP_CWD=C:\\workspace\\project\nLOOP_SID=main\nLOOP_STATE_ROOT={}\n",
+            root.display()
+        );
+        let entries = BTreeMap::from([("loop-one.env".to_owned(), entry.into_bytes())]);
+        let registry = crate::parse_registry(b"loop-one.env\n", &entries);
+        let role = crate::resolve_role(
+            Some(&registry),
+            crate::role::effective_uid().expect("own token"),
+            "main",
+            "C:\\workspace\\project",
+            None,
+            false,
+        );
         assert!(role.is_orchestrator());
         role
     }
@@ -5837,6 +5953,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-owner-current-state-and-outcome-replay´
+    #[cfg(unix)]
     #[allow(clippy::too_many_lines)] // Keep the command sequence and its replay evidence together.
     #[test]
     fn addressed_owner_current_state_and_outcome_replay() {
@@ -6041,6 +6158,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-owner-refuses-a-late-bad-member-atomically´
+    #[cfg(unix)]
     #[test]
     fn addressed_owner_refuses_a_late_bad_member_atomically() {
         let (directory, review) = empty_owner();
@@ -6119,6 +6237,8 @@ mod addressed_tests {
     struct FixtureRoot(PathBuf);
 
     impl FixtureRoot {
+        /// A fresh root with mode 0700.
+        #[cfg(unix)]
         fn new() -> Self {
             let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
@@ -6129,6 +6249,22 @@ mod addressed_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
                 .expect("private fixture root");
             Self(path)
+        }
+
+        /// A fresh root whose complete access rule grants this account alone.
+        #[cfg(windows)]
+        fn new() -> Self {
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(
+                "permission-addressed-owner-{}-{sequence}",
+                std::process::id()
+            );
+            let base = fixture_base();
+            let held = Dir::open_root(&base).expect("held fixture base");
+            let owner = Principal::current().expect("own identity");
+            create_dir_with(&held, name.as_ref(), &AccessPolicy::owner_only(owner))
+                .expect("unique private fixture root");
+            Self(base.join(name))
         }
 
         fn path(&self) -> &Path {
@@ -6184,6 +6320,8 @@ mod addressed_tests {
         }
     }
 
+    /// A registered root with a checked empty store.
+    #[cfg(unix)]
     fn empty_owner() -> (FixtureRoot, super::super::ReviewJournal) {
         let directory = FixtureRoot::new();
         let journal = Journal::from_registered_root(directory.path(), Scope::Loop)
@@ -6199,6 +6337,15 @@ mod addressed_tests {
         (directory, review)
     }
 
+    /// A registered root without a store, because this host declares no durability for one.
+    #[cfg(windows)]
+    fn empty_owner() -> (FixtureRoot, super::super::ReviewJournal) {
+        let directory = FixtureRoot::new();
+        let journal = Journal::from_registered_root(directory.path(), Scope::Loop)
+            .expect("registered fixture root");
+        (directory, super::super::ReviewJournal { journal })
+    }
+
     fn ask(review: &super::super::ReviewJournal, query: &Value) -> Result<Value, Error> {
         review.addressed_query(
             &EmptyDomains,
@@ -6207,10 +6354,12 @@ mod addressed_tests {
         )
     }
 
+    #[cfg(unix)]
     fn at<'a>(answer: &'a Value, path: &str) -> &'a Value {
         answer.pointer(path).expect("closed answer path")
     }
 
+    #[cfg(unix)]
     fn populated_owner(
         extra_doors: usize,
     ) -> (FixtureRoot, super::super::ReviewJournal, Vec<String>) {
@@ -6294,6 +6443,7 @@ mod addressed_tests {
         (directory, review, ids)
     }
 
+    #[cfg(unix)]
     fn selected_gateway_ids(
         root: &File,
         loop_name: &str,
@@ -6332,6 +6482,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:gateway-owner-membership-follows-filing-and-service-states´
+    #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)] // One proposal follows the owner path through each service state.
     fn gateway_owner_membership_follows_filing_and_service_states() {
@@ -6501,6 +6652,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:gateway-owner-missing-final-member-refuses-batch´
+    #[cfg(unix)]
     #[test]
     fn gateway_owner_missing_final_member_refuses_batch() {
         let (directory, _review, ids) = populated_owner(0);
@@ -6549,6 +6701,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-populated-owner-selects-checked-rows´
+    #[cfg(unix)]
     #[test]
     fn addressed_populated_owner_selects_checked_rows() {
         let (_directory, review, ids) = populated_owner(0);
@@ -6598,6 +6751,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-populated-run-pages-keep-their-selection´
+    #[cfg(unix)]
     #[test]
     fn addressed_populated_run_pages_keep_their_selection() {
         let (_directory, review, ids) = populated_owner(256);
@@ -6648,6 +6802,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-named-writes-stage-filing-and-current-transitions´
+    #[cfg(unix)]
     #[test]
     fn addressed_named_writes_stage_filing_and_current_transitions() {
         let (directory, _review, ids) = populated_owner(0);
@@ -6724,6 +6879,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-review-binds-its-indexed-identity-in-one-batch´
+    #[cfg(unix)]
     #[test]
     fn addressed_review_binds_its_indexed_identity_in_one_batch() {
         let (directory, _review, ids) = populated_owner(0);
@@ -6807,6 +6963,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-transition-refuses-a-stale-current-preimage´
+    #[cfg(unix)]
     #[test]
     fn addressed_transition_refuses_a_stale_current_preimage() {
         let (directory, _review, ids) = populated_owner(0);
@@ -6854,6 +7011,7 @@ mod addressed_tests {
         assert_eq!(store.generation(), Ok(generation));
     }
 
+    #[cfg(unix)]
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(tag = "query", rename_all = "kebab-case", deny_unknown_fields)]
     enum DecodedAnswer {
@@ -6885,6 +7043,7 @@ mod addressed_tests {
         },
     }
 
+    #[cfg(unix)]
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
     struct DecodedRow {
@@ -6894,6 +7053,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-answers-decode-as-closed-client-shapes´
+    #[cfg(unix)]
     #[test]
     fn addressed_answers_decode_as_closed_client_shapes() {
         let (_directory, review) = empty_owner();
@@ -7014,6 +7174,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-history-absent-continuation-is-malformed´
+    #[cfg(unix)]
     #[test]
     fn addressed_history_absent_continuation_is_malformed() {
         let (_directory, review) = empty_owner();
@@ -7037,6 +7198,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-empty-owner-answers-five-private-questions´
+    #[cfg(unix)]
     #[test]
     fn addressed_empty_owner_answers_five_private_questions() {
         let (_directory, review) = empty_owner();
@@ -7081,6 +7243,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-unsafe-root-refuses-before-answering´
+    #[cfg(unix)]
     #[test]
     fn addressed_unsafe_root_refuses_before_answering() {
         let (directory, review) = empty_owner();
@@ -7095,7 +7258,325 @@ mod addressed_tests {
         assert_eq!(result.detail, "registered root custody");
     }
 
+    /// ´test:unit:windows-addressed-query-refuses-an-absent-store´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_query_refuses_an_absent_store() {
+        let (directory, review) = empty_owner();
+        let root = request_core::Directory::open(directory.path()).expect("held root");
+        assert_eq!(
+            request_core::serial::initialize_empty(&root, &[], &EmptyDomains)
+                .err()
+                .expect("store creation refused")
+                .class,
+            "durability-undeclared"
+        );
+        let id = "a".repeat(64);
+        for question in [
+            json!({"schema":1,"query":"rows","ids":[id]}),
+            json!({"schema":1,"query":"pending","cursor":null}),
+            json!({"schema":1,"query":"run-rows","run":"run","cursor":null}),
+            json!({"schema":1,"query":"history","id":id,"cursor":null}),
+            json!({"schema":1,"query":"operation","operation_id":"b".repeat(32)}),
+        ] {
+            assert_eq!(
+                ask(&review, &question).expect_err("absent store").class,
+                "request-store-unavailable",
+                "{question}"
+            );
+        }
+        assert_eq!(entries(directory.path()), 0);
+    }
+
+    /// ´test:unit:windows-addressed-root-with-another-writer-refuses-before-the-store´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_root_with_another_writer_refuses_before_the_store() {
+        use std::os::windows::io::AsHandle as _;
+        use superloop_cli_common::platform::{
+            access::{AccessEntry, Reach, Rights, grant, revoke},
+            dir::Access,
+            identity::Role,
+        };
+
+        let (directory, review) = empty_owner();
+        let question = json!({"schema":1,"query":"run-rows","run":"plausible","cursor":null});
+        let class = || ask(&review, &question).expect_err("no store answers").class;
+        assert_eq!(class(), "request-store-unavailable");
+        let managed = Dir::open_root_with(directory.path(), Access::Manage).expect("managed root");
+        let writer = grant(
+            managed.as_handle(),
+            AccessEntry {
+                principal: Principal::for_role("alpha", Role::Workers).expect("worker marker"),
+                rights: Rights::Modify,
+                reach: Reach::Object,
+            },
+        )
+        .expect("another writer");
+        assert_eq!(class(), "requests-permission");
+        assert!(Journal::from_registered_root(directory.path(), Scope::Loop).is_err());
+        revoke(managed.as_handle(), &writer).expect("withdrawn writer");
+        assert_eq!(class(), "request-store-unavailable");
+        assert!(Journal::from_registered_root(directory.path(), Scope::Loop).is_ok());
+    }
+
+    /// ´test:unit:windows-addressed-change-checks-authority-and-refuses-its-commit´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_change_checks_authority_and_refuses_its_commit() {
+        let (directory, review) = empty_owner();
+        let filed = filed_door();
+        let class = |caller: &CallerRole| {
+            review
+                .addressed_change(
+                    caller,
+                    &EmptyDomains,
+                    AddressedChange::File(&filed),
+                    &BTreeMap::new(),
+                    &"1".repeat(32),
+                    Instant::now() + Duration::from_secs(5),
+                    |_| panic!("a refused command must not reach admission"),
+                )
+                .expect_err("refused filing")
+                .class
+        };
+        assert_eq!(class(&CallerRole::Unknown), "requests-permission");
+        assert_eq!(entries(directory.path()), 0);
+        assert_eq!(
+            class(&addressed_caller(directory.path())),
+            "durability-undeclared"
+        );
+        // The refusal precedes the lock file.
+        assert_eq!(entries(directory.path()), 0);
+    }
+
+    /// ´test:unit:windows-addressed-services-refuse-before-lock-and-staging´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_services_refuse_before_lock_and_staging() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let entry = caller.entry().expect("registered loop");
+        let id = "a".repeat(64);
+        let preimages = BTreeMap::from([(id.clone(), json!({"id":id}))]);
+        let input = serde_json::to_vec(&json!({"schema":1,"command":"gateway-withdraw",
+            "operation_id":"2".repeat(32),"preimages":preimages,
+            "document":{"schema":1,"id":id}}))
+        .expect("closed service envelope");
+        let due = Instant::now() + Duration::from_secs(5);
+        let service = review.addressed_service(
+            &caller,
+            entry,
+            &EmptyDomains,
+            &input,
+            &UnreachedService,
+            due,
+            |_| panic!("a refused command must not reach admission"),
+        );
+        assert_eq!(
+            service.expect_err("refused service").class,
+            "durability-undeclared"
+        );
+        assert_eq!(entries(directory.path()), 0);
+        let gateway =
+            review.addressed_gateway_service(&caller, entry, &EmptyDomains, &input, due, |_| {
+                panic!("a refused command must not reach admission")
+            });
+        assert_eq!(
+            gateway.expect_err("refused gateway service").class,
+            "durability-undeclared"
+        );
+        assert_eq!(entries(directory.path()), 0);
+    }
+
+    /// ´test:unit:windows-addressed-approval-checks-digest-and-refuses-its-commit´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_approval_checks_digest_and_refuses_its_commit() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let changed = crate::hook::addressed_approval_request_with_command_fixture(
+            &caller,
+            &verdict,
+            "printf other",
+            approval.request_digest(),
+        );
+        let audit = crate::hook::addressed_audit_approval_request_fixture(&caller, &verdict);
+        let due = || Instant::now() + Duration::from_secs(5);
+        let consume = |request: &crate::hook::ApprovalRequest<'_>| {
+            review.addressed_consume_approval(
+                request,
+                &EmptyDomains,
+                &"1".repeat(32),
+                due(),
+                |_| panic!("a refused command must not reach admission"),
+            )
+        };
+        assert_eq!(
+            consume(&changed).expect_err("changed command").class,
+            "requests-permission"
+        );
+        // An absent store holds no approval, so neither question grants one.
+        assert_eq!(consume(&approval), Ok(None));
+        assert_eq!(
+            review.addressed_audit_approval(&audit, &EmptyDomains, due()),
+            Ok(None)
+        );
+        assert_eq!(entries(directory.path()), 0);
+
+        let held = Dir::open_root(directory.path()).expect("held root");
+        let owner = Principal::current().expect("own identity");
+        create_dir_with(&held, "store".as_ref(), &AccessPolicy::owner_only(owner))
+            .expect("store directory without content");
+        assert_eq!(
+            consume(&approval).expect_err("refused consumption").class,
+            "durability-undeclared"
+        );
+        assert_eq!(
+            review
+                .addressed_audit_approval(&audit, &EmptyDomains, due())
+                .expect_err("damaged store")
+                .class,
+            "request-store-unavailable"
+        );
+        // The refusal precedes the lock file.
+        assert_eq!(entries(directory.path()), 1);
+    }
+
+    /// ´test:unit:windows-addressed-helper-refuses-filing-and-grants-nothing´
+    #[cfg(windows)]
+    #[test]
+    fn windows_addressed_helper_refuses_filing_and_grants_nothing() {
+        use super::super::AddressedHookReply as Reply;
+
+        let (directory, _review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let answer = |document: &Value| {
+            super::super::dispatch_addressed_hook(
+                caller.entry().expect("registered loop"),
+                &caller,
+                &EmptyDomains,
+                &serde_json::to_vec(document).expect("closed helper document"),
+                Instant::now() + Duration::from_secs(5),
+                |_| panic!("a refused command must not reach admission"),
+            )
+        };
+        let source = super::super::escalation_value(&crate::hook::addressed_escalation_fixture())
+            .expect("hook-produced source");
+        let filed = answer(
+            &json!({"schema":1,"command":"file","operation_id":"9".repeat(32),
+            "record":source}),
+        );
+        assert!(
+            matches!(&filed, Reply::Refused { kind, .. } if kind == "durability-undeclared"),
+            "{filed:?}"
+        );
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let record = super::super::escalation_value(&verdict).expect("hook verdict");
+        let used = answer(
+            &json!({"schema":1,"command":"use","operation_id":"f".repeat(32),
+            "approval":crate::hook::HookWireApproval::from_request(&approval),
+            "verdict":record}),
+        );
+        assert!(
+            matches!(
+                &used,
+                Reply::Applied {
+                    value: Value::Null,
+                    ..
+                }
+            ),
+            "{used:?}"
+        );
+        assert_eq!(entries(directory.path()), 0);
+    }
+
+    /// ´test:unit:windows-owner-transaction-previews-and-refuses-its-commit´
+    #[cfg(windows)]
+    #[test]
+    fn windows_owner_transaction_previews_and_refuses_its_commit() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let envelope = |row: &Request| {
+            serde_json::to_vec(&json!({"schema":1,
+                "scope":{"kinds":[row.kind],"operations":["file"]},
+                "preimages":[{"id":row.id,"token":null}],"records":[row],
+                "document":null,"id":null,"pending":false,"now_ns":1,"publication":null}))
+            .expect("scoped envelope")
+        };
+        // This envelope files gateway proposals only; doors have their own filing.
+        assert_eq!(
+            review
+                .owner_scoped_preview(&caller, "file", &envelope(&filed_door()))
+                .expect_err("door in a gateway filing")
+                .detail,
+            "gateway filing envelope fields"
+        );
+        let filed = Request::filed(
+            "b".repeat(64),
+            "gateway-proposal".to_owned(),
+            json!({"schema":1,"loop_name":"loop-one","gateway_id":"c".repeat(64),
+                "registration_digest":"d".repeat(64),"proposal":{
+                    "schema":1,"lane":"lane","seq":1,"argv":["true"],
+                    "reason":"fixture","queued_unix_ms":1,"timeout_seconds":60}}),
+            "lane".to_owned(),
+            "1".to_owned(),
+            1_000_000,
+        );
+        let input = envelope(&filed);
+        let preview = review
+            .owner_scoped_preview(&caller, "file", &input)
+            .expect("filing preview");
+        assert_eq!(preview["rows"][0]["id"], json!(filed.id));
+        assert_eq!(
+            review
+                .journal
+                .owner_scoped_transaction(&caller, "file", &input, true)
+                .expect_err("undeclared durability")
+                .class,
+            "durability-undeclared"
+        );
+        // The refusal precedes both lock files.
+        assert_eq!(entries(directory.path()), 0);
+        let bulk = serde_json::to_vec(&json!({"schema":1,
+            "scope":{"kinds":["door-before-effect","door-after-effect"],
+                "operations":["rewrite-door"]},
+            "preimages":[],"records":[],"document":null,"id":null,"pending":false,
+            "now_ns":1,"publication":[]}))
+        .expect("bulk envelope");
+        assert_eq!(
+            review
+                .journal
+                .owner_bulk_transaction(&caller, "rewrite-door", &bulk, true)
+                .expect_err("undeclared durability")
+                .class,
+            "durability-undeclared"
+        );
+        assert_eq!(entries(directory.path()), 0);
+    }
+
+    #[cfg(windows)]
+    fn filed_door() -> Request {
+        Request::filed(
+            "a".repeat(64),
+            "door-after-effect".to_owned(),
+            json!({"source_id":"R:1","record":{"id":"R:1"}}),
+            "worker".to_owned(),
+            "R".to_owned(),
+            1,
+        )
+    }
+
+    #[cfg(windows)]
+    fn entries(directory: &Path) -> usize {
+        std::fs::read_dir(directory).expect("fixture root").count()
+    }
+
     /// ´test:unit:addressed-custody-refuses-a-foreign-effective-identity´
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires podman unshare mapped UIDs 41001 and 41002 with dac_override"]
     fn addressed_custody_refuses_a_foreign_effective_identity() {
@@ -7141,6 +7622,7 @@ mod addressed_tests {
     }
 
     /// ´test:unit:addressed-custody-child´
+    #[cfg(unix)]
     #[test]
     #[ignore = "invoked only by the mapped-identity custody fixture"]
     fn addressed_custody_child() {

@@ -2,17 +2,26 @@
 
 use super::*;
 use request_core::State;
+#[cfg(unix)]
 use request_core::serial::{DomainValue, KindSchemas, NestedSchemas};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 struct FixtureRoot(PathBuf);
 
+#[cfg(unix)]
 impl FixtureRoot {
     fn new() -> Self {
         let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
@@ -31,14 +40,17 @@ impl FixtureRoot {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
         let _cleanup = std::fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 struct FixtureDomains;
 
+#[cfg(unix)]
 impl NestedSchemas for FixtureDomains {
     fn kind(&self, name: &str) -> Option<bool> {
         kinds()
@@ -90,6 +102,7 @@ impl NestedSchemas for FixtureDomains {
     }
 }
 
+#[cfg(unix)]
 fn staged_fixture() -> (FixtureRoot, File, String) {
     let directory = FixtureRoot::new();
     let root = File::open(directory.path()).expect("registered fixture descriptor");
@@ -158,6 +171,7 @@ fn pending() -> Request {
     record
 }
 
+#[cfg(unix)]
 pub fn waiting_door_record() -> execute_command::door_record::DoorRecord {
     use execute_command::{door_record::ModeSetting, policy::DoorMode};
     let first = ModeSetting::first(DoorMode::Audit, DoorMode::Audit, "owner", "fixture", "1")
@@ -193,6 +207,7 @@ pub fn waiting_door_record() -> execute_command::door_record::DoorRecord {
 }
 
 /// ´test:unit:door-owner-entry-cost-stays-in-its-scope´
+#[cfg(unix)]
 #[test]
 #[cfg(debug_assertions)]
 fn door_owner_entry_cost_stays_in_its_scope() {
@@ -255,12 +270,14 @@ fn door_owner_entry_cost_stays_in_its_scope() {
 }
 
 /// ´test:unit:addressed-door-entry-admission-and-replay´
+#[cfg(unix)]
 #[test]
 #[cfg(debug_assertions)]
 fn addressed_door_entry_admission_and_replay() {
     drop(addressed_door_cost_case(20));
 }
 
+#[cfg(unix)]
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AccessTotal {
@@ -268,9 +285,11 @@ struct AccessTotal {
     bytes: usize,
 }
 
+#[cfg(unix)]
 #[cfg(debug_assertions)]
 type AccessCounts = std::collections::BTreeMap<(String, String), AccessTotal>;
 
+#[cfg(unix)]
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_lines)] // Check each addressed table against its own key fields.
 fn door_accesses(
@@ -412,6 +431,7 @@ fn door_accesses(
     into.insert(name, counts);
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)] // Reuse the routed entry sequence for both history sizes.
 #[cfg(debug_assertions)]
 fn addressed_door_cost_case(
@@ -984,6 +1004,7 @@ fn addressed_door_cost_case(
     accesses
 }
 
+#[cfg(unix)]
 fn waiting_compute_record() -> execute_command::door_record::DoorRecord {
     let mut value = waiting_door_record().value().clone();
     value["class"] = json!("compute");
@@ -1000,6 +1021,7 @@ fn waiting_compute_record() -> execute_command::door_record::DoorRecord {
 }
 
 /// ´test:unit:door-owner-compute-withdrawal-repeat-normalizes-once´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Withdrawal replay and claimed-result reply share the compute source.
 fn door_owner_compute_withdrawal_repeat_normalizes_once() {
@@ -1169,6 +1191,7 @@ fn door_reply_association_agrees_with_request_core() {
 }
 
 /// ´test:unit:door-owner-refuses-changed-record-source´
+#[cfg(unix)]
 #[test]
 fn door_owner_refuses_changed_record_source() {
     let directory = FixtureRoot::new();
@@ -1221,6 +1244,7 @@ fn door_owner_refuses_changed_record_source() {
     assert!(stage.finish().is_err());
 }
 
+#[cfg(unix)]
 fn file_door_fixture(
     write: &mut Mutation<'_>,
     request: &Request,
@@ -1232,6 +1256,7 @@ fn file_door_fixture(
         .expect("initial contribution");
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)] // Independently recount every stored shape field and group.
 fn assert_door_recount(write: &Mutation<'_>, ids: &[String]) {
     let mode_key = Key::new(
@@ -1420,6 +1445,7 @@ fn assert_door_recount(write: &Mutation<'_>, ids: &[String]) {
     }
 }
 
+#[cfg(unix)]
 fn assert_committed_door_recount(
     store: &request_core::serial::Opened,
     domains: &KindSchemas<'_, '_>,
@@ -1435,6 +1461,7 @@ fn assert_committed_door_recount(
     assert_door_recount(&write, ids);
 }
 
+#[cfg(unix)]
 fn unrelated_door_fixture() -> (String, Request, execute_command::door_record::DoorRecord) {
     let id = "b".repeat(64);
     let mut value = waiting_door_record().value().clone();
@@ -1454,6 +1481,7 @@ fn unrelated_door_fixture() -> (String, Request, execute_command::door_record::D
 }
 
 /// ´test:unit:door-owner-recounts-moving-corrections-and-unpublished´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Both moving counters are checked after every committed transition.
 fn door_owner_recounts_moving_corrections_and_unpublished() {
@@ -1642,6 +1670,7 @@ fn door_owner_recounts_moving_corrections_and_unpublished() {
 }
 
 /// ´test:unit:door-owner-stages-changed-body-as-new-payload´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Keep the claim, refused withdrawal, effect, reply and retry in one fixture.
 fn door_owner_stages_changed_body_as_new_payload() {
@@ -1893,6 +1922,7 @@ fn door_owner_stages_changed_body_as_new_payload() {
 }
 
 /// ´test:unit:door-owner-projects-decision-with-learned-source´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Filing, decision and non-label claim share one source witness.
 fn door_owner_projects_decision_with_learned_source() {
@@ -2020,6 +2050,7 @@ fn door_owner_projects_decision_with_learned_source() {
 }
 
 /// ´test:unit:door-owner-learned-capacity-keeps-canonical-evidence´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Filing, capacity exhaustion and retained evidence share one store.
 fn door_owner_learned_capacity_keeps_canonical_evidence() {
@@ -2158,6 +2189,7 @@ fn door_owner_learned_capacity_keeps_canonical_evidence() {
     );
 }
 
+#[cfg(unix)]
 fn departure_effect(source: &execute_command::door_record::DoorRecord) -> Value {
     let mut effect = source.value()["effect"].clone();
     effect["state"] = json!("interrupted");
@@ -2167,6 +2199,7 @@ fn departure_effect(source: &execute_command::door_record::DoorRecord) -> Value 
     effect
 }
 
+#[cfg(unix)]
 fn reply_to_departed(
     store: &request_core::serial::Opened,
     domains: &KindSchemas<'_, '_>,
@@ -2195,6 +2228,7 @@ fn reply_to_departed(
 }
 
 /// ´test:unit:door-owner-completes-departure-in-either-order´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // Both orderings use the same setup and replay assertion.
 fn door_owner_completes_departure_in_either_order() {
@@ -2376,6 +2410,7 @@ fn door_owner_completes_departure_in_either_order() {
 }
 
 /// ´test:unit:door-owner-late-source-refusal-rolls-back-payload-and-history´
+#[cfg(unix)]
 #[test]
 fn door_owner_late_source_refusal_rolls_back_payload_and_history() {
     use execute_command::door_record::{DoorDecision, DoorProjection};
@@ -2569,6 +2604,7 @@ fn gateway_waiter_departure_is_once_only() {
 }
 
 /// ´test:unit:gateway-stager-records-only-a-new-named-claim´
+#[cfg(unix)]
 #[test]
 fn gateway_stager_records_only_a_new_named_claim() {
     let (_directory, root, id) = staged_fixture();
@@ -2612,6 +2648,7 @@ fn gateway_stager_records_only_a_new_named_claim() {
 }
 
 /// ´test:unit:gateway-stager-commits-matching-completion´
+#[cfg(unix)]
 #[test]
 fn gateway_stager_commits_matching_completion() {
     let (_directory, root, id) = staged_fixture();
@@ -2675,6 +2712,7 @@ fn gateway_stager_commits_matching_completion() {
 }
 
 /// ´test:unit:gateway-stager-commits-waiter-departure-once´
+#[cfg(unix)]
 #[test]
 fn gateway_stager_commits_waiter_departure_once() {
     let (_directory, root, id) = staged_fixture();

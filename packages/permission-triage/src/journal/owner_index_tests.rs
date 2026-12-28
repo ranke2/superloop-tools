@@ -84,6 +84,8 @@ fn owner_index_merge_matches_linear_shuffled_inputs() {
     }
 }
 
+/// A registered root and its loop's orchestrator.
+#[cfg(unix)]
 fn authority_fixture() -> (Journal, CallerRole) {
     let root = std::path::Path::new("/fixture-state");
     let mut journal = Journal::from_state_root(root);
@@ -99,6 +101,30 @@ fn authority_fixture() -> (Journal, CallerRole) {
         4_000_000_000,
         "main",
         "/workspace/project",
+        None,
+        false,
+    );
+    assert!(caller.is_orchestrator());
+    (journal, caller)
+}
+
+/// A registered root and its loop's orchestrator, known by this process's token.
+#[cfg(windows)]
+fn authority_fixture() -> (Journal, CallerRole) {
+    let root = std::path::Path::new("C:\\fixture-state");
+    let mut journal = Journal::from_state_root(root);
+    journal.registered_root = Some(root.to_owned());
+    let entry = concat!(
+        "LOOP_NAME=orchestration\nLOOP_CWD=C:\\workspace\\project\n",
+        "LOOP_SID=main\nLOOP_STATE_ROOT=C:\\fixture-state\n"
+    );
+    let entries = BTreeMap::from([("orchestration.env".to_owned(), entry.as_bytes().to_vec())]);
+    let registry = crate::parse_registry(b"orchestration.env\n", &entries);
+    let caller = crate::resolve_role(
+        Some(&registry),
+        crate::role::effective_uid().expect("own token"),
+        "main",
+        "C:\\workspace\\project",
         None,
         false,
     );
@@ -139,7 +165,7 @@ fn permission_rows() -> Vec<Request> {
             std::fs::remove_dir_all(&self.0).expect("own fixture cleanup");
         }
     }
-    let root = std::env::temp_dir().join(format!(
+    let root = fixture_base().join(format!(
         "permission-index-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

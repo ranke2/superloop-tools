@@ -10,6 +10,8 @@ mod run;
 mod serve;
 mod sha256;
 mod types;
+#[cfg(windows)]
+mod windows;
 
 pub use channel::RequestChannel;
 pub use gateway::{Gateway, GatewayError};
@@ -25,6 +27,8 @@ pub use types::{
     ServeLiveness, ServeProcessState, ServeStopReason, ValidationOutcome, VerdictDecision,
     parse_request,
 };
+#[cfg(windows)]
+pub use windows::admit_host;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

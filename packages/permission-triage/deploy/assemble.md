@@ -132,6 +132,12 @@ assert p.read_bytes() == updated
 PY
 ```
 
+## Windows hosts
+
+The commands above are for Linux. On Windows `--worker-rubric-check` publishes the same verdict document. An assembly runs its input checks and then stops with `host-unsupported` and status 2, with and without `--check`: a topology verdict from Linux does not hold for a Windows harness, and no command form for the hook is measured. A refusal of the inputs keeps its own reason and status, so `--check` still finds a wrong instance, registry or rubric. Write the instance paths with forward slashes and choose places without spaces.
+
+The library parts behind that refusal publish through generations: the rows of the registry and the four review files each lie in `generations/NAME`, and the file `generation` holds the name that is current. It is replaced last, and an earlier generation that it no longer names stays until the next publication. The rows and their pointer carry the registry's own access rule, the review files the owner's alone. The assembler never removes a file that it did not write from an output directory.
+
 ## Closed readiness schema
 
 The top-level object has exactly `schema` (integer 1), `window_start`, `window_end`, `harness_version`, `binary_digest`, `topology_digest`, `registry_digest`, `domain_digests`, `sessions`, `unknown_count`, `lost_record_count`, `sample_count`, `model_call_share`, `verdict_wall_ms`, `invocation_wall_ms`, `would_be_denials`, `peer_domain_denial_count`, and `limits`. There are no defaults; missing or unknown keys refuse at every fixed-shape object level. Domain keys are precisely the live registered loop names.

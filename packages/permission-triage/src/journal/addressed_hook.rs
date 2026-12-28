@@ -1,7 +1,9 @@
 //! Unselected helper-shaped hook dispatch. Installed argv never reaches this entry.
 
 use std::fmt::{self, Write as _};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::hook::{
     ApprovalRequest, EscalationRecord, EscalationSink, HookWireApproval, HookWireRecord,
 };
 use crate::role::Registry;
-use crate::role::{CallerRole, RegistryEntry};
+use crate::role::{CallerRole, HeldDirectory, RegistryEntry};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
@@ -187,6 +189,22 @@ impl<F> AddressedHookSink<F> {
     }
 }
 
+/// Unpredictable bytes from the kernel's random device.
+#[cfg(unix)]
+fn fresh_identity() -> Option<[u8; 16]> {
+    let mut random = [0_u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut random))
+        .ok()?;
+    Some(random)
+}
+
+/// Unpredictable bytes from the host's preferred generator.
+#[cfg(windows)]
+fn fresh_identity() -> Option<[u8; 16]> {
+    superloop_cli_common::platform::process::random_bytes().ok()
+}
+
 fn operation_id(
     action: &str,
     scope: &str,
@@ -204,13 +222,10 @@ fn operation_id(
         hash.update(field.as_bytes());
     }
     if tool_use_id.is_none() {
-        let mut random = [0_u8; 16];
-        File::open("/dev/urandom")
-            .and_then(|mut source| source.read_exact(&mut random))
-            .map_err(|_| AddressedHookFailure {
-                detail: "fresh operation identity unavailable; ask again".to_owned(),
-                may_have_used_approval: false,
-            })?;
+        let random = fresh_identity().ok_or_else(|| AddressedHookFailure {
+            detail: "fresh operation identity unavailable; ask again".to_owned(),
+            may_have_used_approval: false,
+        })?;
         hash.update(random);
     }
     let digest = hash.finalize();
@@ -360,7 +375,7 @@ where
         self.routed.configuration_error()
     }
 
-    fn classifier_root(&self) -> Option<File> {
+    fn classifier_root(&self) -> Option<HeldDirectory> {
         self.routed.classifier_root()
     }
 
@@ -592,6 +607,15 @@ pub fn dispatch_addressed_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ´test:unit:windows-calls-without-an-identity-get-distinct-operations´
+    #[cfg(windows)]
+    #[test]
+    fn windows_calls_without_an_identity_get_distinct_operations() {
+        let id = |call| operation_id("file", "loop", call, None).expect("operation identity");
+        assert_eq!(id(Some("use")), id(Some("use")));
+        assert_ne!(id(None), id(None));
+    }
 
     /// ´test:unit:addressed-hook-refuses-every-uncertain-helper-answer´
     #[test]

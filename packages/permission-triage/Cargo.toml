@@ -23,11 +23,11 @@ path = "src/bin/permission-triage-hook.rs"
 
 [[bin]]
 name = "permission-triage-topology"
-path = "src/bin/permission-triage-topology.rs"
+path = "src/entry/topology.rs"
 
 [[bin]]
 name = "permission-triage-assemble"
-path = "src/bin/permission-triage-assemble.rs"
+path = "src/entry/assemble.rs"
 
 [dependencies]
 superloop-machine-output.workspace = true
@@ -38,8 +38,10 @@ loop-home = { workspace = true }
 request-core.workspace = true
 sha2.workspace = true
 serde = { workspace = true }
-nix.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

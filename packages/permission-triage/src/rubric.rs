@@ -2,7 +2,9 @@
 
 use std::env;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Read as _};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -13,6 +15,8 @@ use std::time::Instant;
 
 #[cfg(unix)]
 use nix::libc::{ELOOP, O_NOFOLLOW};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError};
 
 /// Maximum accepted owner-rubric size.
 pub const MAX_OWNER_RUBRIC_BYTES: u64 = 64 * 1024;
@@ -274,6 +278,11 @@ pub(crate) fn rubric_root_spans(text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn rubric_root_matches(root: &str, path: &Path, literal_wildcards: bool) -> bool {
+    // Windows would read a backslash as a separator, so such a root would cover other paths than
+    // its text says.
+    if cfg!(windows) && root.contains('\\') {
+        return false;
+    }
     let mut target = path.components();
     Path::new(root).components().all(|component| {
         let Some(candidate) = target.next() else {
@@ -307,9 +316,10 @@ pub fn refused_worker_rubric_roots(orchestrator: &str, worker: &str) -> Vec<Stri
     rubric_roots(worker)
         .into_iter()
         .filter(|root| {
-            !bounds
-                .iter()
-                .any(|bound| rubric_root_matches(bound, Path::new(root), true))
+            (cfg!(windows) && root.contains('\\'))
+                || !bounds
+                    .iter()
+                    .any(|bound| rubric_root_matches(bound, Path::new(root), true))
         })
         .collect()
 }
@@ -328,6 +338,7 @@ fn configured_owner_path(
     }
 }
 
+#[cfg(unix)]
 fn load_owner_rubric(path: &Path) -> Result<Option<OwnerRubric>, RubricError> {
     if !path.is_absolute() {
         return Err(RubricError::OwnerPathNotAbsolute(path.to_path_buf()));
@@ -358,6 +369,7 @@ fn load_owner_rubric(path: &Path) -> Result<Option<OwnerRubric>, RubricError> {
     read_owner_rubric(file)
 }
 
+#[cfg(unix)]
 fn open_owner_rubric(path: &Path) -> Result<File, RubricError> {
     match OpenOptions::new()
         .read(true)
@@ -369,6 +381,43 @@ fn open_owner_rubric(path: &Path) -> Result<File, RubricError> {
         Err(error) if error.raw_os_error() == Some(ELOOP) => Err(RubricError::OwnerFinalSymlink),
         Err(error) => Err(RubricError::OwnerOpen(error)),
     }
+}
+
+/// Load one rubric beneath its held directory.
+///
+/// A link in any component is refused, not only in the last one, and so is a rubric that lies
+/// directly in a drive root or on a share.
+#[cfg(windows)]
+fn load_owner_rubric(path: &Path) -> Result<Option<OwnerRubric>, RubricError> {
+    if !path.is_absolute() {
+        return Err(RubricError::OwnerPathNotAbsolute(path.to_path_buf()));
+    }
+    let local = crate::role::local_path(path).ok_or_else(|| {
+        RubricError::OwnerOpen(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a plain path on a local drive",
+        ))
+    })?;
+    let (Some(parent), Some(name)) = (local.parent(), local.file_name()) else {
+        return Err(RubricError::OwnerNotRegularFile);
+    };
+    let opened = Dir::open_root_with(parent, Access::Traverse)
+        .and_then(|directory| directory.open_file(Path::new(name), Access::Read));
+    let file = match opened {
+        Ok(file) => file,
+        Err(DirError::NotFound) => return Ok(None),
+        Err(DirError::LinkRefused(_)) => return Err(RubricError::OwnerFinalSymlink),
+        Err(DirError::KindMismatch) => return Err(RubricError::OwnerNotRegularFile),
+        Err(error) => return Err(RubricError::OwnerOpen(crate::role::io_error(&error))),
+    };
+    let size = file
+        .metadata()
+        .map_err(RubricError::OwnerFileMetadata)?
+        .len();
+    if size > MAX_OWNER_RUBRIC_BYTES {
+        return Err(RubricError::OwnerTooLarge(size));
+    }
+    read_owner_rubric(file)
 }
 
 fn read_owner_rubric(file: File) -> Result<Option<OwnerRubric>, RubricError> {
@@ -472,3 +521,7 @@ pub(crate) fn load_rubrics_from_test_environment_value(
 ) -> Result<Rubrics, RubricError> {
     load_rubrics_from_environment_value(value)
 }
+
+#[cfg(all(test, windows))]
+#[path = "tests/rubric_windows.rs"]
+mod windows_tests;

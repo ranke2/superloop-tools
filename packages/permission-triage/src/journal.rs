@@ -2,33 +2,46 @@
 
 //! Private append-only escalation journal.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
+#[cfg(windows)]
+use superloop_cli_common::platform::access::AccessError;
 
 use crate::hook::{ApprovalRequest, EscalationRecord, EscalationSink, Mode};
+#[cfg(unix)]
 use crate::proc;
 use crate::request::Scope;
+#[cfg(unix)]
 use crate::role::{
-    self, CallerRole, OPEN_NO_FOLLOW, Registry, open_directory_no_follow, open_public_root,
-    open_state_root,
+    self, OPEN_NO_FOLLOW, RegistryEntry, open_directory_no_follow, open_public_root,
 };
+use crate::role::{CallerIdentity, CallerRole, HeldDirectory, Registry, open_state_root};
+#[cfg(windows)]
+use crate::role::{RegistryError, reason};
 use crate::rubric::sha256_digest;
 
 /// Maximum size of one complete journal line, including its terminating newline.
@@ -39,15 +52,22 @@ const JOURNAL_NAME: &str = "escalations.jsonl";
 const LOCK_NAME: &str = "escalations.lock";
 const VERDICTS_NAME: &str = "verdicts.jsonl";
 const VERDICTS_LOCK_NAME: &str = "verdicts.lock";
+#[cfg(unix)]
 const LOOP_ERROR: i32 = 40;
+#[cfg(unix)]
 const ROOT_MODE: u32 = 0o700;
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const PUBLIC_FILE_MODE: u32 = 0o644;
 const SCHEMA: u64 = 1;
 const VERDICT_SCHEMA: u64 = 2;
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(4);
+#[cfg(unix)]
 pub(crate) const LOCK_POLL: Duration = Duration::from_millis(2);
+#[cfg(unix)]
 const LOCK_RELEASE_BUDGET_DIVISOR: u32 = 4;
+#[cfg(unix)]
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
 pub(crate) const LOCK_BUDGET_FLOOR: Duration = Duration::from_millis(10);
 mod addressed_hook;
@@ -57,16 +77,30 @@ pub use addressed_hook::{
     dispatch_addressed_hook,
 };
 pub use owner::AddressedChange;
+#[cfg(unix)]
 mod request_lock;
 mod requests;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    OutboxDestination, acquire_lock, acquire_lock_at, anchored_root, configured_path,
+    establish_journal_root, open_journal_file, open_outbox, open_run_root, outbox_destination,
+    read_scoped_journal_bytes, read_scoped_named_bytes, request_lock, verify_held_root,
+    worker_identity, write_outbox_file,
+};
+#[cfg(windows)]
+pub(crate) use windows::{establish_root, outbox_event_rule};
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
 static LOCK_CLAIM_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
 static OWNER_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type ReleaseObserver = Box<dyn FnMut(&str)>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static RELEASE_OBSERVER: std::cell::RefCell<Option<ReleaseObserver>> = const { std::cell::RefCell::new(None) };
     static RELEASE_ELAPSED: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -119,10 +153,10 @@ pub struct Journal {
     state_root: Option<OsString>,
     lock_wait: Duration,
     scope: Scope,
-    root_handle: Option<Arc<File>>,
+    root_handle: Option<Arc<HeldDirectory>>,
     registered_root: Option<PathBuf>,
     shape: RootShape,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     test_hooks: AcquireTestHooks,
 }
 
@@ -190,7 +224,7 @@ impl ReviewJournal {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Debug, Default)]
 struct AcquireTestHooks {
     validation_failure: bool,
@@ -202,7 +236,7 @@ struct AcquireTestHooks {
     directory_syncs: Arc<AtomicU64>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl AcquireTestHooks {
     const fn validation_failure(&self) -> bool {
         self.validation_failure
@@ -252,7 +286,7 @@ impl Journal {
             root_handle: None,
             registered_root: None,
             shape: RootShape::Private,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             test_hooks: AcquireTestHooks::default(),
         }
     }
@@ -267,7 +301,7 @@ impl Journal {
             root_handle: None,
             registered_root: None,
             shape: RootShape::Private,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             test_hooks: AcquireTestHooks::default(),
         }
     }
@@ -294,7 +328,7 @@ impl Journal {
     ///
     /// Returns journal configuration errors if the descriptor cannot be retained.
     pub fn from_registered_descriptor(
-        directory: File,
+        directory: HeldDirectory,
         path: &Path,
         scope: Scope,
         shape: RootShape,
@@ -305,15 +339,12 @@ impl Journal {
     }
 
     fn from_registered_root_handle(
-        directory: File,
+        directory: HeldDirectory,
         path: &Path,
         scope: Scope,
         shape: RootShape,
     ) -> Self {
-        let anchored = PathBuf::from("/proc/self/fd")
-            .join(directory.as_raw_fd().to_string())
-            .join(".");
-        let mut journal = Self::from_state_root(&anchored);
+        let mut journal = Self::from_state_root(&anchored_root(&directory, path));
         journal.root_handle = Some(Arc::new(directory));
         journal.registered_root = Some(path.to_path_buf());
         journal.scope = scope;
@@ -328,7 +359,7 @@ impl Journal {
     /// append path, rather than on a promise made in prose.
     #[must_use]
     pub fn from_registered_descriptor_for_review(
-        directory: File,
+        directory: HeldDirectory,
         path: &Path,
         scope: Scope,
     ) -> ReviewJournal {
@@ -343,6 +374,9 @@ impl Journal {
     ///
     /// Returns the same private-file and read errors as the journal reader.
     pub fn read(&self) -> Result<Vec<u8>, JournalError> {
+        #[cfg(windows)]
+        verify_held_root(self)?;
+        #[cfg(unix)]
         if let Some(directory) = &self.root_handle {
             let actual = directory
                 .metadata()
@@ -361,6 +395,8 @@ impl Journal {
         read_scoped_journal_bytes(self.state_root()?, self.scope, self.shape)
     }
 
+    /// A second descriptor of the held root.
+    #[cfg(unix)]
     pub(crate) fn root_descriptor(&self) -> Option<File> {
         self.root_handle
             .as_deref()
@@ -564,63 +600,63 @@ impl Journal {
         self.lock_wait = wait;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) const fn set_test_lock_validation_failure(&mut self) {
         self.test_hooks.validation_failure = true;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) const fn set_test_lock_vanish_before_open(&mut self) {
         self.test_hooks.vanish_before_open = true;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) const fn set_test_reap_read_dir_failure(&mut self) {
         self.test_hooks.reap_read_dir_failure = true;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_test_reap_entry_failure(&mut self, name: OsString) {
         self.test_hooks.reap_entry_failure = Some(name);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) const fn set_test_effective_uid(&mut self, uid: u32) {
         self.test_hooks.effective_uid = Some(uid);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_test_ownership_probe_failure(fail: bool) {
         OWNER_PROBE_FAILURE.with(|failure| failure.set(fail));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn test_lock_acquire_polls(&self) -> u64 {
         self.test_hooks.acquire_poll_count()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn test_directory_syncs(&self) -> u64 {
         self.test_hooks.directory_sync_count()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const fn effective_uid_override(journal: &Journal) -> Option<u32> {
     journal.test_hooks.effective_uid()
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 const fn effective_uid_override(_journal: &Journal) -> Option<u32> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn record_directory_sync(journal: &Journal) {
     journal.test_hooks.record_directory_sync();
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 const fn record_directory_sync(_journal: &Journal) {}
 
 impl EscalationSink for Journal {
@@ -697,10 +733,99 @@ fn role_owns_estate(role: &CallerRole, estate_root: Option<&Path>) -> bool {
             .is_some_and(|root| role.entry().and_then(|entry| entry.state_root()) == Some(root))
 }
 
+/// Resolve the paths of a held root through its descriptor, which follows a renamed directory.
+#[cfg(unix)]
+fn anchored_root(directory: &File, _path: &Path) -> PathBuf {
+    PathBuf::from("/proc/self/fd")
+        .join(directory.as_raw_fd().to_string())
+        .join(".")
+}
+
+/// A configured path, compared as written with the paths of the registry.
+#[cfg(unix)]
+fn configured_path(value: OsString) -> PathBuf {
+    PathBuf::from(value)
+}
+
+/// The outbox of a registered loop and the loop uid that owns it.
+#[cfg(unix)]
 #[derive(Debug)]
 struct OutboxDestination {
     path: PathBuf,
     expected_owner: u32,
+}
+
+/// The outbox beside the registry, owned by the registered loop uid.
+#[cfg(unix)]
+fn outbox_destination(entry: &RegistryEntry, registry: &Path) -> Option<OutboxDestination> {
+    let expected_owner = entry.uid()?;
+    let parent = registry.parent()?;
+    Some(OutboxDestination {
+        path: parent.join("outboxes").join(entry.name()),
+        expected_owner,
+    })
+}
+
+/// Text of a refused registry layout.
+#[cfg(unix)]
+fn layout_failure(error: &role::RegistryError) -> String {
+    error.to_string()
+}
+
+/// Text of a refused registry layout. The refusal of a path from the settings states the rule
+/// alone, because the hook never quotes a configured value.
+#[cfg(windows)]
+fn layout_failure(error: &RegistryError) -> String {
+    match error {
+        RegistryError::Host(refusal) => refusal.without_path(),
+        _ => None,
+    }
+    .unwrap_or_else(|| error.to_string())
+}
+
+/// The effective uid by which a worker selects its run root.
+#[cfg(unix)]
+fn worker_identity(
+    identity: impl FnOnce() -> Result<CallerIdentity, role::RegistryError>,
+) -> Result<CallerIdentity, String> {
+    identity().map_err(|error| error.to_string())
+}
+
+/// Open the run root that the caller's uid selects and owns.
+#[cfg(unix)]
+fn open_run_root(
+    entry: &RegistryEntry,
+    effective_uid: CallerIdentity,
+) -> Option<(PathBuf, HeldDirectory)> {
+    let root = entry.worker_run_root(effective_uid)?;
+    let directory = open_public_root(&root, effective_uid).ok()?;
+    Some((root, directory))
+}
+
+/// Open the outbox and require mode 1775 and the registered loop uid as its owner.
+#[cfg(unix)]
+fn open_outbox(destination: &OutboxDestination) -> Result<HeldDirectory, JournalError> {
+    let directory = open_directory_no_follow(&destination.path).map_err(|error| {
+        JournalError::OutboxUnavailable {
+            detail: format!("{}: {error}", destination.path.display()),
+        }
+    })?;
+    let metadata = directory
+        .metadata()
+        .map_err(|error| JournalError::OutboxUnavailable {
+            detail: format!("{}: {error}", destination.path.display()),
+        })?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode != 0o1775 {
+        return Err(JournalError::OutboxShape { mode });
+    }
+    if metadata.uid() != destination.expected_owner {
+        return Err(JournalError::OutboxOwner {
+            actual: metadata.uid(),
+            expected: destination.expected_owner,
+        });
+    }
+    Ok(directory)
 }
 
 impl RoutedJournal {
@@ -708,7 +833,7 @@ impl RoutedJournal {
     #[must_use]
     pub fn from_environment() -> Self {
         Self {
-            estate_root: env::var_os(STATE_ROOT_VARIABLE).map(PathBuf::from),
+            estate_root: env::var_os(STATE_ROOT_VARIABLE).map(configured_path),
             registry_path: env::var_os(crate::role::LOOP_REGISTRY_VARIABLE).map(PathBuf::from),
             owner_rubric: env::var_os("PERMISSION_TRIAGE_OWNER_RUBRIC").map(PathBuf::from),
             loop_journal: None,
@@ -743,26 +868,7 @@ impl RoutedJournal {
             .ok_or_else(|| JournalError::OutboxUnavailable {
                 detail: "registered loop uid or registry path is absent".to_owned(),
             })?;
-        let directory = open_directory_no_follow(&destination.path).map_err(|error| {
-            JournalError::OutboxUnavailable {
-                detail: format!("{}: {error}", destination.path.display()),
-            }
-        })?;
-        let metadata = directory
-            .metadata()
-            .map_err(|error| JournalError::OutboxUnavailable {
-                detail: format!("{}: {error}", destination.path.display()),
-            })?;
-        let mode = metadata.permissions().mode() & 0o7777;
-        if mode != 0o1775 {
-            return Err(JournalError::OutboxShape { mode });
-        }
-        if metadata.uid() != destination.expected_owner {
-            return Err(JournalError::OutboxOwner {
-                actual: metadata.uid(),
-                expected: destination.expected_owner,
-            });
-        }
+        let directory = open_outbox(destination)?;
         let id = record.event_id();
         if id.len() != 64
             || !id
@@ -780,6 +886,8 @@ impl RoutedJournal {
     }
 }
 
+/// Create one event file with mode 0644 and sync it with its directory entry.
+#[cfg(unix)]
 pub(crate) fn write_outbox_file(
     directory: &File,
     outbox_path: &Path,
@@ -831,10 +939,14 @@ pub(crate) fn write_outbox_file(
     result
 }
 
-impl EscalationSink for RoutedJournal {
-    type Error = JournalError;
-
-    fn configure(&mut self, registry: Option<&Registry>, role: &CallerRole) -> bool {
+impl RoutedJournal {
+    /// Select the streams of the caller. The identity is read for a worker alone.
+    fn configure_as(
+        &mut self,
+        registry: Option<&Registry>,
+        role: &CallerRole,
+        identity: impl FnOnce() -> Result<CallerIdentity, crate::role::RegistryError>,
+    ) -> bool {
         self.configuration_error = None;
         self.outbox = None;
         self.worker =
@@ -855,30 +967,24 @@ impl EscalationSink for RoutedJournal {
         }) {
             self.loop_journal = None;
             self.estate_journal = None;
-            self.configuration_error = Some(error.to_string());
+            self.configuration_error = Some(layout_failure(&error));
             return false;
         }
         if self.worker {
-            self.outbox = role.entry().and_then(|entry| {
-                let expected_owner = entry.uid()?;
-                let parent = self.registry_path.as_deref()?.parent()?;
-                Some(OutboxDestination {
-                    path: parent.join("outboxes").join(entry.name()),
-                    expected_owner,
-                })
-            });
-            let effective_uid = match role::effective_uid() {
+            self.outbox = role
+                .entry()
+                .and_then(|entry| outbox_destination(entry, self.registry_path.as_deref()?));
+            let effective_uid = match worker_identity(identity) {
                 Ok(uid) => uid,
                 Err(error) => {
-                    self.configuration_error = Some(error.to_string());
+                    self.configuration_error = Some(error);
                     self.loop_journal = None;
                     self.estate_journal = None;
                     return false;
                 }
             };
             self.loop_journal = role.entry().and_then(|entry| {
-                let root = entry.worker_run_root(effective_uid)?;
-                let directory = open_public_root(&root, effective_uid).ok()?;
+                let (root, directory) = open_run_root(entry, effective_uid)?;
                 Journal::from_registered_descriptor(
                     directory,
                     &root,
@@ -936,12 +1042,20 @@ impl EscalationSink for RoutedJournal {
         };
         self.estate_journal.is_some() && (role.entry().is_none() || self.loop_journal.is_some())
     }
+}
+
+impl EscalationSink for RoutedJournal {
+    type Error = JournalError;
+
+    fn configure(&mut self, registry: Option<&Registry>, role: &CallerRole) -> bool {
+        self.configure_as(registry, role, crate::role::effective_uid)
+    }
 
     fn configuration_error(&self) -> Option<&str> {
         self.configuration_error.as_deref()
     }
 
-    fn classifier_root(&self) -> Option<File> {
+    fn classifier_root(&self) -> Option<HeldDirectory> {
         self.loop_journal.as_ref()?.root_descriptor()
     }
 
@@ -1050,6 +1164,9 @@ pub enum JournalError {
         /// Caller effective uid.
         expected: u32,
     },
+    /// The complete access rule of the outbox directory or of a new event file differs.
+    #[cfg(windows)]
+    OutboxRule(AccessError),
     /// Creating or writing the new outbox file failed.
     OutboxWrite(io::Error),
     /// Synchronizing the outbox file or directory failed.
@@ -1058,6 +1175,12 @@ pub enum JournalError {
     StateRootNotAbsolute,
     /// State-root metadata could not be read.
     RootMetadata(io::Error),
+    /// The host refused the state root for its path form, its storage, a link or its access rule.
+    #[cfg(windows)]
+    RootRefused(RegistryError),
+    /// The path of a held root selects another directory.
+    #[cfg(windows)]
+    RootReplaced,
     /// The state root could not be created.
     RootCreate(io::Error),
     /// Permissions on a newly created state root could not be enforced.
@@ -1098,6 +1221,9 @@ pub enum JournalError {
         /// Effective uid of the process.
         effective: u32,
     },
+    /// The complete access rule of a private file differs, or is not finished at its creation.
+    #[cfg(windows)]
+    FileRule(AccessError),
     /// Permissions on a newly created private file could not be enforced.
     FilePermissions(io::Error),
     /// The journal lock could not be acquired.
@@ -1130,6 +1256,7 @@ pub enum JournalError {
 }
 
 impl fmt::Display for JournalError {
+    #[allow(clippy::too_many_lines)] // One text for each variant.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StateRootUnset => write!(formatter, "permission triage state root is unset"),
@@ -1151,6 +1278,14 @@ impl fmt::Display for JournalError {
                 formatter,
                 "loop outbox file owner uid is {actual}, not caller uid {expected}"
             ),
+            #[cfg(windows)]
+            Self::OutboxRule(error) => {
+                write!(
+                    formatter,
+                    "loop outbox access rule failed: {}",
+                    reason(error)
+                )
+            }
             Self::OutboxWrite(error) => write!(formatter, "loop outbox write failed: {error}"),
             Self::OutboxSync(error) => {
                 write!(formatter, "loop outbox synchronization failed: {error}")
@@ -1159,6 +1294,10 @@ impl fmt::Display for JournalError {
                 write!(formatter, "permission triage state root is not absolute")
             }
             Self::RootMetadata(error) => write!(formatter, "state-root metadata failed: {error}"),
+            #[cfg(windows)]
+            Self::RootRefused(error) => write!(formatter, "state root refused: {error}"),
+            #[cfg(windows)]
+            Self::RootReplaced => write!(formatter, "state-root path selects another directory"),
             Self::RootCreate(error) => write!(formatter, "state-root creation failed: {error}"),
             Self::RootPermissions(error) => {
                 write!(
@@ -1200,6 +1339,14 @@ impl fmt::Display for JournalError {
                 formatter,
                 "public journal owner uid is {actual}, not process effective uid {effective}"
             ),
+            #[cfg(windows)]
+            Self::FileRule(error) => {
+                write!(
+                    formatter,
+                    "private file access rule failed: {}",
+                    reason(error)
+                )
+            }
             Self::FilePermissions(error) => {
                 write!(
                     formatter,
@@ -1245,6 +1392,12 @@ impl std::error::Error for JournalError {
             | Self::Read(error)
             | Self::Append(error)
             | Self::Sync(error) => Some(error),
+            #[cfg(windows)]
+            Self::OutboxRule(error) | Self::FileRule(error) => Some(error),
+            #[cfg(windows)]
+            Self::RootRefused(error) => Some(error),
+            #[cfg(windows)]
+            Self::RootReplaced => None,
             Self::Lock { source, .. } => Some(source),
             Self::Parse(error) | Self::Serialize(error) => Some(error),
             Self::StateRootUnset
@@ -1283,6 +1436,8 @@ pub fn read_journal_bytes(state_root: &Path) -> Result<Vec<u8>, JournalError> {
     read_scoped_journal_bytes(state_root, Scope::Loop, RootShape::Private)
 }
 
+/// Read one journal beneath a root whose mode is checked by path.
+#[cfg(unix)]
 fn read_scoped_journal_bytes(
     state_root: &Path,
     scope: Scope,
@@ -1291,6 +1446,8 @@ fn read_scoped_journal_bytes(
     read_scoped_named_bytes(state_root, shape, journal_filename(scope))
 }
 
+/// Read one named stream beneath a root whose mode is checked by path.
+#[cfg(unix)]
 fn read_scoped_named_bytes(
     state_root: &Path,
     shape: RootShape,
@@ -1324,6 +1481,8 @@ pub fn request_digest(tool: &str, cwd: &str, command: &str) -> String {
     sha256_digest(&canonical)
 }
 
+/// Create or check an owner-only root by its mode and owner uid.
+#[cfg(unix)]
 pub(crate) fn establish_root(root: &Path, effective_uid: Option<u32>) -> Result<(), JournalError> {
     if !root.is_absolute() {
         return Err(JournalError::StateRootNotAbsolute);
@@ -1348,6 +1507,8 @@ pub(crate) fn establish_root(root: &Path, effective_uid: Option<u32>) -> Result<
     }
 }
 
+/// Establish a private root, or check a public one that its provisioner made.
+#[cfg(unix)]
 fn establish_journal_root(root: &Path, journal: &Journal) -> Result<(), JournalError> {
     match journal.shape {
         RootShape::Private => establish_root(root, effective_uid_override(journal)),
@@ -1355,6 +1516,7 @@ fn establish_journal_root(root: &Path, journal: &Journal) -> Result<(), JournalE
     }
 }
 
+#[cfg(unix)]
 fn verify_existing_public_root(root: &Path) -> Result<(), JournalError> {
     let metadata = existing_root_metadata(root)?;
     if !metadata.is_dir() {
@@ -1376,16 +1538,19 @@ fn verify_existing_public_root(root: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_existing_root(root: &Path, effective_uid: Option<u32>) -> Result<(), JournalError> {
     let metadata = existing_root_metadata(root)?;
     verify_root_metadata(root, &metadata, effective_uid)
 }
 
+#[cfg(unix)]
 fn verify_existing_root_for_review(root: &Path) -> Result<(), JournalError> {
     let metadata = existing_root_metadata(root)?;
     verify_read_only_root_shape(&metadata)
 }
 
+#[cfg(unix)]
 fn existing_root_metadata(root: &Path) -> Result<fs::Metadata, JournalError> {
     if !root.is_absolute() {
         return Err(JournalError::StateRootNotAbsolute);
@@ -1393,6 +1558,7 @@ fn existing_root_metadata(root: &Path) -> Result<fs::Metadata, JournalError> {
     root.symlink_metadata().map_err(JournalError::RootMetadata)
 }
 
+#[cfg(unix)]
 fn verify_read_only_root_shape(metadata: &fs::Metadata) -> Result<(), JournalError> {
     if !metadata.is_dir() {
         return Err(JournalError::RootNotDirectory);
@@ -1404,6 +1570,7 @@ fn verify_read_only_root_shape(metadata: &fs::Metadata) -> Result<(), JournalErr
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_root_metadata(
     root: &Path,
     metadata: &fs::Metadata,
@@ -1413,6 +1580,7 @@ fn verify_root_metadata(
     verify_root_owner(root, metadata, effective_uid)
 }
 
+#[cfg(unix)]
 fn verify_root_shape(metadata: &fs::Metadata) -> Result<(), JournalError> {
     if !metadata.is_dir() {
         return Err(JournalError::RootNotDirectory);
@@ -1424,6 +1592,7 @@ fn verify_root_shape(metadata: &fs::Metadata) -> Result<(), JournalError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_root_owner(
     root: &Path,
     metadata: &fs::Metadata,
@@ -1440,6 +1609,7 @@ fn verify_root_owner(
     Ok(())
 }
 
+#[cfg(unix)]
 fn probe_effective_uid(root: &Path) -> Result<u32, JournalError> {
     #[cfg(test)]
     if OWNER_PROBE_FAILURE.with(Cell::get) {
@@ -1468,6 +1638,7 @@ fn probe_effective_uid(root: &Path) -> Result<u32, JournalError> {
     }
 }
 
+#[cfg(unix)]
 fn owner_probe_path(root: &Path) -> Result<PathBuf, JournalError> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1482,11 +1653,13 @@ fn owner_probe_path(root: &Path) -> Result<PathBuf, JournalError> {
     )))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_owner_probe_path(root: &Path) -> Result<PathBuf, JournalError> {
     owner_probe_path(root)
 }
 
+/// Open the journal for appending, or create it and sync its directory entry.
+#[cfg(unix)]
 fn open_journal_file(path: &Path, journal: &Journal) -> Result<File, JournalError> {
     let file_mode = match journal.shape {
         RootShape::Private => FILE_MODE,
@@ -1523,6 +1696,7 @@ fn open_journal_file(path: &Path, journal: &Journal) -> Result<File, JournalErro
     }
 }
 
+#[cfg(unix)]
 fn sync_parent_directory(path: &Path, journal: &Journal) -> Result<(), JournalError> {
     let parent = path.parent().ok_or_else(|| {
         JournalError::DirectorySync(io::Error::other("private path has no parent directory"))
@@ -1533,13 +1707,14 @@ fn sync_parent_directory(path: &Path, journal: &Journal) -> Result<(), JournalEr
     Ok(())
 }
 
+#[cfg(unix)]
 struct LockGuard {
     path: PathBuf,
     file: File,
     release_wait: Duration,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn observe_release(step: &str) {
     RELEASE_OBSERVER.with(|observer| {
         if let Some(action) = observer.borrow_mut().as_mut() {
@@ -1548,6 +1723,7 @@ fn observe_release(step: &str) {
     });
 }
 
+#[cfg(unix)]
 impl Drop for LockGuard {
     fn drop(&mut self) {
         let started = Instant::now();
@@ -1588,6 +1764,7 @@ impl Drop for LockGuard {
     }
 }
 
+#[cfg(unix)]
 fn file_owns_path(file: &File, path: &Path) -> bool {
     let Ok(file_metadata) = file.metadata() else {
         return false;
@@ -1598,11 +1775,12 @@ fn file_owns_path(file: &File, path: &Path) -> bool {
     file_metadata.dev() == path_metadata.dev() && file_metadata.ino() == path_metadata.ino()
 }
 
+#[cfg(unix)]
 fn lock_release_window(remaining: Duration) -> Duration {
     remaining / LOCK_RELEASE_BUDGET_DIVISOR
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_lock_guard_restored_after(root: &Path) -> Result<bool, JournalError> {
     let path = root.join(LOCK_NAME);
     let file = OpenOptions::new()
@@ -1662,10 +1840,14 @@ pub(crate) fn test_lock_guard_restored_after(root: &Path) -> Result<bool, Journa
     Ok(ordered && !path.exists())
 }
 
+/// Take the lock file that names its holder's process and recover one that a dead holder left.
+#[cfg(unix)]
 fn acquire_lock(root: &Path, journal: &Journal) -> Result<LockGuard, JournalError> {
     acquire_lock_at(root, journal, lock_filename(journal.scope))
 }
 
+/// Take the named lock file beneath the root.
+#[cfg(unix)]
 fn acquire_lock_at(
     root: &Path,
     journal: &Journal,
@@ -1761,6 +1943,7 @@ fn acquire_lock_at(
     }
 }
 
+#[cfg(unix)]
 fn reap_orphaned_claims(root: &Path, journal: &Journal) {
     let Ok(entries) = read_orphaned_entries(root, journal) else {
         return;
@@ -1774,7 +1957,7 @@ fn reap_orphaned_claims(root: &Path, journal: &Journal) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn reap_orphaned_entry(path: &Path, pid: u32, journal: &Journal) -> Result<(), JournalError> {
     if path.file_name() == journal.test_hooks.reap_entry_failure() {
         return Err(lock_error(
@@ -1788,12 +1971,12 @@ fn reap_orphaned_entry(path: &Path, pid: u32, journal: &Journal) -> Result<(), J
     reap_orphaned_claim(path, pid)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 fn reap_orphaned_entry(path: &Path, pid: u32, _journal: &Journal) -> Result<(), JournalError> {
     reap_orphaned_claim(path, pid)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_orphaned_entries(root: &Path, journal: &Journal) -> io::Result<fs::ReadDir> {
     if journal.test_hooks.reap_read_dir_failure() {
         return Err(io::Error::new(
@@ -1804,11 +1987,12 @@ fn read_orphaned_entries(root: &Path, journal: &Journal) -> io::Result<fs::ReadD
     fs::read_dir(root)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 fn read_orphaned_entries(root: &Path, _journal: &Journal) -> io::Result<fs::ReadDir> {
     fs::read_dir(root)
 }
 
+#[cfg(unix)]
 fn orphaned_private_file_pid(name: &std::ffi::OsStr) -> Option<u32> {
     let name = name.to_str()?;
     if let Some(suffix) = name
@@ -1821,6 +2005,7 @@ fn orphaned_private_file_pid(name: &std::ffi::OsStr) -> Option<u32> {
     current_orphan_pid(suffix).or_else(|| legacy_probe_pid(suffix))
 }
 
+#[cfg(unix)]
 fn current_orphan_pid(suffix: &str) -> Option<u32> {
     let (pid, identity) = suffix.split_once('.')?;
     let (nanos, sequence) = identity.split_once('-')?;
@@ -1834,6 +2019,7 @@ fn current_orphan_pid(suffix: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+#[cfg(unix)]
 fn legacy_probe_pid(suffix: &str) -> Option<u32> {
     let (pid, sequence) = suffix.split_once('-')?;
     if pid.is_empty()
@@ -1846,6 +2032,7 @@ fn legacy_probe_pid(suffix: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+#[cfg(unix)]
 fn reap_orphaned_claim(path: &Path, pid: u32) -> Result<(), JournalError> {
     let first = match lock_snapshot(path) {
         Ok(snapshot) => snapshot,
@@ -1876,16 +2063,19 @@ fn reap_orphaned_claim(path: &Path, pid: u32) -> Result<(), JournalError> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn lock_retry_delay(elapsed: Duration, wait: Duration) -> Option<Duration> {
     let remaining = wait.saturating_sub(elapsed);
     (!remaining.is_zero()).then(|| LOCK_POLL.min(remaining))
 }
 
+#[cfg(unix)]
 fn write_lock_pid(mut file: &File, path: &Path) -> Result<(), JournalError> {
     writeln!(file, "{}", std::process::id()).map_err(|error| lock_error(path, error))?;
     file.sync_data().map_err(|error| lock_error(path, error))
 }
 
+#[cfg(unix)]
 #[derive(PartialEq, Eq)]
 struct LockSnapshot {
     device: u64,
@@ -1894,6 +2084,7 @@ struct LockSnapshot {
     contents: Vec<u8>,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StealOutcome {
     Fresh,
@@ -1901,6 +2092,7 @@ pub(crate) enum StealOutcome {
     Retry,
 }
 
+#[cfg(unix)]
 pub(crate) fn steal_stale_lock(path: &Path) -> Result<StealOutcome, JournalError> {
     let first = match lock_snapshot(path) {
         Ok(snapshot) => snapshot,
@@ -1944,7 +2136,7 @@ pub(crate) fn steal_stale_lock(path: &Path) -> Result<StealOutcome, JournalError
     Ok(StealOutcome::Retry)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn observe_steal(step: &str) {
     STEAL_OBSERVER.with(|observer| {
         if let Some(action) = observer.borrow_mut().as_mut() {
@@ -1955,7 +2147,7 @@ fn observe_steal(step: &str) {
 
 /// # Panics
 /// Panics only if the fixture rendezvous fails, which production cannot arrange.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_two_stealers_restore_during_release(root: &Path) -> Result<bool, JournalError> {
     use std::sync::mpsc::channel;
     // The channels name fixture events; this is a hang guard, not the lock's wait budget.
@@ -2006,6 +2198,7 @@ pub(crate) fn test_two_stealers_restore_during_release(root: &Path) -> Result<bo
     Ok(recovered && retried && !path.exists())
 }
 
+#[cfg(unix)]
 fn journal_error_is_not_found(error: &JournalError) -> bool {
     match error {
         JournalError::Open(source) | JournalError::Lock { source, .. } => {
@@ -2015,10 +2208,12 @@ fn journal_error_is_not_found(error: &JournalError) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn steal_error(path: &Path, error: &JournalError) -> JournalError {
     lock_error(path, io::Error::other(error.to_string()))
 }
 
+#[cfg(unix)]
 fn lock_claim_path(path: &Path) -> Result<PathBuf, JournalError> {
     let root = path
         .parent()
@@ -2037,6 +2232,7 @@ fn lock_claim_path(path: &Path) -> Result<PathBuf, JournalError> {
     )))
 }
 
+#[cfg(unix)]
 fn restore_displaced_lock(path: &Path, claim: &Path) {
     let path_is_absent = path
         .symlink_metadata()
@@ -2047,6 +2243,7 @@ fn restore_displaced_lock(path: &Path, claim: &Path) {
     let _removed = fs::remove_file(claim);
 }
 
+#[cfg(unix)]
 fn lock_snapshot(path: &Path) -> Result<LockSnapshot, JournalError> {
     let mut file = open_existing_read_only(path)?;
     let metadata = file.metadata().map_err(|error| lock_error(path, error))?;
@@ -2066,6 +2263,7 @@ fn lock_snapshot(path: &Path) -> Result<LockSnapshot, JournalError> {
     })
 }
 
+#[cfg(unix)]
 fn pid_is_live(pid: u32) -> bool {
     match fs::read(Path::new("/proc").join(pid.to_string()).join("stat")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -2091,6 +2289,7 @@ fn exhausted_lock_error(path: &Path, journal: &Journal, detail: &str) -> Journal
     )
 }
 
+#[cfg(unix)]
 fn open_existing_read_only(path: &Path) -> Result<File, JournalError> {
     let file = OpenOptions::new()
         .read(true)
@@ -2101,6 +2300,7 @@ fn open_existing_read_only(path: &Path) -> Result<File, JournalError> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn open_existing_journal_read_only(path: &Path, shape: RootShape) -> Result<File, JournalError> {
     let file = OpenOptions::new()
         .read(true)
@@ -2111,6 +2311,8 @@ fn open_existing_journal_read_only(path: &Path, shape: RootShape) -> Result<File
     Ok(file)
 }
 
+/// Check the type, mode and, for a public journal, the owner uid of an open journal.
+#[cfg(unix)]
 fn verify_journal_file(file: &File, shape: RootShape) -> Result<(), JournalError> {
     if shape == RootShape::Private {
         return verify_private_file(file);
@@ -2135,6 +2337,7 @@ fn verify_journal_file(file: &File, shape: RootShape) -> Result<(), JournalError
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_error(error: io::Error) -> JournalError {
     if error.raw_os_error() == Some(LOOP_ERROR) {
         JournalError::FinalSymlink
@@ -2143,6 +2346,7 @@ fn open_error(error: io::Error) -> JournalError {
     }
 }
 
+#[cfg(unix)]
 fn verify_private_file(file: &File) -> Result<(), JournalError> {
     let metadata = file.metadata().map_err(JournalError::FileMetadata)?;
     if !metadata.is_file() {
@@ -2316,7 +2520,7 @@ fn base_value(fields: BaseFields) -> Value {
     Value::Object(object)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn serialized_order_fixture() -> Result<Vec<u8>, JournalError> {
     serde_json::to_vec(&schema_2_test_value(base_value(BaseFields {
         event: "escalated",

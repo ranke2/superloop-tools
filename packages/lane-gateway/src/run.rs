@@ -5,6 +5,7 @@
 //! | [`target_root_hashes_the_canonical_checkout_path`] |  | — |
 //! | [`absent_target_root_uses_the_checkout_target_directory`] |  | — |
 //! | [`target_root_hashing_falls_back_when_checkout_canonicalization_fails`] |  | — |
+//! | [`runner_target_dir_keeps_posix_separators_on_every_host`] |  | — |
 //! | [`runner_target_dir_overrides_an_existing_command_environment_value`] |  | — |
 //! | [`runner_receives_the_lane_mirror_remote_beside_the_commit`] |  | — |
 //! | [`runner_mirror_remote_with_spaces_and_a_colon_arrives_unaltered`] |  | — |
@@ -12,31 +13,51 @@
 //! | [`runner_group_kernel_probe_bounds_zombie_grace`] |  | — |
 //! | [`runner_group_keeps_leader_until_descendants_stop`] |  | — |
 
+#[cfg(unix)]
 use std::cmp;
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
+#[cfg(unix)]
 use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+use execute_command::posix;
 
 use crate::gateway::{GatewayError, timestamp_unix_ms};
 use crate::push::elapsed_millis;
-use crate::serve::{ServeConfig, write_state_json_atomic};
+use crate::serve::ServeConfig;
+#[cfg(unix)]
+use crate::serve::write_state_json_atomic;
 use crate::sha256::digest_hex;
 use crate::types::{CommandSpec, Operation, OperationResult, Refusal, RefusalRule, Registration};
+#[cfg(windows)]
+use crate::windows::execute_runner;
 
-const RUNNER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+pub const RUNNER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const RUNNER_TERMINATION_GRACE: Duration = Duration::from_secs(10);
 /// Exit code the runner transport reserves for its own failures.
 ///
@@ -47,11 +68,11 @@ pub const RUNNER_TERMINATION_GRACE: Duration = Duration::from_secs(10);
 /// reported at all, which is a different fact for a lane than a command that
 /// ran and failed. A command that chose 255 as its own status would be read as
 /// a lost transport, and no registered command does.
-const RUNNER_TRANSPORT_EXIT_CODE: i32 = 255;
-const WALL_BUDGET_ENVIRONMENT: &str = "LANE_GATEWAY_WALL_BUDGET_SECONDS";
-const MIRROR_COMMIT_ENVIRONMENT: &str = "LANE_GATEWAY_MIRROR_COMMIT";
-const MIRROR_REMOTE_ENVIRONMENT: &str = "LANE_GATEWAY_MIRROR_REMOTE";
-const CARGO_TARGET_DIR_ENVIRONMENT: &str = "CARGO_TARGET_DIR";
+pub const RUNNER_TRANSPORT_EXIT_CODE: i32 = 255;
+pub const WALL_BUDGET_ENVIRONMENT: &str = "LANE_GATEWAY_WALL_BUDGET_SECONDS";
+pub const MIRROR_COMMIT_ENVIRONMENT: &str = "LANE_GATEWAY_MIRROR_COMMIT";
+pub const MIRROR_REMOTE_ENVIRONMENT: &str = "LANE_GATEWAY_MIRROR_REMOTE";
+pub const CARGO_TARGET_DIR_ENVIRONMENT: &str = "CARGO_TARGET_DIR";
 
 impl crate::gateway::Gateway {
     pub(crate) fn run_registration(
@@ -141,6 +162,7 @@ fn refused_run(
     result
 }
 
+#[cfg(unix)]
 fn execute_runner(
     registration: &Registration,
     command_spec: &CommandSpec,
@@ -260,13 +282,14 @@ fn execute_runner(
 /// A runner that already reported an over-budget kill or a dead transport keeps
 /// that verdict: those name why the command did not report, which a failed pipe
 /// on this side does not contradict. Only an otherwise complete run degrades.
-const fn gateway_side_failure(state: RunnerState) -> RunnerState {
+pub const fn gateway_side_failure(state: RunnerState) -> RunnerState {
     match state {
         RunnerState::Completed => RunnerState::Failed,
         RunnerState::OverBudget | RunnerState::Failed | RunnerState::ConnectionLost => state,
     }
 }
 
+#[cfg(unix)]
 fn configure_runner_target_dir(command: &mut Command, cargo_target_dir: &Path) {
     command.env(CARGO_TARGET_DIR_ENVIRONMENT, cargo_target_dir);
 }
@@ -289,6 +312,7 @@ fn configure_runner_target_dir(command: &mut Command, cargo_target_dir: &Path) {
 /// nothing at all, since an unset variable leaves whatever defaults the runner
 /// was launched with in force where an empty one would override them with a
 /// value naming no host.
+#[cfg(unix)]
 fn configure_runner_mirror(command: &mut Command, mirror_commit: &str, mirror_remote: &str) {
     command.env(MIRROR_COMMIT_ENVIRONMENT, mirror_commit);
     if !mirror_remote.trim().is_empty() {
@@ -296,6 +320,10 @@ fn configure_runner_mirror(command: &mut Command, mirror_commit: &str, mirror_re
     }
 }
 
+/// Derive the Cargo target directory of one checkout.
+///
+/// The checkout is canonicalized first, so two spellings of one directory share a cache.
+#[cfg(unix)]
 fn runner_target_dir(mirror_checkout: &Path, target_root: Option<&OsStr>) -> PathBuf {
     let Some(target_root) = target_root else {
         return mirror_checkout.join("target");
@@ -307,6 +335,22 @@ fn runner_target_dir(mirror_checkout: &Path, target_root: Option<&OsStr>) -> Pat
     Path::new(target_root).join(format!("lane-gateway-{}", &digest[..16]))
 }
 
+/// Derive the Cargo target directory of one checkout.
+///
+/// Both paths belong to the Linux node, so they are joined and hashed as POSIX text and never
+/// resolved on this host. The hash therefore covers the registered spelling.
+#[cfg(windows)]
+fn runner_target_dir(mirror_checkout: &Path, target_root: Option<&OsStr>) -> PathBuf {
+    let checkout = mirror_checkout.to_string_lossy();
+    let Some(target_root) = target_root else {
+        return posix::join(&checkout, "target").into();
+    };
+    let digest = digest_hex(mirror_checkout.as_os_str().as_encoded_bytes());
+    let name = format!("lane-gateway-{}", &digest[..16]);
+    posix::join(&target_root.to_string_lossy(), &name).into()
+}
+
+#[cfg(unix)]
 fn wait_for_runner(
     child: &mut Child,
     budget: Duration,
@@ -363,6 +407,7 @@ fn wait_for_runner(
     }
 }
 
+#[cfg(unix)]
 fn stop_failed_runner(
     child: &mut Child,
     error: io::Error,
@@ -385,6 +430,7 @@ fn stop_failed_runner(
     }
 }
 
+#[cfg(unix)]
 fn reap_child(
     child: &mut Child,
     deadline: Option<Instant>,
@@ -404,6 +450,7 @@ fn reap_child(
     }
 }
 
+#[cfg(unix)]
 fn wait_for_output(
     stdout: Option<&JoinHandle<ReaderOutput>>,
     stderr: Option<&JoinHandle<ReaderOutput>>,
@@ -431,6 +478,7 @@ fn wait_for_output(
     false
 }
 
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerGroup {
@@ -449,12 +497,15 @@ struct RunnerGroup {
 }
 
 /// Where the kernel publishes the identity of the running boot.
+#[cfg(unix)]
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
+#[cfg(unix)]
 fn boot_id() -> io::Result<String> {
     Ok(fs::read_to_string(BOOT_ID_PATH)?.trim().to_owned())
 }
 
+#[cfg(unix)]
 impl RunnerGroup {
     fn capture(pid: u32) -> io::Result<Self> {
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
@@ -531,6 +582,7 @@ impl RunnerGroup {
     }
 }
 
+#[cfg(unix)]
 fn signal_group(pid: i32, signal: Signal) -> io::Result<()> {
     match killpg(Pid::from_raw(pid), signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
@@ -538,12 +590,14 @@ fn signal_group(pid: i32, signal: Signal) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 struct ProcessIdentity {
     group: i32,
     start_ticks: u64,
     live: bool,
 }
 
+#[cfg(unix)]
 fn process_identity(pid: i32) -> io::Result<Option<ProcessIdentity>> {
     let source = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(source) => source,
@@ -578,6 +632,7 @@ fn process_identity(pid: i32) -> io::Result<Option<ProcessIdentity>> {
     }))
 }
 
+#[cfg(unix)]
 fn group_exists(group: i32) -> io::Result<bool> {
     match killpg(Pid::from_raw(group), None) {
         Ok(()) | Err(Errno::EPERM) => Ok(true),
@@ -586,6 +641,7 @@ fn group_exists(group: i32) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn group_has_live_descendants(group: i32) -> io::Result<bool> {
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -606,6 +662,7 @@ fn group_has_live_descendants(group: i32) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(unix)]
 impl crate::gateway::Gateway {
     pub(crate) fn reconcile_runner_groups(&self) -> Result<(), GatewayError> {
         let root = self.state_dir().join("runner-groups");
@@ -664,6 +721,7 @@ impl crate::gateway::Gateway {
     }
 }
 
+#[cfg(unix)]
 fn spawn_reader<R>(mut reader: R, deadline: Option<Instant>) -> JoinHandle<ReaderOutput>
 where
     R: Read + AsFd + Send + 'static,
@@ -682,6 +740,7 @@ where
     })
 }
 
+#[cfg(unix)]
 fn read_until_deadline(reader: &mut (impl Read + AsFd), deadline: Instant) -> ReaderOutput {
     let mut output = ReaderOutput {
         bytes: Vec::new(),
@@ -716,6 +775,7 @@ fn read_until_deadline(reader: &mut (impl Read + AsFd), deadline: Instant) -> Re
     }
 }
 
+#[cfg(unix)]
 fn collect_reader(
     reader: Option<JoinHandle<ReaderOutput>>,
     unavailable: &'static str,
@@ -734,7 +794,7 @@ fn collect_reader(
     })
 }
 
-fn append_message(bytes: &mut Vec<u8>, message: &str) {
+pub fn append_message(bytes: &mut Vec<u8>, message: &str) {
     if bytes.last().is_some_and(|byte| *byte != b'\n') {
         bytes.push(b'\n');
     }
@@ -743,7 +803,7 @@ fn append_message(bytes: &mut Vec<u8>, message: &str) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunnerState {
+pub enum RunnerState {
     Completed,
     OverBudget,
     Failed,
@@ -751,15 +811,15 @@ enum RunnerState {
     ConnectionLost,
 }
 
-struct RunnerOutcome {
-    state: RunnerState,
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
+pub struct RunnerOutcome {
+    pub state: RunnerState,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 impl RunnerOutcome {
-    fn failed(message: &str) -> Self {
+    pub fn failed(message: &str) -> Self {
         let mut stderr = Vec::new();
         append_message(&mut stderr, message);
         Self {
@@ -771,12 +831,14 @@ impl RunnerOutcome {
     }
 }
 
+#[cfg(unix)]
 struct WaitOutcome {
     state: RunnerState,
     exit_code: i32,
     error: Option<io::Error>,
 }
 
+#[cfg(unix)]
 struct ReaderOutput {
     bytes: Vec<u8>,
     error: Option<String>,
@@ -787,11 +849,14 @@ struct ReaderOutput {
 mod tests {
     use std::ffi::OsStr;
     use std::path::Path;
+    #[cfg(unix)]
     use std::process::Command;
 
+    use super::runner_target_dir;
+    #[cfg(unix)]
     use super::{
         CARGO_TARGET_DIR_ENVIRONMENT, MIRROR_REMOTE_ENVIRONMENT, configure_runner_mirror,
-        configure_runner_target_dir, runner_target_dir,
+        configure_runner_target_dir,
     };
 
     /// A configured cache root hashes the canonical checkout path with the
@@ -832,10 +897,27 @@ mod tests {
         );
     }
 
+    /// A target directory belongs to the node, so every host spells it with `/` alone.
+    ///
+    /// ´test:unit:runner-target-dir-keeps-posix-separators-on-every-host´
+    #[test]
+    fn runner_target_dir_keeps_posix_separators_on_every_host() {
+        for (root, start) in [
+            (None, "/srv/lane/target"),
+            (Some("/cache"), "/cache/lane-gateway-"),
+        ] {
+            let target = runner_target_dir(Path::new("/srv/lane"), root.map(OsStr::new));
+            let text = target.to_str().expect("node path is text");
+            assert!(text.starts_with(start), "{text}");
+            assert!(!text.contains('\\'), "{text}");
+        }
+    }
+
     /// The gateway-authored target directory replaces a value already set on
     /// the command rather than allowing a shared inherited cache to survive.
     ///
     /// ´test:unit:runner-target-dir-overrides-an-existing-command-environment-value´
+    #[cfg(unix)]
     #[test]
     fn runner_target_dir_overrides_an_existing_command_environment_value() {
         let mut command = Command::new("/bin/true");
@@ -854,6 +936,7 @@ mod tests {
     /// was registered with instead of one alias fixed for the whole serve.
     ///
     /// ´test:unit:runner-receives-the-lane-mirror-remote-beside-the-commit´
+    #[cfg(unix)]
     #[test]
     fn runner_receives_the_lane_mirror_remote_beside_the_commit() {
         let commit = "c".repeat(40);
@@ -878,6 +961,7 @@ mod tests {
     /// byte for byte, because only the runner and Git interpret it.
     ///
     /// ´test:unit:runner-mirror-remote-with-spaces-and-a-colon-arrives-unaltered´
+    #[cfg(unix)]
     #[test]
     fn runner_mirror_remote_with_spaces_and_a_colon_arrives_unaltered() {
         let remote = "ssh://lane compute:2222/srv/lane mirrors/lane 031.git";
@@ -896,6 +980,7 @@ mod tests {
     /// override that names no host.
     ///
     /// ´test:unit:blank-mirror-remote-is-omitted-rather-than-exported-empty´
+    #[cfg(unix)]
     #[test]
     fn blank_mirror_remote_is_omitted_rather_than_exported_empty() {
         let mut command = Command::new("/bin/true");
@@ -911,6 +996,7 @@ mod tests {
     /// Kernel group existence includes a zombie until its parent reaps it.
     ///
     /// ´test:unit:runner-group-kernel-probe-bounds-zombie-grace´
+    #[cfg(unix)]
     #[test]
     fn runner_group_kernel_probe_bounds_zombie_grace() {
         use std::os::unix::process::CommandExt as _;
@@ -949,6 +1035,7 @@ mod tests {
     /// A leader exiting on TERM must not prevent escalation to a resistant descendant.
     ///
     /// ´test:unit:runner-group-keeps-leader-until-descendants-stop´
+    #[cfg(unix)]
     #[test]
     fn runner_group_keeps_leader_until_descendants_stop() {
         use std::io::{BufRead as _, BufReader};

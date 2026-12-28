@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
@@ -102,6 +103,16 @@ fn registry_snapshot(mode: &str, input: &[u8]) -> Result<Value, Error> {
     if listing.len() > 65_536 || texts.keys().any(|name| name.contains(['\n', '\r'])) {
         return Err(failure("registry listing exceeds reader limits"));
     }
+    // The loader's row rules name a uid key and refuse names that differ in letter case alone.
+    #[cfg(windows)]
+    let parsed = {
+        let files = texts
+            .iter()
+            .map(|(name, bytes)| (name.into(), bytes.clone()))
+            .collect::<Vec<_>>();
+        permission_triage::role::registry_from_rows(&files).map_err(failure)?
+    };
+    #[cfg(unix)]
     let parsed = permission_triage::parse_registry(listing.as_bytes(), &texts);
     if parsed.entries().len() != texts.len() {
         return Err(failure(
@@ -128,7 +139,7 @@ fn configured(
 ) -> Result<
     (
         permission_triage::Registry,
-        std::fs::File,
+        permission_triage::role::HeldDirectory,
         std::path::PathBuf,
     ),
     Error,
@@ -346,13 +357,40 @@ fn owner_scoped(phase: &str, action: &str, loop_name: &str) -> Result<Value, Err
     }
 }
 
+/// Open the caller context as the host resolves its path, links included.
+#[cfg(unix)]
+fn open_context(path: &Path) -> Result<File, Error> {
+    File::open(path).map_err(failure)
+}
+
+/// Open the caller context below its held directory on a local drive. The descent refuses a link in
+/// any component, a share, a network or substituted drive, a device and a stream.
+#[cfg(windows)]
+fn open_context(path: &Path) -> Result<File, Error> {
+    use superloop_cli_common::platform::dir::{Access, Dir, DirError};
+
+    path.parent()
+        .zip(path.file_name())
+        .ok_or(DirError::PathForm)
+        .and_then(|(parent, name)| {
+            Dir::open_root_with(parent, Access::Traverse)?.open_file(Path::new(name), Access::Read)
+        })
+        .map_err(|error| {
+            failure(format!(
+                "caller context {}: {}",
+                path.display(),
+                permission_triage::role::reason(&error)
+            ))
+        })
+}
+
 fn caller(registry: &permission_triage::Registry) -> Result<CallerRole, Error> {
     let context = std::env::var_os("PERMISSION_TRIAGE_REQUEST_CONTEXT")
         .ok_or_else(|| failure("PERMISSION_TRIAGE_REQUEST_CONTEXT is unset"))?;
     if !Path::new(&context).is_absolute() {
         return Err(failure("caller context path must be absolute"));
     }
-    let bytes = read(std::fs::File::open(context).map_err(failure)?)?;
+    let bytes = read(open_context(Path::new(&context))?)?;
     let permission_triage::DecodeResult::Decoded(request) =
         permission_triage::decode_request(&bytes)
     else {

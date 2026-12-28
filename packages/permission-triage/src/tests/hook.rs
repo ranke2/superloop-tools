@@ -1,26 +1,41 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, ErrorKind};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::access::AccessPolicy;
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::{Principal, Role};
 
 use crate::hook::{
     EscalationSink, HOOK_CEILING_MS, HookResponseBoundary, HookTiming, Mode, ModelStage,
-    NestingGuard, PermissionDecision, ReductionError, hook_ceiling_ms, scope_floor,
-    verify_nesting_guard_for_test,
+    PermissionDecision, ReductionError, hook_ceiling_ms, scope_floor,
 };
+#[cfg(unix)]
+use crate::hook::{NestingGuard, verify_nesting_guard_for_test};
 use crate::journal::RoutedJournal;
 use crate::request::Scope;
 use crate::role::{
-    CallerRole, Registry, RegistryError, SubordinateMapping, load_registry_from_path_with_uids,
-    load_registry_with_estate_uid, open_public_root, parse_registry, read_registry_entry,
-    resolve_role,
+    CallerIdentity, CallerRole, Registry, RegistryError, parse_registry, resolve_role,
 };
+#[cfg(unix)]
+use crate::role::{
+    SubordinateMapping, load_registry_from_path_with_uids, load_registry_with_estate_uid,
+    open_public_root, read_registry_entry,
+};
+#[cfg(windows)]
+use crate::role::{effective_uid, local_path, make_directory};
 use crate::rubric::{refused_worker_rubric_roots, rubric_root_spans, rubric_roots};
 use crate::{
     DecodeResult, FastLane, MAX_REASON_BYTES, ModelError, adapt_hook, decode_request,
@@ -36,6 +51,7 @@ fn coverage_quote(text: &str) -> String {
 /// # Panics
 /// Panics only if a body selection can erase a refused literal from the production floor.
 /// ´test:crate:scope-coverage-survives-adversarial-body-selection´
+#[cfg(unix)]
 #[test]
 fn scope_coverage_survives_adversarial_body_selection() {
     use execute_command::checks::ScopeWord;
@@ -127,35 +143,62 @@ fn scope_coverage_survives_adversarial_body_selection() {
     );
 }
 
+const COVERAGE_BODY: &str = "cat /etc/shadow";
+
+/// Commands that carry [`COVERAGE_BODY`] in a form that a recognizer could miss.
+const COVERAGE_FORMS: &[&[&str]] = &[
+    &["bash", "-rcfile", "true", "-c", COVERAGE_BODY],
+    &["zsh", "-cO", COVERAGE_BODY, "x"],
+    &["bash", "-c", "--", COVERAGE_BODY],
+    &["bash", "-c", "-e", COVERAGE_BODY],
+    &["bash", "-c", "-o", "pipefail", COVERAGE_BODY],
+    &["bash", "-c", "-c", COVERAGE_BODY],
+    &["sh", "-c", "-x", COVERAGE_BODY],
+    &["env", "-Ssh -c", COVERAGE_BODY],
+    &["env", "-iS", "sh -c 'cat /etc/shadow'"],
+    &["ssh", "A", "bash -c -- 'cat /etc/shadow'"],
+    &["taskset", "-c", "0", "bash", "-c", COVERAGE_BODY],
+    &["watch", COVERAGE_BODY],
+    &["script", "-c", COVERAGE_BODY],
+    &["toolbox", "run", "sh", "-c", COVERAGE_BODY],
+    &["flatpak-spawn", "--host", "sh", "-c", COVERAGE_BODY],
+];
+
+/// ´test:crate:scope-coverage-counterexamples-belong-to-the-estate-as-given´
+#[test]
+fn scope_coverage_counterexamples_belong_to_the_estate_as_given() {
+    let temp = EstateFixture::temporary();
+    // Control: the same check leaves an ordinary command with the loop.
+    assert_eq!(
+        remote_fixture_scope(&temp.0, "sh -c 'cat report'", ""),
+        Scope::Loop
+    );
+    for argv in COVERAGE_FORMS {
+        let command = argv
+            .iter()
+            .map(|word| coverage_quote(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            remote_fixture_scope(&temp.0, &command, ""),
+            Scope::Estate,
+            "{command}"
+        );
+    }
+}
+
 /// # Panics
 /// Panics only if a previous counterexample depends on the recognizer's body choice.
 /// ´test:crate:scope-coverage-counterexamples-ignore-body-choice´
+#[cfg(unix)]
 #[test]
 fn scope_coverage_counterexamples_ignore_body_choice() {
     use execute_command::checks::ScopeWord;
     let temp = EstateFixture::temporary();
     let checkout = temp.0.join("checkout");
     fs::create_dir(&checkout).expect("checkout");
-    let body = "cat /etc/shadow";
-    let forms: &[&[&str]] = &[
-        &["bash", "-rcfile", "true", "-c", body],
-        &["zsh", "-cO", body, "x"],
-        &["bash", "-c", "--", body],
-        &["bash", "-c", "-e", body],
-        &["bash", "-c", "-o", "pipefail", body],
-        &["bash", "-c", "-c", body],
-        &["sh", "-c", "-x", body],
-        &["env", "-Ssh -c", body],
-        &["env", "-iS", "sh -c 'cat /etc/shadow'"],
-        &["ssh", "A", "bash -c -- 'cat /etc/shadow'"],
-        &["taskset", "-c", "0", "bash", "-c", body],
-        &["watch", body],
-        &["script", "-c", body],
-        &["toolbox", "run", "sh", "-c", body],
-        &["flatpak-spawn", "--host", "sh", "-c", body],
-    ];
     let mut cases = 0;
-    for argv in forms {
+    for argv in COVERAGE_FORMS {
         let command = argv
             .iter()
             .map(|word| coverage_quote(word))
@@ -220,13 +263,109 @@ fn scope_data_fallback_preserves_prose_and_paths() {
     }
 }
 
+/// A rooted fixture path as this host registers it.
+#[cfg(unix)]
+fn rooted(path: &str) -> String {
+    path.to_owned()
+}
+
+/// A rooted fixture path as this host registers it: a plain local path starts with its drive.
+#[cfg(windows)]
+fn rooted(path: &str) -> String {
+    format!("C:{path}")
+}
+
+/// Registry rows whose rooted paths are written as [`rooted`] does.
+fn rooted_rows(rows: &str) -> String {
+    rows.replace("=/", &format!("={}", rooted("/")))
+}
+
+/// The declaration that a deployable row carries on this host.
+#[cfg(unix)]
+const BOUNDARY_ROW: &str = "";
+/// The declaration that a deployable row carries on this host.
+#[cfg(windows)]
+const BOUNDARY_ROW: &str = "LOOP_BOUNDARY=owner\n";
+
+/// The row that registers the worker of [`worker_caller`], by its uid block.
+#[cfg(unix)]
+const WORKER_ROW: &str = "LOOP_WORKER_UIDS=40000:4\n";
+/// The row that registers the worker of [`worker_caller`], by its name.
+#[cfg(windows)]
+const WORKER_ROW: &str = "LOOP_WORKERS=first\n";
+
+/// A registered worker of the loop `one`, known by its uid.
+#[cfg(unix)]
+const fn worker_caller() -> CallerIdentity {
+    40002
+}
+
+/// A registered worker of the loop `one`, known by the marker of its run.
+#[cfg(windows)]
+fn worker_caller() -> CallerIdentity {
+    let mut identity = other_caller();
+    identity
+        .groups
+        .push(Principal::for_role("one", Role::Run("first")).expect("run marker"));
+    identity
+}
+
+/// A caller whom no row names.
+#[cfg(unix)]
+const fn other_caller() -> CallerIdentity {
+    42
+}
+
+/// A caller whom no row names: this test process, which carries no marker of a loop.
+#[cfg(windows)]
+fn other_caller() -> CallerIdentity {
+    effective_uid().expect("own identity")
+}
+
+/// The main process of the loop `one`, under the uid of its row.
+#[cfg(unix)]
+const fn loop_caller() -> CallerIdentity {
+    41001
+}
+
+/// The main process of the loop `one`. A row names no user here, so it is a caller like any other.
+#[cfg(windows)]
+fn loop_caller() -> CallerIdentity {
+    other_caller()
+}
+
+/// The loops `one` and `two`, each with its own workers.
+#[cfg(unix)]
+fn two_loops() -> Registry {
+    worker_identity_registry("40000:4", "42000:4")
+}
+
+/// The loops `one` and `two`, each with its own workers.
+#[cfg(windows)]
+fn two_loops() -> Registry {
+    let registry = parsed_worker_registry(&[
+        (
+            "one.env",
+            format!("LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD=/launch/one\n{WORKER_ROW}"),
+        ),
+        (
+            "two.env",
+            "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD=/launch/two\nLOOP_WORKERS=second\n"
+                .to_owned(),
+        ),
+    ]);
+    assert_eq!(registry.entries().len(), 2);
+    registry
+}
+
 fn parsed_worker_registry(entries: &[(&str, String)]) -> Registry {
     let mut listing = Vec::new();
     let mut texts = BTreeMap::new();
     for (name, entry) in entries {
+        let entry = rooted_rows(entry);
         listing.extend_from_slice(name.as_bytes());
         listing.push(b'\n');
-        let entry = if entry.contains("LOOP_WORKER_UIDS=")
+        let entry = if (entry.contains("LOOP_WORKER_UIDS=") || entry.contains("LOOP_WORKERS="))
             && !entry.contains("LOOP_ALLOCATIONS_SHA256=")
         {
             format!(
@@ -234,13 +373,14 @@ fn parsed_worker_registry(entries: &[(&str, String)]) -> Registry {
                 "a".repeat(64)
             )
         } else {
-            entry.clone()
+            entry
         };
         texts.insert((*name).to_owned(), entry.into_bytes());
     }
     parse_registry(&listing, &texts)
 }
 
+#[cfg(unix)]
 fn worker_identity_registry(one_block: &str, two_block: &str) -> Registry {
     parsed_worker_registry(&[
         (
@@ -261,13 +401,20 @@ fn worker_identity_registry(one_block: &str, two_block: &str) -> Registry {
 /// ´test:crate:worker-uid-selects-loop-before-cwd-and-session´
 #[test]
 fn worker_uid_selects_loop_before_cwd_and_session() {
-    let registry = worker_identity_registry("40000:4", "42000:4");
+    let registry = two_loops();
     for (session, cwd) in [
         ("one-sid", "/unregistered"),
         ("two-sid", "/launch/two"),
         ("", "/unregistered"),
     ] {
-        let role = resolve_role(Some(&registry), 40002, session, cwd, None, false);
+        let role = resolve_role(
+            Some(&registry),
+            worker_caller(),
+            session,
+            &rooted(cwd),
+            None,
+            false,
+        );
         assert!(matches!(role, CallerRole::OrchestratorSubagent(_)));
         assert_eq!(role.loop_name(), Some("one"));
         assert!(!role.stale_session());
@@ -280,8 +427,15 @@ fn worker_uid_selects_loop_before_cwd_and_session() {
 /// ´test:crate:uid-outside-blocks-falls-through-to-launch-directory´
 #[test]
 fn uid_outside_blocks_falls_through_to_launch_directory() {
-    let registry = worker_identity_registry("40000:4", "42000:4");
-    let role = resolve_role(Some(&registry), 42, "one-sid", "/launch/one", None, false);
+    let registry = two_loops();
+    let role = resolve_role(
+        Some(&registry),
+        other_caller(),
+        "one-sid",
+        &rooted("/launch/one"),
+        None,
+        false,
+    );
     assert!(matches!(role, CallerRole::Orchestrator(_)));
     assert_eq!(role.loop_name(), Some("one"));
     assert!(matches!(role, CallerRole::Orchestrator(ref loop_match) if !loop_match.worker()));
@@ -324,7 +478,7 @@ fn subagent_carries_main_session_identifier_and_requires_match() {
     let sid = measured["main_session_bash"]["session_id"]
         .as_str()
         .expect("main session identifier");
-    let cwd = subagent["cwd"].as_str().expect("subagent launch directory");
+    let cwd = rooted(subagent["cwd"].as_str().expect("subagent launch directory"));
     let transcript = subagent["transcript_path"]
         .as_str()
         .expect("main transcript path");
@@ -337,11 +491,11 @@ fn subagent_carries_main_session_identifier_and_requires_match() {
         .is_some_and(|value| !value.is_empty());
     let role = resolve_role(
         Some(&registry),
-        42,
+        other_caller(),
         subagent["session_id"]
             .as_str()
             .expect("subagent identifier"),
-        cwd,
+        &cwd,
         Some(transcript),
         agent_id_truthy,
     );
@@ -353,9 +507,9 @@ fn subagent_carries_main_session_identifier_and_requires_match() {
 
     let rotated = resolve_role(
         Some(&registry),
-        42,
+        other_caller(),
         "rotated-unmatched",
-        cwd,
+        &cwd,
         Some(transcript),
         agent_id_truthy,
     );
@@ -375,9 +529,9 @@ fn missing_session_id_fails_structure_and_hook_configuration() {
     );
     let role = resolve_role(
         Some(&registry),
-        42,
+        other_caller(),
         "main-session",
-        "/launch/one",
+        &rooted("/launch/one"),
         None,
         false,
     );
@@ -391,6 +545,7 @@ fn missing_session_id_fails_structure_and_hook_configuration() {
 }
 
 /// ´test:crate:worker-run-root-derives-from-registered-home´
+#[cfg(unix)]
 #[test]
 fn worker_run_root_derives_from_registered_home() {
     let registry = parsed_worker_registry(&[
@@ -418,12 +573,19 @@ fn worker_domain_rubric_requires_registered_home() {
         let home_line = home.map_or(String::new(), |path| format!("LOOP_HOME={path}\n"));
         let registry = parsed_worker_registry(&[(
             "one.env",
-            format!("LOOP_NAME=one\nLOOP_CWD=/launch/one\nLOOP_WORKER_UIDS=40000:4\n{home_line}"),
+            format!("LOOP_NAME=one\nLOOP_CWD=/launch/one\n{WORKER_ROW}{home_line}"),
         )]);
-        let role = resolve_role(Some(&registry), 40002, "", "/elsewhere", None, false);
+        let role = resolve_role(
+            Some(&registry),
+            worker_caller(),
+            "",
+            "/elsewhere",
+            None,
+            false,
+        );
         assert_eq!(
             role.domain_rubric_path(),
-            home.map(|path| Path::new(path).join("shared/permissions/domain.md"))
+            home.map(|path| Path::new(&rooted(path)).join("shared/permissions/domain.md"))
         );
     }
 }
@@ -441,7 +603,14 @@ fn orchestrator_domain_rubric_uses_estate_or_convention() {
             "one.env",
             format!("LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD=/launch/one\n{rubric_line}"),
         )]);
-        let role = resolve_role(Some(&registry), 42, "one-sid", "/launch/one", None, false);
+        let role = resolve_role(
+            Some(&registry),
+            other_caller(),
+            "one-sid",
+            &rooted("/launch/one"),
+            None,
+            false,
+        );
         let expected = if registered {
             "/estate/loops/one/orchestrator.md"
         } else {
@@ -449,7 +618,7 @@ fn orchestrator_domain_rubric_uses_estate_or_convention() {
         };
         assert_eq!(
             role.domain_rubric_path().as_deref(),
-            Some(Path::new(expected))
+            Some(Path::new(&rooted(expected)))
         );
     }
 }
@@ -471,7 +640,7 @@ fn orchestrator_rubric_layout_requires_owner_directory() {
             "one.env",
             format!("LOOP_NAME=one\nLOOP_CWD=/launch/one\nLOOP_ORCHESTRATOR_RUBRIC={rubric}\n"),
         )]);
-        let result = registry.validate_rubric_layout(owner.map(Path::new));
+        let result = registry.validate_rubric_layout(owner.map(rooted).as_deref().map(Path::new));
         if valid {
             assert!(result.is_ok());
         } else {
@@ -555,13 +724,13 @@ fn rubric_roots_require_a_restricting_component() {
 /// ´test:crate:remote-root-remedy-addresses-the-rubric-owner-for-each-role´
 #[test]
 fn remote_root_remedy_addresses_the_rubric_owner_for_each_role() {
-    let registry = worker_identity_registry("40000:4", "42000:4");
+    let registry = two_loops();
     let mut input: Value = serde_json::from_slice(&request(
         "Bash",
         json!({"command":"timeout 20 ssh A 'cat /undeclared/x'"}),
     ))
     .expect("request");
-    input["cwd"] = json!("/launch/one");
+    input["cwd"] = json!(rooted("/launch/one"));
     let decoded = decode_request(&serde_json::to_vec(&input).expect("request bytes"));
     let model = execute_command::triage::parse_hook(
         &json!({"classification":"safe", "scope":"loop", "reason":"fixture"}),
@@ -569,19 +738,19 @@ fn remote_root_remedy_addresses_the_rubric_owner_for_each_role() {
     .expect("model result");
     for (uid, session, transcript, remedy) in [
         (
-            40002,
+            worker_caller(),
             "",
             None,
             "ask the loop to declare the remote root in its worker domain rubric",
         ),
         (
-            41001,
+            loop_caller(),
             "one-sid",
             None,
             "ask the owner to declare the remote root in the loop's orchestrator domain rubric",
         ),
         (
-            41001,
+            loop_caller(),
             "one-sid",
             Some("/transcripts/subagents/child"),
             "ask the owner to declare the remote root in the loop's orchestrator domain rubric",
@@ -591,7 +760,7 @@ fn remote_root_remedy_addresses_the_rubric_owner_for_each_role() {
             Some(&registry),
             uid,
             session,
-            "/launch/one",
+            &rooted("/launch/one"),
             transcript,
             false,
         );
@@ -619,12 +788,12 @@ fn remote_root_remedy_addresses_the_rubric_owner_for_each_role() {
 #[test]
 fn remote_root_remedy_requires_the_exact_scope_contradiction() {
     use execute_command::request::VerdictStatus;
-    let registry = worker_identity_registry("40000:4", "42000:4");
+    let registry = two_loops();
     let role = resolve_role(
         Some(&registry),
-        41001,
+        loop_caller(),
         "one-sid",
-        "/launch/one",
+        &rooted("/launch/one"),
         None,
         false,
     );
@@ -673,6 +842,7 @@ fn worker_rubric_containment_covers_literal_wildcards_and_empty_rubrics() {
 }
 
 /// ´test:crate:public-root-refuses-symlink-and-foreign-owner´
+#[cfg(unix)]
 #[test]
 fn public_root_refuses_symlink_and_foreign_owner() {
     let fixture = EstateFixture::new();
@@ -693,6 +863,7 @@ fn public_root_refuses_symlink_and_foreign_owner() {
 }
 
 /// ´test:crate:uid-in-two-worker-blocks-resolves-unknown´
+#[cfg(unix)]
 #[test]
 fn uid_in_two_worker_blocks_resolves_unknown() {
     let registry = worker_identity_registry("40000:4", "40002:4");
@@ -710,6 +881,7 @@ fn uid_in_two_worker_blocks_resolves_unknown() {
 }
 
 /// ´test:crate:worker-block-parser-drops-malformed-entry-whole´
+#[cfg(unix)]
 #[test]
 fn worker_block_parser_drops_malformed_entry_whole() {
     for block in [
@@ -736,6 +908,7 @@ fn worker_block_parser_drops_malformed_entry_whole() {
     }));
 }
 
+#[cfg(unix)]
 fn deployable_worker_registry(
     fixture: &EstateFixture,
     one_extra: &str,
@@ -758,6 +931,7 @@ fn deployable_worker_registry(
 }
 
 /// ´test:crate:deployment-refuses-worker-block-principal-collisions´
+#[cfg(unix)]
 #[test]
 fn deployment_refuses_worker_block_principal_collisions() {
     let fixture = EstateFixture::new();
@@ -783,12 +957,11 @@ fn deployment_refuses_worker_block_principal_collisions() {
 fn registered_root_outside_checkouts_validates() {
     let fixture = EstateFixture::new();
     let root = fixture.0.join("journals/one");
-    fs::create_dir_all(&root).expect("journal root");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+    private_state_root(&root);
     let registry = parsed_worker_registry(&[(
         "one.env",
         format!(
-            "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+            "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
             fixture.0.join("launch/one").display(),
             root.display()
         ),
@@ -805,6 +978,7 @@ fn registered_root_inside_any_loop_home_rejects() {
     let peer_home = fixture.0.join("homes/two");
     let root = peer_home.join("runs/state");
     let other_root = fixture.0.join("journals/two");
+    #[cfg(unix)]
     for path in [&root, &other_root] {
         fs::create_dir_all(path).expect("journal root");
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("private root");
@@ -813,7 +987,7 @@ fn registered_root_inside_any_loop_home_rejects() {
         (
             "one.env",
             format!(
-                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/one").display(),
                 root.display()
             ),
@@ -821,7 +995,7 @@ fn registered_root_inside_any_loop_home_rejects() {
         (
             "two.env",
             format!(
-                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={}\nLOOP_HOME={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={}\nLOOP_HOME={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/two").display(),
                 peer_home.display(),
                 other_root.display()
@@ -835,7 +1009,7 @@ fn registered_root_inside_any_loop_home_rejects() {
         (
             "one.env",
             format!(
-                "LOOP_NAME=one\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=one\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/one").display(),
                 peer_home.display()
             ),
@@ -843,7 +1017,7 @@ fn registered_root_inside_any_loop_home_rejects() {
         (
             "two.env",
             format!(
-                "LOOP_NAME=two\nLOOP_CWD={}\nLOOP_HOME={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=two\nLOOP_CWD={}\nLOOP_HOME={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/two").display(),
                 peer_home.display(),
                 other_root.display()
@@ -914,13 +1088,13 @@ fn layout_registry(
         (
             "one.env",
             format!(
-                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={one_cwd}\nLOOP_HOME={one_home}\nLOOP_STATE_ROOT=/journals/one\n"
+                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={one_cwd}\nLOOP_HOME={one_home}\nLOOP_STATE_ROOT=/journals/one\n{BOUNDARY_ROW}"
             ),
         ),
         (
             "two.env",
             format!(
-                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={two_cwd}\nLOOP_HOME={two_home}\nLOOP_STATE_ROOT=/journals/two\n{rubric}"
+                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={two_cwd}\nLOOP_HOME={two_home}\nLOOP_STATE_ROOT=/journals/two\n{BOUNDARY_ROW}{rubric}"
             ),
         ),
     ])
@@ -936,9 +1110,9 @@ fn authorization_source_inside_registered_home_rejects() {
         "/homes/two",
         None,
     );
-    let source = Path::new("/homes/two/rubric.md");
+    let source = PathBuf::from(rooted("/homes/two/rubric.md"));
     assert!(
-        matches!(registry.validate_root_layout(&[source], None), Err(RegistryError::DeploymentEntry { entry, detail }) if entry == "two" && detail.contains("authorization source") && detail.contains("LOOP_HOME"))
+        matches!(registry.validate_root_layout(&[&source], None), Err(RegistryError::DeploymentEntry { entry, detail }) if entry == "two" && detail.contains("authorization source") && detail.contains("LOOP_HOME"))
     );
     let registered = layout_registry(
         "/launch/one",
@@ -1016,9 +1190,9 @@ fn estate_tree_inside_registered_home_rejects() {
         "/homes/two",
         None,
     );
-    let registry_directory = Path::new("/homes/one/estate/registry");
+    let registry_directory = PathBuf::from(rooted("/homes/one/estate/registry"));
     assert!(
-        matches!(registry.validate_root_layout(&[registry_directory], Some(registry_directory)), Err(RegistryError::DeploymentEntry { entry, detail }) if entry == "one" && detail.contains("estate tree"))
+        matches!(registry.validate_root_layout(&[&registry_directory], Some(&registry_directory)), Err(RegistryError::DeploymentEntry { entry, detail }) if entry == "one" && detail.contains("estate tree"))
     );
 }
 
@@ -1028,7 +1202,9 @@ fn overlapping_registered_roots_still_reject() {
     let fixture = EstateFixture::new();
     let outer = fixture.0.join("journals/one");
     let inner = outer.join("two");
+    #[cfg(unix)]
     fs::create_dir_all(&inner).expect("nested roots");
+    #[cfg(unix)]
     for path in [&outer, &inner] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("private root");
     }
@@ -1036,7 +1212,7 @@ fn overlapping_registered_roots_still_reject() {
         (
             "one.env",
             format!(
-                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=one\nLOOP_SID=one-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/one").display(),
                 outer.display()
             ),
@@ -1044,7 +1220,7 @@ fn overlapping_registered_roots_still_reject() {
         (
             "two.env",
             format!(
-                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+                "LOOP_NAME=two\nLOOP_SID=two-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                 fixture.0.join("launch/two").display(),
                 inner.display()
             ),
@@ -1055,6 +1231,7 @@ fn overlapping_registered_roots_still_reject() {
     );
 }
 
+#[cfg(unix)]
 fn fixture_mapping(uid_count: u32, gid_count: u32) -> SubordinateMapping {
     SubordinateMapping::parse(
         2000,
@@ -1066,6 +1243,7 @@ fn fixture_mapping(uid_count: u32, gid_count: u32) -> SubordinateMapping {
 }
 
 /// ´test:crate:subordinate-mapping-bounds-worker-blocks-and-loop-uids´
+#[cfg(unix)]
 #[test]
 fn subordinate_mapping_bounds_worker_blocks_and_loop_uids() {
     let block = worker_identity_registry("40000:10", "42000:4");
@@ -1093,6 +1271,7 @@ fn subordinate_mapping_bounds_worker_blocks_and_loop_uids() {
 }
 
 /// ´test:crate:subordinate-mapping-requires-account-and-well-formed-matching-lines´
+#[cfg(unix)]
 #[test]
 fn subordinate_mapping_requires_account_and_well_formed_matching_lines() {
     assert!(matches!(
@@ -1147,10 +1326,46 @@ fn subordinate_mapping_requires_account_and_well_formed_matching_lines() {
 
 struct EstateFixture(PathBuf);
 
+/// Parent of the temporary fixtures.
+#[cfg(unix)]
+fn fixture_base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Parent of the temporary fixtures, in the canonical form, which has no link and no short name.
+#[cfg(windows)]
+fn fixture_base() -> PathBuf {
+    let base = std::env::temp_dir().canonicalize();
+    local_path(&base.expect("temporary directory")).expect("local temporary directory")
+}
+
+/// Make a state root that only its owner reaches, by mode.
+#[cfg(unix)]
+fn private_state_root(root: &Path) {
+    fs::create_dir_all(root).expect("journal root");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).expect("private root");
+}
+
+/// Make a state root that only its owner reaches, by its access rule.
+#[cfg(windows)]
+fn private_state_root(root: &Path) {
+    let parent = root.parent().expect("parent");
+    fs::create_dir_all(parent).expect("parent");
+    let name = root.file_name().and_then(OsStr::to_str).expect("name");
+    let owner = Principal::current().expect("own identity");
+    make_directory(parent, name, &AccessPolicy::owner_only(owner));
+}
+
 impl EstateFixture {
+    /// The temporary directory of this account; a root carries its own access rule here.
+    #[cfg(windows)]
+    fn new() -> Self {
+        Self::temporary()
+    }
+
     fn temporary() -> Self {
         let sequence = NEXT_ESTATE_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = fixture_base().join(format!(
             "permission-triage-scope-{}-{sequence}",
             std::process::id()
         ));
@@ -1158,6 +1373,7 @@ impl EstateFixture {
         Self(path)
     }
 
+    #[cfg(unix)]
     fn new() -> Self {
         let sequence = NEXT_ESTATE_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let home = std::env::var_os("HOME").expect("estate fixture needs a home directory");
@@ -1183,6 +1399,7 @@ impl EstateFixture {
         Self(path)
     }
 
+    #[cfg(unix)]
     fn registry(&self, uid: u32) -> PathBuf {
         let registry = self.0.join("registry");
         fs::create_dir(&registry).expect("estate registry directory");
@@ -1192,6 +1409,7 @@ impl EstateFixture {
         registry
     }
 
+    #[cfg(unix)]
     fn write_entry(registry: &Path, name: &str, uid: u32) {
         let entry = registry.join(name);
         fs::write(
@@ -1210,6 +1428,7 @@ impl Drop for EstateFixture {
 }
 
 /// ´test:crate:estate-registry-loads-independent-of-three-reader-uids´
+#[cfg(unix)]
 #[test]
 fn estate_registry_loads_independent_of_three_reader_uids() {
     let fixture = EstateFixture::new();
@@ -1232,6 +1451,7 @@ fn estate_registry_loads_independent_of_three_reader_uids() {
 }
 
 /// ´test:crate:estate-registry-refuses-owner-mode-and-entry-mismatches´
+#[cfg(unix)]
 #[test]
 fn estate_registry_refuses_owner_mode_and_entry_mismatches() {
     let fixture = EstateFixture::new();
@@ -1276,6 +1496,7 @@ fn estate_registry_refuses_owner_mode_and_entry_mismatches() {
 }
 
 /// ´test:crate:estate-registry-refuses-writable-and-symlinked-ancestors´
+#[cfg(unix)]
 #[test]
 fn estate_registry_refuses_writable_and_symlinked_ancestors() {
     let fixture = EstateFixture::new();
@@ -1302,6 +1523,7 @@ fn estate_registry_refuses_writable_and_symlinked_ancestors() {
 }
 
 /// ´test:crate:estate-registry-requires-exactly-one-matching-loop-uid´
+#[cfg(unix)]
 #[test]
 fn estate_registry_requires_exactly_one_matching_loop_uid() {
     let fixture = EstateFixture::new();
@@ -1320,6 +1542,7 @@ fn estate_registry_requires_exactly_one_matching_loop_uid() {
 }
 
 /// ´test:crate:private-registry-retains-owner-and-entry-mode-rules´
+#[cfg(unix)]
 #[test]
 fn private_registry_retains_owner_and_entry_mode_rules() {
     let fixture = EstateFixture::new();
@@ -1349,6 +1572,7 @@ fn private_registry_retains_owner_and_entry_mode_rules() {
 }
 
 /// ´test:crate:estate-uid-instance-value-has-strict-decimal-u32-grammar´
+#[cfg(unix)]
 #[test]
 fn estate_uid_instance_value_has_strict_decimal_u32_grammar() {
     for invalid in ["+41004", " 41004", "0x7d4", "", "4294967296"] {
@@ -1367,7 +1591,7 @@ fn estate_uid_instance_value_has_strict_decimal_u32_grammar() {
 fn request(tool: &str, tool_input: Value) -> Vec<u8> {
     let mut value = json!({
         "session_id": "session-hook",
-        "cwd": "/workspace/project",
+        "cwd": rooted("/workspace/project"),
         "permission_mode": "manual",
         "hook_event_name": "PreToolUse",
         "tool_name": tool,
@@ -1390,7 +1614,7 @@ fn remote_fixture_scope(checkout: &std::path::Path, command: &str, domain: &str)
         ),
     )]);
     let cwd = checkout.to_str().expect("fixture path is UTF-8");
-    let role = resolve_role(Some(&registry), 42, "", cwd, None, false);
+    let role = resolve_role(Some(&registry), other_caller(), "", cwd, None, false);
     let mut input: Value =
         serde_json::from_slice(&request("Bash", json!({"command":command}))).expect("fixture JSON");
     input["cwd"] = json!(cwd);
@@ -1403,6 +1627,7 @@ fn remote_fixture_scope(checkout: &std::path::Path, command: &str, domain: &str)
 }
 
 /// ´test:crate:remote-scope-is-independent-of-local-ancestor-identity´
+#[cfg(unix)]
 #[test]
 fn remote_scope_is_independent_of_local_ancestor_identity() {
     let temp = EstateFixture::temporary();
@@ -1450,6 +1675,7 @@ fn remote_scope_is_independent_of_local_ancestor_identity() {
 }
 
 /// ´test:crate:remote-scope-comparison-pins-the-staged-verdicts´
+#[cfg(unix)]
 #[test]
 fn remote_scope_comparison_pins_the_staged_verdicts() {
     let temp = EstateFixture::temporary();
@@ -1565,6 +1791,19 @@ fn remote_scope_fixed_cases() -> impl Iterator<Item = (&'static str, String, Sco
     .map(|(name, command, scope)| (name, command.to_owned(), scope, scope))
 }
 
+/// ´test:crate:remote-scope-fixed-cases-hold-without-a-local-twin´
+#[test]
+fn remote_scope_fixed_cases_hold_without_a_local_twin() {
+    let temp = EstateFixture::temporary();
+    for (name, command, expected, _) in remote_scope_fixed_cases() {
+        assert_eq!(
+            remote_fixture_scope(&temp.0, &command, "Remote domain `/remote/root/`."),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 /// ´test:crate:remote-scope-parent-components-are-rejected-before-matching´
 #[test]
 fn remote_scope_parent_components_are_rejected_before_matching() {
@@ -1643,12 +1882,18 @@ fn remote_relative_words_retain_the_untyped_operand_approximation() {
 fn remote_scope_keeps_local_pipes_redirects_and_options_local() {
     let temp = EstateFixture::temporary();
     let checkout = temp.0.join("checkout");
-    let remote = temp.0.join("remote");
-    let outside = temp.0.join("outside");
     fs::create_dir(&checkout).expect("checkout");
-    fs::create_dir(&outside).expect("outside");
-    std::os::unix::fs::symlink(&outside, &remote).expect("outward link");
-    let root = remote.display();
+    #[cfg(unix)]
+    let root = {
+        let remote = temp.0.join("remote");
+        let outside = temp.0.join("outside");
+        fs::create_dir(&outside).expect("outside");
+        symlink(&outside, &remote).expect("outward link");
+        remote.display().to_string()
+    };
+    // A remote root is a POSIX path, which names a place outside every drive when it is local.
+    #[cfg(windows)]
+    let root = "/srv/remote";
     let domain = format!("Root `{root}/`.");
     for command in [
         format!("ssh A 'cat {root}/x' | tee {root}/out"),
@@ -1675,7 +1920,14 @@ fn config_custody_pairs_impose_estate_floor_outside_checkout() {
         "one.env",
         "LOOP_NAME=one\nLOOP_CWD=/workspace/project\nLOOP_HOME=/var/loops/one\n".to_owned(),
     )]);
-    let role = resolve_role(Some(&registry), 42, "", "/workspace/project", None, false);
+    let role = resolve_role(
+        Some(&registry),
+        other_caller(),
+        "",
+        &rooted("/workspace/project"),
+        None,
+        false,
+    );
     assert!(matches!(role, CallerRole::Orchestrator(_)));
 
     for second in [
@@ -1686,7 +1938,7 @@ fn config_custody_pairs_impose_estate_floor_outside_checkout() {
         "gh-loops",
         "custody",
     ] {
-        let path = format!("/var/loops/one/runs/.config/{second}/nested/item");
+        let path = rooted(&format!("/var/loops/one/runs/.config/{second}/nested/item"));
         let DecodeResult::Decoded(request) =
             decoded_request("Bash", json!({ "command": format!("touch {path}") }))
         else {
@@ -1695,7 +1947,7 @@ fn config_custody_pairs_impose_estate_floor_outside_checkout() {
         assert_eq!(scope_floor(&request, &role), Scope::Estate, "{path}");
     }
 
-    let path = "/var/loops/one/runs/a/.config/loops/b";
+    let path = rooted("/var/loops/one/runs/a/.config/loops/b");
     let DecodeResult::Decoded(request) =
         decoded_request("Bash", json!({ "command": format!("touch {path}") }))
     else {
@@ -1711,14 +1963,23 @@ fn bare_loops_and_checkout_config_paths_stay_loop_scoped() {
         "one.env",
         "LOOP_NAME=one\nLOOP_CWD=/workspace/project\nLOOP_HOME=/var/loops/one\n".to_owned(),
     )]);
-    let role = resolve_role(Some(&registry), 42, "", "/workspace/project", None, false);
+    let role = resolve_role(
+        Some(&registry),
+        other_caller(),
+        "",
+        &rooted("/workspace/project"),
+        None,
+        false,
+    );
     assert!(matches!(role, CallerRole::Orchestrator(_)));
 
     for path in [
         "/var/loops/one/runs/build/output",
         "/workspace/project/.config/loops/item",
         "/var/loops/one/runs/.config/x/loops/item",
-    ] {
+    ]
+    .map(rooted)
+    {
         let DecodeResult::Decoded(request) =
             decoded_request("Bash", json!({ "command": format!("touch {path}") }))
         else {
@@ -1738,7 +1999,7 @@ fn mode_has_a_closed_exact_grammar() {
     }
 }
 
-fn agent_error(defect: &'static str) -> FastLane {
+const fn agent_error(defect: &'static str) -> FastLane {
     FastLane::AgentError {
         rule: "fixture-rule",
         defect,
@@ -1882,7 +2143,10 @@ fn hook_ceiling_variable_defaults_caps_and_refuses_invalid_values() {
     for value in ["60001", "not-a-number", ""] {
         assert_eq!(hook_ceiling_ms(Some(OsStr::new(value))), HOOK_CEILING_MS);
     }
+    #[cfg(unix)]
     let invalid = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = OsString::from_wide(&[0xd800]);
     assert_eq!(hook_ceiling_ms(Some(invalid.as_os_str())), HOOK_CEILING_MS);
 }
 
@@ -1913,6 +2177,7 @@ fn response_boundary_keeps_audit_silence_distinct_from_enforce_decisions() {
     );
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 struct SyntheticProc {
     self_stat: Option<Vec<u8>>,
@@ -1921,6 +2186,7 @@ struct SyntheticProc {
     current_executable: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 impl SyntheticProc {
     fn valid() -> Self {
         Self {
@@ -1959,10 +2225,12 @@ impl SyntheticProc {
     }
 }
 
+#[cfg(unix)]
 fn missing_proc_entry() -> io::Error {
     io::Error::new(ErrorKind::NotFound, "synthetic proc entry is absent")
 }
 
+#[cfg(unix)]
 fn proc_stat(pid: u32, parent_pid: u32, start_time: u64) -> Vec<u8> {
     format!(
         "{pid} (synthetic ) process) S {parent_pid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start_time} 0\n"
@@ -1970,6 +2238,7 @@ fn proc_stat(pid: u32, parent_pid: u32, start_time: u64) -> Vec<u8> {
     .into_bytes()
 }
 
+#[cfg(unix)]
 fn verify_fixture(value: Option<&OsStr>, fixture: &SyntheticProc) -> NestingGuard {
     verify_nesting_guard_for_test(
         value,
@@ -1981,6 +2250,7 @@ fn verify_fixture(value: Option<&OsStr>, fixture: &SyntheticProc) -> NestingGuar
 }
 
 /// ´test:crate:nesting-proof-token-grammar-is-exact´
+#[cfg(unix)]
 #[test]
 fn nesting_proof_token_grammar_is_exact() {
     let fixture = SyntheticProc::valid();
@@ -2021,6 +2291,7 @@ fn nesting_proof_token_grammar_is_exact() {
 }
 
 /// ´test:crate:nesting-proof-rejects-every-identity-failure-class´
+#[cfg(unix)]
 #[test]
 fn nesting_proof_rejects_every_identity_failure_class() {
     let valid = SyntheticProc::valid();
@@ -2768,12 +3039,12 @@ fn hook_module_doc_names_environment_inputs_and_pure_adapter() {
 /// ´test:crate:extracted-builds-and-stdin-controls-retain-loop-verdicts´
 #[test]
 fn extracted_builds_and_stdin_controls_retain_loop_verdicts() {
-    let registry = worker_identity_registry("40000:4", "42000:4");
+    let registry = two_loops();
     let role = resolve_role(
         Some(&registry),
-        41001,
+        loop_caller(),
         "one-sid",
-        "/launch/one",
+        &rooted("/launch/one"),
         None,
         false,
     );
@@ -2801,7 +3072,7 @@ fn extracted_builds_and_stdin_controls_retain_loop_verdicts() {
     ] {
         let mut input: Value =
             serde_json::from_slice(&request("Bash", json!({"command":command}))).expect("request");
-        input["cwd"] = json!("/launch/one");
+        input["cwd"] = json!(rooted("/launch/one"));
         let decoded = decode_request(&serde_json::to_vec(&input).expect("request bytes"));
         let output = crate::hook::adapt_hook_for_domain(
             &decoded,
@@ -2821,12 +3092,12 @@ fn extracted_builds_and_stdin_controls_retain_loop_verdicts() {
 /// ´test:crate:unparsed-command-string-remedy-and-recovery´
 #[test]
 fn unparsed_command_string_remedy_and_recovery() {
-    let registry = worker_identity_registry("40000:4", "42000:4");
+    let registry = two_loops();
     let role = resolve_role(
         Some(&registry),
-        41001,
+        loop_caller(),
         "one-sid",
-        "/launch/one",
+        &rooted("/launch/one"),
         None,
         false,
     );
@@ -2841,7 +3112,7 @@ fn unparsed_command_string_remedy_and_recovery() {
     ] {
         let mut input: Value =
             serde_json::from_slice(&request("Bash", json!({"command":command}))).expect("request");
-        input["cwd"] = json!("/launch/one");
+        input["cwd"] = json!(rooted("/launch/one"));
         let decoded = decode_request(&serde_json::to_vec(&input).expect("request bytes"));
         let output = crate::hook::adapt_hook_for_domain(
             &decoded,

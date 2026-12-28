@@ -4,17 +4,32 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::io;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use crate::journal::{JournalError, MAX_JOURNAL_RECORD_BYTES, read_journal_bytes, validate_record};
-use crate::role::{OPEN_NO_FOLLOW, RegistryError, open_directory_no_follow};
+#[cfg(unix)]
+use crate::role::{HeldDirectory, OPEN_NO_FOLLOW};
+use crate::role::{RegistryError, open_directory_no_follow};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{has_event_rule, open_event_file, outbox_names};
 
 /// Fixed warning shown before any retained command text.
 pub const COMMAND_CREDENTIAL_WARNING: &str = "WARNING: command text may contain credentials.";
@@ -660,23 +675,14 @@ pub fn load_outbox_review(outboxes: &[(String, PathBuf)]) -> Result<OutboxReview
                 });
             }
         };
-        let anchored = PathBuf::from("/proc/self/fd").join(directory.as_raw_fd().to_string());
-        let entries = fs::read_dir(&anchored).map_err(|error| ReviewError::OutboxUnavailable {
-            path: path.clone(),
-            detail: error.to_string(),
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| ReviewError::OutboxUnavailable {
+        let file_names =
+            outbox_names(&directory).map_err(|error| ReviewError::OutboxUnavailable {
                 path: path.clone(),
                 detail: error.to_string(),
             })?;
-            let file_name = entry.file_name();
+        for file_name in file_names {
             let event_path = path.join(&file_name);
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(OPEN_NO_FOLLOW)
-                .open(anchored.join(&file_name));
-            let parsed = file
+            let parsed = open_event_file(&directory, &file_name)
                 .map_err(|_error| ())
                 .and_then(|file| parse_outbox_file(file, &file_name, review.events.len()));
             let mut escalation = match parsed {
@@ -716,6 +722,34 @@ pub fn load_outbox_review(outboxes: &[(String, PathBuf)]) -> Result<OutboxReview
     Ok(review)
 }
 
+/// The names in an outbox, listed through its descriptor.
+#[cfg(unix)]
+fn outbox_names(directory: &HeldDirectory) -> io::Result<Vec<OsString>> {
+    fs::read_dir(PathBuf::from("/proc/self/fd").join(directory.as_raw_fd().to_string()))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+/// Open one event file beneath the outbox descriptor without following a final symlink.
+#[cfg(unix)]
+fn open_event_file(directory: &HeldDirectory, name: &OsStr) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NO_FOLLOW)
+        .open(
+            PathBuf::from("/proc/self/fd")
+                .join(directory.as_raw_fd().to_string())
+                .join(name),
+        )
+}
+
+/// Whether an open event file is a regular file with mode 0644.
+#[cfg(unix)]
+fn has_event_rule(file: &File) -> bool {
+    file.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o644)
+}
+
 fn parse_outbox_file(
     file: File,
     filename: &OsStr,
@@ -729,8 +763,7 @@ fn parse_outbox_file(
     {
         return Err(());
     }
-    let metadata = file.metadata().map_err(|_error| ())?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o644 {
+    if !has_event_rule(&file) {
         return Err(());
     }
     let mut bytes = Vec::new();

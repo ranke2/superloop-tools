@@ -12,18 +12,26 @@ The supervision seam always stops and joins an initialized publisher, and marks 
 
 |Test|Area|Claim|
 |----|----|-----|
+|(`test:unit:windows-helper-refusal-of-the-host-keeps-its-name`)||—|
+|(`test:unit:windows-layer-refusals-carry-the-listed-words`)||—|
 |(`test:unit:unknown-holder-startup-notice-names-remedy`)||—|
 |(`test:unit:unknown-action-lock-keeps-one-lane-busy`)||—|
 |(`test:unit:gateway-action-lock-process-evidence-has-three-verdicts`)||—|
+|(`test:unit:changed-paths-are-judged-as-git-paths`)||—|
+|(`test:unit:windows-junctions-are-omitted-from-the-snapshot`)||—|
 |(`test:unit:target-root-hashes-the-canonical-checkout-path`)||—|
 |(`test:unit:absent-target-root-uses-the-checkout-target-directory`)||—|
 |(`test:unit:target-root-hashing-falls-back-when-checkout-canonicalization-fails`)||—|
+|(`test:unit:runner-target-dir-keeps-posix-separators-on-every-host`)||—|
 |(`test:unit:runner-target-dir-overrides-an-existing-command-environment-value`)||—|
 |(`test:unit:runner-receives-the-lane-mirror-remote-beside-the-commit`)||—|
 |(`test:unit:runner-mirror-remote-with-spaces-and-a-colon-arrives-unaltered`)||—|
 |(`test:unit:blank-mirror-remote-is-omitted-rather-than-exported-empty`)||—|
 |(`test:unit:runner-group-kernel-probe-bounds-zombie-grace`)||—|
 |(`test:unit:runner-group-keeps-leader-until-descendants-stop`)||—|
+|(`test:unit:windows-held-request-keeps-its-lane-state`)||—|
+|(`test:unit:windows-unfinished-request-is-refused-in-its-fifth-cycle`)||—|
+|(`test:unit:windows-held-newer-result-is-never-replaced`)||—|
 |(`test:unit:validates-all-three-request-operations`)||—|
 |(`test:unit:refuses-an-unknown-request-field`)||—|
 |(`test:unit:refuses-an-unsupported-request-schema`)||—|
@@ -155,3 +163,4 @@ The supervision seam always stops and joins an initialized publisher, and marks 
 |(`test:unit:gateway-common-refusals-and-withdrawal-publish-one-terminal-result`)||—|
 |(`test:unit:gateway-decided-withdrawal-completes-unclaimed-common-row`)||—|
 |(`test:unit:gateway-decided-withdrawal-completes-claimed-common-row`)||—|
+|(`test:unit:mirror-checkout-is-judged-as-a-posix-path`)||—|

@@ -14,15 +14,17 @@ tier = 3
 release-group = "lane-gateway"
 
 [dependencies]
+superloop-cli-common = { workspace = true }
 superloop-machine-output.workspace = true
 tracing = { workspace = true }
 execute-command.workspace = true
 request-core = { workspace = true }
-superloop-cli-common = { workspace = true }
-nix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
 
 [dev-dependencies]
 superloop-test-support.workspace = true

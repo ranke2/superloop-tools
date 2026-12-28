@@ -1,5 +1,9 @@
 pkg_permission_triage_rust = files(
   'src/bin/requests-helper.rs',
+  'src/entry/assemble.rs',
+  'src/entry/assemble/windows.rs',
+  'src/entry/assemble/windows/tests.rs',
+  'src/entry/topology.rs',
   'src/requests.rs',
   'src/journal/requests.rs',
   'src/journal/request_lock.rs',
@@ -22,19 +26,29 @@ pkg_permission_triage_rust = files(
   'src/evidence.rs',
   'src/command_checks.rs',
   'src/hook.rs',
+  'src/hook/windows.rs',
   'src/journal.rs',
+  'src/journal/windows.rs',
+  'src/journal/windows/tests.rs',
   'src/lib.rs',
   'src/model.rs',
+  'src/model/windows.rs',
   'src/proc.rs',
   'src/request.rs',
   'src/review.rs',
+  'src/review/windows.rs',
+  'src/review/windows/tests.rs',
   'src/role.rs',
+  'src/role/windows.rs',
+  'src/role/windows/tests.rs',
   'src/rubric.rs',
   'src/tests/hook.rs',
   'src/tests/journal.rs',
   'src/tests/mod.rs',
+  'src/tests/request.rs',
   'src/tests/review.rs',
   'src/tests/rubric_model.rs',
+  'src/tests/rubric_windows.rs',
   'src/tests/topology.rs',
   'src/topology.rs',
   'tests/assemble.rs',
@@ -43,6 +57,9 @@ pkg_permission_triage_rust = files(
   'tests/support/mod.rs',
   'tests/support/temporary_root.rs',
   'tests/topology.rs',
+  'tests/windows_assemble.rs',
+  'tests/windows_refusals.rs',
+  'tests/windows_requests_helper.rs',
 )
 
 pkg_permission_triage_prose = files(
@@ -132,6 +149,13 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
+{"kind":"call","site":"packages/permission-triage/src/journal/windows/tests.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:permission-triage:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection as a second journal writer or lock holder on Windows"}
+{"kind":"call","site":"packages/permission-triage/src/entry/assemble/windows/tests.rs:\"cmd\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/permission-triage/src/role/windows/tests.rs:\"cmd\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/permission-triage/src/model/windows.rs:env :: current_exe () . expect (\"test program\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env :: current_exe () . expect (\"test program\")","callee":"fixture:permission-triage:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection as the descendant of a classifier unit"}
+{"kind":"call","site":"packages/permission-triage/src/tests/rubric_model.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:permission-triage:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary for one exactly named test whose environment names the stand-in as the classifier on Windows"}
+{"kind":"test-tool","consumer":"permission-triage","binding":"SUPERLOOP_TEST_STAND_IN","provider":"meson-environment","callee":"build/superloop-test-stand-in","suite":"cargo-test","contract":"The Windows classifier fixture receives the built stand-in from the suite environment; absence refuses by name"}
+{"kind":"delegated-call","identity":"permission-classifier-windows-unit","caller":"permission-triage","callee":"external:permission-classifier","selector":"PERMISSION_TRIAGE_CLI","lookup":"configured-external","execution_host":"Windows hook host","path":"packages/permission-triage/src/model/windows.rs","anchor":"spawn(StartRecord {","contract":"Run the configured absolute classifier program in a named kill unit with isolated arguments, nesting guard, bounded request framing and a deadline"}
 {"kind":"call","site":"packages/permission-triage/src/tests/rubric_model.rs:\"/bin/kill\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"/bin/kill\"","callee":"external:/bin/kill","lookup":"configured-external","contract":"Send the named signal to the selected process or process group"}
 {"kind":"call","site":"packages/permission-triage/src/topology.rs:\"kill\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"kill\"","callee":"external:kill","lookup":"public-command","contract":"Send the named signal to the selected process or process group"}
 {"kind":"call","site":"packages/permission-triage/tests/assemble.rs:env ! (\"CARGO_BIN_EXE_permission-triage-topology\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_permission-triage-topology\")","callee":"libexec/permission-triage-topology","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_permission-triage-topology"}
@@ -181,17 +205,17 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#1","sha256":"9e9517ee79e9c116b6fb7ae0e52d100e70c966ce01a4f8cd84c0de3d2bed2a7f","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#2","sha256":"b0de683d0573efab47ef6fe958472bfed7579c6c9fb181ddf7b354f99e9418ff","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#1","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"public-command","contract":"Resolve the required env executable during configuration and refuse if unavailable","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#3","sha256":"fc1fc5d89b90206bc43886c635d96091a032da210ddd19cc53406b03ce4b841e","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#4","sha256":"c4b2c9852aa1496422b13b73686d0c31bcd5c1d4bd5b8b0365c5d3835e378cdd","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#1","sha256":"9e9517ee79e9c116b6fb7ae0e52d100e70c966ce01a4f8cd84c0de3d2bed2a7f","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#2","sha256":"b0de683d0573efab47ef6fe958472bfed7579c6c9fb181ddf7b354f99e9418ff","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#1","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"public-command","contract":"Resolve the required env executable during configuration and refuse if unavailable","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#3","sha256":"fc1fc5d89b90206bc43886c635d96091a032da210ddd19cc53406b03ce4b841e","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:custom_target#4","sha256":"c4b2c9852aa1496422b13b73686d0c31bcd5c1d4bd5b8b0365c5d3835e378cdd","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#2","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#3","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
-{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#4","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"4a476a5a07798c400263d581e98fa4064df826e2c7e3f8113626265e350711be"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#2","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#3","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
+{"kind":"meson-call","site":"packages/permission-triage/meson.build:find_program#4","caller":"meson:permission-triage","owner":"permission-triage","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"a963d587098603d199cb82c0a8b7716a84efffb5e3a52ed11d29b0f6cb5f01cf"}
 {"kind":"call","site":"packages/permission-triage/tests/topology.rs:\"python3\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"python3\"","callee":"external:python3","lookup":"test-executable","contract":"Inspect the declared Python harness fixture to verify that all supported modes have driving tests"}
 ''']
 
@@ -212,4 +236,15 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/permission-triage/src/journal/owner.rs:\"/bin/true\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"/bin/true\"","callee":"external:/bin/true","lookup":"test-executable","contract":"Simulate an unowned helper executable so the hook refuses its answer before permission can be granted"}
 {"kind":"external-program","identity":"fixture:permission-triage:self","selector":"current_exe","contract":"Reexecute the test image with exact child filters so the prepared hook and addressed helper each cross a real process boundary","callers":["permission-triage"]}
 {"kind":"external-program","identity":"external:/bin/false","selector":"/bin/false","contract":"Failed no-answer process fixture for the prepared hook transport","callers":["permission-triage"]}
+''']
+
+dependency_ledger += ['''
+{"kind":"call","site":"packages/permission-triage/tests/windows_assemble.rs:env ! (\"CARGO_BIN_EXE_permission-triage-assemble\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_permission-triage-assemble\")","callee":"libexec/permission-triage-assemble","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_permission-triage-assemble"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_refusals.rs:env ! (\"CARGO_BIN_EXE_permission-triage-hook\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_permission-triage-hook\")","callee":"libexec/permission-triage-hook","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_permission-triage-hook"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_refusals.rs:env ! (\"CARGO_BIN_EXE_requests-helper\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_requests-helper\")","callee":"libexec/requests-helper","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_requests-helper"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_refusals.rs:env ! (\"CARGO_BIN_EXE_permission-triage-assemble\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_permission-triage-assemble\")","callee":"libexec/permission-triage-assemble","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_permission-triage-assemble"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_refusals.rs:env ! (\"CARGO_BIN_EXE_permission-triage-topology\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_permission-triage-topology\")","callee":"libexec/permission-triage-topology","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_permission-triage-topology"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_requests_helper.rs:env ! (\"CARGO_BIN_EXE_requests-helper\")#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"env ! (\"CARGO_BIN_EXE_requests-helper\")","callee":"libexec/requests-helper","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_requests-helper"}
+{"kind":"call","site":"packages/permission-triage/tests/hook.rs:\"cmd\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/permission-triage/tests/windows_requests_helper.rs:\"cmd\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
 ''']

@@ -1,6 +1,11 @@
+//! The built hook on both hosts. A case that needs uids or a verified nesting proof runs on Linux
+//! alone; `windows_refusals.rs` covers what only Windows refuses.
+
+#[cfg(unix)]
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 
+#[cfg(unix)]
 mod support;
 
 use support::SerializedCommand as _;
@@ -8,11 +13,18 @@ use support::SerializedCommand as _;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,13 +33,354 @@ use permission_triage::rubric::GENERAL_RUBRIC_DIGEST;
 use permission_triage::{MAX_HOOK_INPUT_BYTES, MAX_REASON_BYTES};
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use permission_triage::role::local_path;
+#[cfg(windows)]
+use superloop_cli_common::platform::access::{AccessPolicy, create_dir_with, create_new_with};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::Dir;
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::Principal;
+#[cfg(windows)]
+use superloop_cli_common::platform::lock::{FileLock, LockMode};
+#[cfg(windows)]
+use superloop_cli_common::platform::process::{ProcessState, process_identity};
+
 use support::write_payload;
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+/// WAIT: distant guard for an event that a passing run reaches at once.
+#[cfg(windows)]
+const HANG_BOUND: Duration = Duration::from_secs(120);
+
+/// The variable from which the hook takes its owner's home.
+#[cfg(unix)]
+const HOME_VARIABLE: &str = "HOME";
+/// The variable from which the hook takes its owner's home.
+#[cfg(windows)]
+const HOME_VARIABLE: &str = "USERPROFILE";
+
+/// Deadline of a classifier that answers.
+#[cfg(unix)]
+const MODEL_DEADLINE_MS: &str = "2000";
+/// Deadline of a classifier that answers: the host's maximum, because each fixture starts a fresh
+/// copy of the program and the host may inspect it first.
+#[cfg(windows)]
+const MODEL_DEADLINE_MS: &str = "45000";
+
+/// The declaration that a deployable row carries on this host.
+#[cfg(unix)]
+const BOUNDARY_ROW: &str = "";
+/// The declaration that a deployable row carries on this host.
+#[cfg(windows)]
+const BOUNDARY_ROW: &str = "LOOP_BOUNDARY=owner\n";
+
+/// The refusal of a nesting proof that does not hold.
+#[cfg(unix)]
+const NESTING_REFUSAL: &str =
+    "infrastructure-failure: nesting guard failed; no policy judgment was made";
+/// The refusal of every nesting proof: this host reads neither fact that a proof needs.
+#[cfg(windows)]
+const NESTING_REFUSAL: &str = "infrastructure-failure: nesting guard failed: host-unsupported: permission-triage-hook requires the program path of another process and its own membership in a unit that this process created; no policy judgment was made";
+
+/// The process helpers of `support/mod.rs`. A start here inherits no handle of another test, so it
+/// needs no lock; it writes the answers of the command's classifier instead.
+#[cfg(windows)]
+mod support {
+    use std::io::{self, Write as _};
+    use std::process::{Child, ChildStdin, Command};
+
+    pub trait SerializedCommand {
+        fn spawn_serialized(&mut self) -> io::Result<Child>;
+    }
+
+    impl SerializedCommand for Command {
+        fn spawn_serialized(&mut self) -> io::Result<Child> {
+            super::script_classifier(self);
+            self.spawn()
+        }
+    }
+
+    /// Hand over a payload and accept a child that ends without reading it.
+    pub fn write_payload(mut stdin: ChildStdin, payload: &[u8], context: &str) {
+        if let Err(error) = stdin.write_all(payload) {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe,
+                "{context}: {error}"
+            );
+        }
+    }
+}
+
+/// The variable of a command that a fixture configured.
+fn configured(command: &Command, key: &str) -> Option<PathBuf> {
+    command
+        .get_envs()
+        .find_map(|(name, value)| (name == key).then_some(value).flatten())
+        .map(PathBuf::from)
+}
+
+/// Write the stand-in's table with the response of `fake-cli.sh` that the command names.
+///
+/// The stand-in reads no environment, so the names that the shell fixture reads are resolved here.
+#[cfg(windows)]
+fn script_classifier(command: &Command) {
+    let text = |key: &str| {
+        configured(command, key).map(|value| value.to_str().expect("fixture text").to_owned())
+    };
+    let Some(capture) = configured(command, "PERMISSION_TRIAGE_FAKE_CAPTURE") else {
+        return;
+    };
+    let response = text("PERMISSION_TRIAGE_FAKE_RESPONSE").expect("fixture response");
+    let scope = text("PERMISSION_TRIAGE_FAKE_SCOPE").unwrap_or_else(|| "estate".to_owned());
+    let mut delay: u32 = text("PERMISSION_TRIAGE_FAKE_DELAY_MS")
+        .map_or(0, |delay| delay.parse().expect("delay in milliseconds"));
+    let (mut stdout, mut stderr, mut status) = (String::new(), String::new(), 0);
+    match response.as_str() {
+        "nonzero" => status = 17,
+        "sleep" => delay = 300_000,
+        "oversized" => stdout = format!("{{\"result\":\"{}\"}}\n", "x".repeat(70_000)),
+        "long-reason" => {
+            let verdict =
+                json!({"scope": "estate", "classification": "safe", "reason": "x".repeat(1000)});
+            stdout = format!("{}\n", json!({ "structured_output": verdict }));
+        }
+        "routine-general" | "routine-superloop" | "safe" | "advanced-read-only" | "agent-error"
+        | "suspicious" => {
+            let verdict =
+                json!({"scope": scope, "classification": response, "reason": "fixture reason"});
+            stdout = format!("{}\n", json!({ "result": verdict.to_string() }));
+        }
+        literal => {
+            let label = format!("{literal})");
+            for line in include_str!("fixtures/fake-cli.sh")
+                .lines()
+                .map(str::trim)
+                .skip_while(|line| *line != label)
+                .skip(1)
+                .take_while(|line| *line != ";;")
+            {
+                let (line, stream) = line
+                    .strip_suffix(" >&2")
+                    .map_or((line, &mut stdout), |line| (line, &mut stderr));
+                let printed = line
+                    .strip_prefix(r"printf '%s\n' '")
+                    .and_then(|line| line.strip_suffix('\''))
+                    .expect("the fixture program prints literal lines");
+                stream.push_str(printed);
+                stream.push('\n');
+            }
+            assert!(!stdout.is_empty(), "no response {literal}");
+        }
+    }
+    // The format of `superloop_test_support::stand_in`.
+    let table = format!(
+        "record\t{}\ncase\nmore-arguments\nread-stdin\ndelay-ms\t{delay}\nstdout\t{}\nstderr\t{}\nstatus\t{status}\n",
+        capture_file(&capture, ".calls")
+            .to_str()
+            .expect("record path is UTF-8")
+            .as_bytes()
+            .escape_ascii(),
+        stdout.as_bytes().escape_ascii(),
+        stderr.as_bytes().escape_ascii()
+    );
+    fs::write(capture_file(&capture, ".cli.exe.stand-in"), table).expect("stand-in table");
+}
+
+/// Split the stand-in's record into the capture files that the shell fixture writes.
+#[cfg(windows)]
+fn collect_capture(command: &Command) {
+    let Some(capture) = configured(command, "PERMISSION_TRIAGE_FAKE_CAPTURE") else {
+        return;
+    };
+    // Without a record no classifier was called.
+    for line in fs::read_to_string(capture_file(&capture, ".calls"))
+        .unwrap_or_default()
+        .lines()
+    {
+        let (event, fields) = line.split_once('\t').unwrap_or((line, ""));
+        let suffix = match event {
+            "CALL" => ".argv",
+            "STDIN" => ".stdin",
+            _ => continue,
+        };
+        fs::write(capture_file(&capture, suffix), unescape(fields)).expect("capture file");
+    }
+}
+
+/// Reverse `slice::escape_ascii`.
+#[cfg(windows)]
+fn unescape(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(if byte == b'\\' {
+            match rest.next().expect("complete escape") {
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b'x' => {
+                    let digits = [rest.next(), rest.next()].map(Option::unwrap_or_default);
+                    let digits = std::str::from_utf8(&digits).expect("escape digits");
+                    u8::from_str_radix(digits, 16).expect("escaped byte")
+                }
+                literal => literal,
+            }
+        } else {
+            byte
+        });
+    }
+    bytes
+}
+
+#[cfg(windows)]
+fn owner_only() -> AccessPolicy {
+    AccessPolicy::owner_only(Principal::current().expect("own identity"))
+}
+
+/// Hold the parent of a fixture path and return it with the last name.
+#[cfg(windows)]
+fn held_parent(path: &Path) -> (Dir, &std::ffi::OsStr) {
+    let parent = local_path(path.parent().expect("fixture parent")).expect("local parent");
+    (
+        Dir::open_root(&parent).expect("held parent"),
+        path.file_name().expect("fixture name"),
+    )
+}
+
+/// Make a directory, with its parents, that its owner alone can use.
+#[cfg(unix)]
+fn private_directory(path: &Path) {
+    fs::create_dir_all(path).expect("fixture directory");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("private directory");
+}
+
+/// Make a directory, with its parents, that its owner alone can use. The rule must exist from the
+/// first moment, so an existing directory stays as it is.
+#[cfg(windows)]
+fn private_directory(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    fs::create_dir_all(path.parent().expect("fixture parent")).expect("fixture parents");
+    let (parent, name) = held_parent(path);
+    create_dir_with(&parent, name, &owner_only()).expect("private directory");
+}
+
+/// Write a file that its owner alone can use.
+#[cfg(unix)]
+fn private_file(path: &Path, text: &str) {
+    fs::write(path, text).expect("fixture file");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private file");
+}
+
+/// Write a file that its owner alone can use. An existing file keeps its rule.
+#[cfg(windows)]
+fn private_file(path: &Path, text: &str) {
+    if !path.exists() {
+        let (parent, name) = held_parent(path);
+        create_new_with(&parent, name, &owner_only()).expect("private file");
+    }
+    fs::write(path, text).expect("fixture file");
+}
+
+/// Let others than its owner use an empty private directory.
+#[cfg(unix)]
+fn publish_directory(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("unsafe mode");
+}
+
+/// Let others than its owner use an empty private directory: a plain one inherits the rule above it.
+#[cfg(windows)]
+fn publish_directory(path: &Path) {
+    fs::remove_dir(path).expect("empty private directory");
+    fs::create_dir(path).expect("plain directory");
+}
+
+/// Put a link at a path where the hook expects a real object.
+#[cfg(unix)]
+fn link(target: &Path, link: &Path) {
+    symlink(target, link).expect("fixture link");
+}
+
+/// Put a link at a path where the hook expects a real object. A junction needs no privilege. The
+/// host itself refuses to open one that names a file, so there the module tests show that the hook
+/// refuses the link.
+#[cfg(windows)]
+fn link(target: &Path, link: &Path) {
+    let linked = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        // A slash in a path would start an option.
+        .args([link, target].map(|path| path.components().collect::<PathBuf>()))
+        .output()
+        .expect("junction command");
+    assert!(linked.status.success(), "{linked:?}");
+    assert!(fs::symlink_metadata(link).expect("junction").is_symlink());
+}
+
+/// Run an action while this process holds a journal lock. The lock file stays.
+#[cfg(unix)]
+fn while_locked<T>(lock: &Path, action: impl FnOnce() -> T) -> T {
+    private_file(lock, &format!("{}\n", std::process::id()));
+    action()
+}
+
+/// Run an action while this process holds a journal lock. The lock file stays.
+#[cfg(windows)]
+fn while_locked<T>(lock: &Path, action: impl FnOnce() -> T) -> T {
+    private_file(lock, "");
+    let (parent, name) = held_parent(lock);
+    let _held = FileLock::acquire_existing(&parent, name, LockMode::Exclusive, HANG_BOUND)
+        .expect("held lock");
+    action()
+}
+
+/// Run an action while the hook cannot open a directory.
+#[cfg(unix)]
+fn while_unreadable<T>(directory: &Path, action: impl FnOnce() -> T) -> T {
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).expect("unreadable");
+    let result = action();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).expect("readable again");
+    result
+}
+
+/// Run an action while the hook cannot open a directory, because this handle shares nothing.
+#[cfg(windows)]
+fn while_unreadable<T>(directory: &Path, action: impl FnOnce() -> T) -> T {
+    // The flag that lets a directory be opened.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory)
+        .expect("exclusive directory");
+    action()
+}
+
 struct FixtureDirectory(PathBuf);
 
 impl FixtureDirectory {
+    #[cfg(windows)]
+    fn new() -> Self {
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        // The canonical form has no link and no short name in it.
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory");
+        let path = local_path(&base)
+            .expect("local temporary directory")
+            .join(format!(
+                "triage-hook-cases-{}-{sequence}",
+                std::process::id()
+            ));
+        fs::create_dir(&path).expect("unique hook fixture directory is created");
+        Self(path)
+    }
+
+    #[cfg(unix)]
     fn new() -> Self {
         let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let path = temporary_root::temporary_root().join(format!(
@@ -42,6 +395,12 @@ impl FixtureDirectory {
         &self.0
     }
 
+    #[cfg(windows)]
+    fn allocation_home(&self) -> PathBuf {
+        self.0.join("allocation-home")
+    }
+
+    #[cfg(unix)]
     fn allocation_home(&self) -> PathBuf {
         Path::new("/tmp").join(format!(
             "{}-allocation-home",
@@ -49,6 +408,7 @@ impl FixtureDirectory {
         ))
     }
 
+    #[cfg(unix)]
     fn new_estate() -> Self {
         let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let home = std::env::var_os("HOME").expect("estate fixture needs a home directory");
@@ -90,38 +450,14 @@ fn binary_command(arguments: &[&str]) -> Command {
     command
 }
 
+#[cfg(unix)]
 fn fake_cli() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-cli.sh")
 }
 
-fn hook_command(capture: &Path, response: &str) -> Command {
-    hook_command_mode(capture, response, "enforce")
-}
-
-fn hook_command_mode(capture: &Path, response: &str, mode: &str) -> Command {
-    let root = state_root(capture);
-    if !root.exists() {
-        fs::create_dir(&root).expect("fixture state root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("private fixture root");
-    }
-    let checkout = capture.parent().expect("fixture checkout");
-    let registry = capture_file(capture, ".loops.d");
-    if !registry.exists() {
-        fs::create_dir(&registry).expect("fixture registry");
-    }
-    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).expect("private registry");
-    let entry = registry.join("fixture.env");
-    fs::write(
-        &entry,
-        format!(
-            "LOOP_NAME=fixture\nLOOP_SID=session-hook\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
-            checkout.display(),
-            root.display()
-        ),
-    )
-    .expect("fixture entry");
-    fs::set_permissions(entry, fs::Permissions::from_mode(0o600)).expect("private entry");
+/// The classifier of one capture: the shell fixture with this checkout as its directory.
+#[cfg(unix)]
+fn publish_classifier(capture: &Path, checkout: &Path) -> PathBuf {
     let cli = capture_file(capture, ".cli");
     let script = fs::read_to_string(fake_cli()).expect("fake classifier source");
     support::write_executable(
@@ -132,7 +468,48 @@ fn hook_command_mode(capture: &Path, response: &str, mode: &str) -> Command {
         0o700,
     )
     .expect("fixture classifier cwd");
+    cli
+}
+
+/// The classifier of one capture: a copy of the stand-in program, which reads its answers beside it.
+#[cfg(windows)]
+fn publish_classifier(capture: &Path, _checkout: &Path) -> PathBuf {
+    let cli = capture_file(capture, ".cli.exe");
+    if !cli.exists() {
+        let stand_in = std::env::var_os("SUPERLOOP_TEST_STAND_IN")
+            .expect("build superloop-test-stand-in and bind SUPERLOOP_TEST_STAND_IN");
+        fs::copy(stand_in, &cli).expect("published stand-in");
+    }
+    cli
+}
+
+fn hook_command(capture: &Path, response: &str) -> Command {
+    hook_command_mode(capture, response, "enforce")
+}
+
+fn hook_command_mode(capture: &Path, response: &str, mode: &str) -> Command {
+    let root = state_root(capture);
+    if !root.exists() {
+        private_directory(&root);
+    }
+    let checkout = capture.parent().expect("fixture checkout");
+    let registry = capture_file(capture, ".loops.d");
+    private_directory(&registry);
+    private_file(
+        &registry.join("fixture.env"),
+        &format!(
+            "LOOP_NAME=fixture\nLOOP_SID=session-hook\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
+            checkout.display(),
+            root.display()
+        ),
+    );
+    let cli = publish_classifier(capture, checkout);
     let mut command = binary_command(&["hook"]);
+    // The account's own profile must not supply a ledger or an estate declaration.
+    #[cfg(windows)]
+    command
+        .env(HOME_VARIABLE, checkout)
+        .env_remove("PERMISSION_TRIAGE_ESTATE_LOOP");
     command
         .env("PERMISSION_TRIAGE_MODE", mode)
         .env_remove("PERMISSION_TRIAGE_NESTED")
@@ -149,7 +526,7 @@ fn hook_command_mode(capture: &Path, response: &str, mode: &str) -> Command {
         .env("PERMISSION_TRIAGE_CLI", cli)
         .env("PERMISSION_TRIAGE_FAKE_CAPTURE", capture)
         .env("PERMISSION_TRIAGE_FAKE_RESPONSE", response)
-        .env("PERMISSION_TRIAGE_MODEL_DEADLINE_MS", "2000")
+        .env("PERMISSION_TRIAGE_MODEL_DEADLINE_MS", MODEL_DEADLINE_MS)
         .env("PERMISSION_TRIAGE_STATE_ROOT", state_root(capture));
     command
 }
@@ -165,9 +542,7 @@ fn state_root(capture: &Path) -> PathBuf {
 
 fn write_registry(directory: &FixtureDirectory, entries: &[(&str, &str)]) -> PathBuf {
     let registry = directory.path().join("loops.d");
-    fs::create_dir(&registry).expect("registry directory is created");
-    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700))
-        .expect("registry directory is private");
+    private_directory(&registry);
     for (name, text) in entries {
         let path = registry.join(name);
         let mut text = (*text).to_owned();
@@ -181,21 +556,19 @@ fn write_registry(directory: &FixtureDirectory, entries: &[(&str, &str)]) -> Pat
                     .any(|part| part == std::path::Component::ParentDir)
             {
                 let root = checkout.join("local/state");
-                fs::create_dir_all(&root).expect("registered state root");
-                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-                    .expect("private registered root");
+                private_directory(&root);
                 writeln!(&mut text, "LOOP_STATE_ROOT={}", root.display())
                     .expect("fixture root assignment");
             }
         }
-        fs::write(&path, text).expect("registry entry is written");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .expect("registry entry is private");
+        text.push_str(BOUNDARY_ROW);
+        private_file(&path, &text);
     }
     registry
 }
 
 /// ´test:integration:estate-registry-hook-resolves-and-rejections-stay-unknown´
+#[cfg(unix)]
 #[test]
 fn estate_registry_hook_resolves_and_rejections_stay_unknown() {
     let directory = FixtureDirectory::new_estate();
@@ -311,7 +684,7 @@ fn role_prompt(
     let mut command = hook_command_mode(&capture, "safe", mode);
     command
         .env(
-            "HOME",
+            HOME_VARIABLE,
             if directory.allocation_home().exists() {
                 directory.allocation_home()
             } else {
@@ -378,6 +751,7 @@ fn request(tool: &str, tool_input: Value) -> Vec<u8> {
     serde_json::to_vec(&value).expect("hook fixture serializes")
 }
 
+#[cfg(unix)]
 fn nested_fixture_input(capture: &Path) -> Vec<u8> {
     let entry = capture_file(capture, ".loops.d").join("fixture.env");
     let text = fs::read_to_string(&entry).expect("nested fixture registry entry");
@@ -394,12 +768,7 @@ fn nested_fixture_input(capture: &Path) -> Vec<u8> {
 }
 
 fn run(mut command: Command, input: &[u8]) -> Output {
-    let value = |key: &str| {
-        command
-            .get_envs()
-            .find_map(|(name, value)| (name == key).then_some(value).flatten())
-            .map(PathBuf::from)
-    };
+    let value = |key: &str| configured(&command, key);
     let checkout = value("TRIAGE_TEST_CHECKOUT");
     let root = value("PERMISSION_TRIAGE_STATE_ROOT");
     let default_root = value("TRIAGE_TEST_DEFAULT_ROOT");
@@ -444,7 +813,10 @@ fn run(mut command: Command, input: &[u8]) -> Output {
         &input,
         "run: hook invocation input is written",
     );
-    child.wait_with_output().expect("permission-triage exits")
+    let output = child.wait_with_output().expect("permission-triage exits");
+    #[cfg(windows)]
+    collect_capture(&command);
+    output
 }
 
 fn run_hook(directory: &FixtureDirectory, name: &str, response: &str, input: &[u8]) -> Output {
@@ -612,6 +984,17 @@ fn capture_file(capture: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", capture.display()))
 }
 
+/// The start time that a nesting proof names.
+#[cfg(windows)]
+fn proc_start_time(pid: u32) -> u64 {
+    match process_identity(pid) {
+        ProcessState::Live(stamp) => stamp.as_raw(),
+        other => panic!("process identity: {other:?}"),
+    }
+}
+
+/// The start time that a nesting proof names.
+#[cfg(unix)]
 fn proc_start_time(pid: u32) -> u64 {
     let stat = fs::read(Path::new("/proc").join(pid.to_string()).join("stat"))
         .expect("process stat is readable");
@@ -629,6 +1012,50 @@ fn proc_start_time(pid: u32) -> u64 {
         .expect("process start time is numeric")
 }
 
+/// A process that stays until it is killed.
+#[cfg(unix)]
+fn idle_process() -> Child {
+    Command::new("/bin/sleep")
+        .arg("30")
+        .spawn_serialized()
+        .expect("dead-pid fixture starts")
+}
+
+/// A process that stays until it is killed: the hook waits for the input that its caller holds back.
+#[cfg(windows)]
+fn idle_process() -> Child {
+    binary_command(&["hook"])
+        .spawn_serialized()
+        .expect("dead-pid fixture starts")
+}
+
+/// The output of a command that ends while its caller holds standard input open.
+#[cfg(windows)]
+fn exits_without_stdin(mut command: Command) -> Output {
+    let mut child = command
+        .spawn_serialized()
+        .expect("permission-triage binary starts");
+    let stdin = child.stdin.take().expect("binary stdin is held open");
+    let started = Instant::now();
+    while child
+        .try_wait()
+        .expect("binary status can be sampled")
+        .is_none()
+    {
+        if started.elapsed() >= HANG_BOUND {
+            child.kill().expect("blocked program is killed");
+            panic!("binary unexpectedly waited for standard input");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(stdin);
+    child
+        .wait_with_output()
+        .expect("finished output is captured")
+}
+
+/// The output of a command that ends while its caller holds standard input open.
+#[cfg(unix)]
 fn exits_without_stdin(mut command: Command) -> Output {
     let directory = FixtureDirectory::new();
     let capture = directory.path().join("stdin-gate");
@@ -828,6 +1255,7 @@ fn audit_is_silent_and_records_every_recoverable_verdict_shape() {
 }
 
 /// ´test:integration:audit-valid-nesting-proof-is-silent-and-recorded´
+#[cfg(unix)]
 #[test]
 fn audit_valid_nesting_proof_is_silent_and_recorded() {
     let directory = FixtureDirectory::new();
@@ -865,11 +1293,10 @@ fn audit_journal_failure_emits_only_the_bounded_lost_event_diagnostic() {
     let directory = FixtureDirectory::new();
     let capture = directory.path().join("audit-journal-failure");
     let root = state_root(&capture);
-    fs::create_dir(&root).expect("state root is created");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("state root is private");
+    private_directory(&root);
     let target = directory.path().join("journal-target");
     fs::write(&target, b"").expect("journal target is created");
-    symlink(target, root.join("estate-escalations.jsonl")).expect("journal symlink is created");
+    link(&target, &root.join("estate-escalations.jsonl"));
     let output = run(
         hook_command_mode(&capture, "suspicious", "audit"),
         &request("Bash", json!({ "command": "printf fixture" })),
@@ -1331,6 +1758,8 @@ fn configured_values_never_appear_in_infrastructure_reasons() {
     let directory = FixtureDirectory::new();
     let input = request("Bash", json!({ "command": "printf fixture" }));
     let cases = [
+        // Windows judges the path earlier, with the registry layout; its twin stands below.
+        #[cfg(unix)]
         (
             "rubric-value",
             "PERMISSION_TRIAGE_OWNER_RUBRIC",
@@ -1356,6 +1785,27 @@ fn configured_values_never_appear_in_infrastructure_reasons() {
         let output = run(command, &input);
         assert_envelope(&output, "deny", reason);
         assert_absent(&output, configured);
+    }
+}
+
+/// ´test:integration:windows-owner-rubric-value-stays-out-of-the-refusal´
+#[cfg(windows)]
+#[test]
+fn windows_owner_rubric_value_stays_out_of_the_refusal() {
+    let directory = FixtureDirectory::new();
+    let input = request("Bash", json!({ "command": "printf fixture" }));
+    let plain = "infrastructure-failure: state routing failed: a configured path is not a plain path on a local drive: shares, devices, streams and dot components are refused; no policy judgment was made";
+    let long = "infrastructure-failure: state routing failed: a configured path is or can be an alias, such as a short 8.3 name, which hides an overlap: use the long path; no policy judgment was made";
+    for (name, configured, reason) in [
+        ("relative", "config-sentinel", plain),
+        ("share", r"\\localhost\config-sentinel\owner.md", plain),
+        ("short", r"C:\CONFIG~1\config-sentinel", long),
+    ] {
+        let mut command = hook_command(&directory.path().join(name), "safe");
+        command.env("PERMISSION_TRIAGE_OWNER_RUBRIC", configured);
+        let output = run(command, &input);
+        assert_envelope(&output, "deny", reason);
+        assert_absent(&output, "config-sentinel");
     }
 }
 
@@ -1467,6 +1917,7 @@ fn real_binary_accepts_exact_hook_input_cap() {
 }
 
 /// ´test:integration:legitimate-nesting-proof-allows-the-real-hook-child´
+#[cfg(unix)]
 #[test]
 fn legitimate_nesting_proof_allows_the_real_hook_child() {
     let directory = FixtureDirectory::new();
@@ -1495,6 +1946,7 @@ fn legitimate_nesting_proof_allows_the_real_hook_child() {
 }
 
 /// ´test:integration:legitimate-nesting-proof-crosses-two-real-ancestors´
+#[cfg(unix)]
 #[test]
 fn legitimate_nesting_proof_crosses_two_real_ancestors() {
     let directory = FixtureDirectory::new();
@@ -1549,11 +2001,7 @@ fn empty_nesting_proof_denies_without_model_spawn() {
         command,
         &request("Bash", json!({ "command": "printf fixture" })),
     );
-    assert_envelope(
-        &output,
-        "deny",
-        "infrastructure-failure: nesting guard failed; no policy judgment was made",
-    );
+    assert_envelope(&output, "deny", NESTING_REFUSAL);
     assert!(!capture_file(&capture, ".argv").exists());
 }
 
@@ -1570,11 +2018,7 @@ fn nesting_proof_for_test_process_denies_wrong_executable() {
         command,
         &request("Bash", json!({ "command": "printf fixture" })),
     );
-    assert_envelope(
-        &output,
-        "deny",
-        "infrastructure-failure: nesting guard failed; no policy judgment was made",
-    );
+    assert_envelope(&output, "deny", NESTING_REFUSAL);
     assert!(!capture_file(&capture, ".argv").exists());
 }
 
@@ -1583,10 +2027,7 @@ fn nesting_proof_for_test_process_denies_wrong_executable() {
 fn nesting_proof_for_dead_process_denies() {
     let directory = FixtureDirectory::new();
     let capture = directory.path().join("nested-dead-pid");
-    let mut dead = Command::new("/bin/sleep")
-        .arg("30")
-        .spawn_serialized()
-        .expect("dead-pid fixture starts");
+    let mut dead = idle_process();
     let dead_pid = dead.id();
     let token = format!("{dead_pid}:{}", proc_start_time(dead_pid));
     dead.kill().expect("dead-pid fixture is killed");
@@ -1598,11 +2039,7 @@ fn nesting_proof_for_dead_process_denies() {
         command,
         &request("Bash", json!({ "command": "printf fixture" })),
     );
-    assert_envelope(
-        &output,
-        "deny",
-        "infrastructure-failure: nesting guard failed; no policy judgment was made",
-    );
+    assert_envelope(&output, "deny", NESTING_REFUSAL);
     assert!(!capture_file(&capture, ".argv").exists());
 }
 
@@ -1618,11 +2055,7 @@ fn malformed_nesting_proof_denies_without_model_spawn() {
         command,
         &request("Bash", json!({ "command": "printf fixture" })),
     );
-    assert_envelope(
-        &output,
-        "deny",
-        "infrastructure-failure: nesting guard failed; no policy judgment was made",
-    );
+    assert_envelope(&output, "deny", NESTING_REFUSAL);
     assert_absent(&output, malformed);
     assert!(!capture_file(&capture, ".argv").exists());
 }
@@ -1755,6 +2188,10 @@ fn classifier_uses_private_cwd_while_tool_cwd_remains_prompt_data() {
     );
     assert_envelope(&output, "allow", "safe: fixture reason");
     let classifier_cwd = state_root(&capture).join("classifier-cwd");
+    // The stand-in records no directory; the model's unit tests observe it from inside.
+    #[cfg(windows)]
+    assert!(classifier_cwd.is_dir());
+    #[cfg(unix)]
     assert_eq!(
         fs::read_to_string(capture_file(&capture, ".cwd"))
             .expect("classifier cwd is captured")
@@ -1795,7 +2232,10 @@ fn real_binary_exit_status_usage_and_argument_contract() {
     }
 
     let mut invalid = binary_command(&[]);
+    #[cfg(unix)]
     invalid.arg(OsString::from_vec(vec![0xff]));
+    #[cfg(windows)]
+    invalid.arg(OsString::from_wide(&[0xd800]));
     let output = exits_without_stdin(invalid);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
@@ -1887,18 +2327,15 @@ fn hook_ceiling_variable_bounds_journal_lock_wait() {
     let directory = FixtureDirectory::new();
     let capture = directory.path().join("short-hook-ceiling");
     let root = state_root(&capture);
-    fs::create_dir(&root).expect("state root is created");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-        .expect("state-root mode is private");
-    let lock = root.join("estate-escalations.lock");
-    fs::write(&lock, format!("{}\n", std::process::id())).expect("live lock is written");
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("lock mode is private");
+    private_directory(&root);
     let mut command = hook_command(&capture, "suspicious");
     command.env("PERMISSION_TRIAGE_HOOK_CEILING_MS", "20");
-    let output = run(
-        command,
-        &request("Bash", json!({ "command": "printf fixture" })),
-    );
+    let output = while_locked(&root.join("estate-escalations.lock"), || {
+        run(
+            command,
+            &request("Bash", json!({ "command": "printf fixture" })),
+        )
+    });
     assert_reason_prefix(
         &output,
         "deny",
@@ -1952,6 +2389,7 @@ fn registered_main_session_reaches_the_prompt_as_orchestrator() {
 }
 
 /// ´test:integration:owner-hook-refuses-unannotated-unreadable-and-stale-allocation-snapshot´
+#[cfg(unix)]
 #[test]
 fn owner_hook_refuses_unannotated_unreadable_and_stale_allocation_snapshot() {
     let directory = FixtureDirectory::new();
@@ -2047,6 +2485,7 @@ fn owner_hook_refuses_unannotated_unreadable_and_stale_allocation_snapshot() {
     assert!(String::from_utf8_lossy(&stale.stdout).contains("allocation snapshot stale"));
 }
 
+#[cfg(unix)]
 fn assert_inaccessible_allocation_parent_refused(
     directory: &FixtureDirectory,
     config: &Path,
@@ -2245,9 +2684,10 @@ invalid_registry_refuses_hook_test!(
 );
 invalid_registry_refuses_hook_test!(
     dotted_checkout_registry_entry_is_refused,
-    |_checkout: &Path| {
-        "LOOP_NAME=orchestration\nLOOP_SID=session-main\nLOOP_CWD=/workspace/../other\n".to_owned()
-    }
+    |checkout: &Path| format!(
+        "LOOP_NAME=orchestration\nLOOP_SID=session-main\nLOOP_CWD={}/../other\n",
+        checkout.display()
+    )
 );
 invalid_registry_refuses_hook_test!(
     unknown_assignment_registry_entry_is_refused,
@@ -2258,6 +2698,7 @@ invalid_registry_refuses_hook_test!(
 );
 
 /// ´test:integration:worker-hook-refuses-unannotated-out-of-range-and-duplicate-uid-rows´
+#[cfg(unix)]
 #[test]
 fn worker_hook_refuses_unannotated_out_of_range_and_duplicate_uid_rows() {
     let uid = permission_triage::role::effective_uid().expect("worker fixture uid");
@@ -2444,18 +2885,18 @@ fn approval_lookup_lock_wait_is_bounded_by_the_hook_ceiling() {
         "escalation:",
     );
     let lock = checkout.join("local/state/escalations.lock");
-    fs::write(&lock, format!("{}\n", std::process::id())).expect("live lock is written");
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("live lock is private");
     let mut command = hook_command(&capture, "suspicious");
     command
         .env("PERMISSION_TRIAGE_LOOP_REGISTRY", &registry)
         .env("PERMISSION_TRIAGE_FAKE_SCOPE", "loop")
         .env("PERMISSION_TRIAGE_HOOK_CEILING_MS", "20");
 
-    let output = run(
-        command,
-        &role_request("session-main", &checkout, None, None),
-    );
+    let output = while_locked(&lock, || {
+        run(
+            command,
+            &role_request("session-main", &checkout, None, None),
+        )
+    });
 
     assert_reason_prefix(
         &output,
@@ -2479,7 +2920,7 @@ fn unsafe_domain_rubric_shapes_fail_before_model_launch() {
             "symlink" => {
                 let target = directory.path().join("domain-target");
                 fs::write(&target, "domain\n").expect("domain target is written");
-                symlink(target, &domain).expect("domain symlink is created");
+                link(&target, &domain);
             }
             "oversized" => {
                 fs::write(&domain, vec![b'x'; 64 * 1024 + 1]).expect("oversized domain is written");
@@ -2566,9 +3007,7 @@ fn registry_selected_classifier_cwd(mode: &str) {
     let caller_root = caller.join("local/triage-state");
     let estate_root = estate.join("local/triage-state");
     for root in [&caller_root, &estate_root] {
-        fs::create_dir(root).expect("registered state root exists");
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
-            .expect("registered state root is private");
+        private_directory(root);
     }
     let caller_entry = format!(
         "LOOP_NAME=caller\nLOOP_SID=caller-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
@@ -2592,13 +3031,19 @@ fn registry_selected_classifier_cwd(mode: &str) {
         .env("PERMISSION_TRIAGE_FAKE_SCOPE", "loop");
     let output = run(command, &role_request("caller-sid", &caller, None, None));
     assert_eq!(output.status.code(), Some(0));
-    let actual =
-        fs::read_to_string(capture_file(&capture, ".cwd")).expect("classifier captured its cwd");
-    assert_eq!(
-        Path::new(actual.trim()),
-        caller_root.join("classifier-cwd"),
-        "classifier cwd must come from the same registry entry as caller identity"
-    );
+    // The stand-in records no directory, so its call and the prepared directory stand for it.
+    #[cfg(windows)]
+    assert!(capture_file(&capture, ".argv").exists());
+    #[cfg(unix)]
+    {
+        let actual = fs::read_to_string(capture_file(&capture, ".cwd"))
+            .expect("classifier captured its cwd");
+        assert_eq!(
+            Path::new(actual.trim()),
+            caller_root.join("classifier-cwd"),
+            "classifier cwd must come from the same registry entry as caller identity"
+        );
+    }
     assert!(!estate_root.join("classifier-cwd").exists());
     assert_eq!(
         fs::read_dir(caller_root.join("classifier-cwd"))
@@ -2630,8 +3075,7 @@ impl RoutingFixture {
         let mut entries = Vec::new();
         for (name, checkout) in [("estate", &estate), ("alpha", &alpha), ("beta", &beta)] {
             let root = checkout.join("local/state");
-            fs::create_dir(&root).expect("state root exists");
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+            private_directory(&root);
             fs::write(
                 checkout.join("local/permissions/domain.md"),
                 "fixture domain\n",
@@ -2773,15 +3217,13 @@ fn routing_unknown_identity_audits_at_estate_and_blocks_enforce() {
         for unavailable in ["absent", "unreadable"] {
             let fixture = RoutingFixture::new();
             let mut command = fixture.command(mode, "estate", "unknown");
-            if unavailable == "absent" {
+            let input = fixture.input(&fixture.alpha, "alpha-sid", false);
+            let output = if unavailable == "absent" {
                 command.env_remove("PERMISSION_TRIAGE_LOOP_REGISTRY");
+                run(command, &input)
             } else {
-                fs::set_permissions(&fixture.registry, fs::Permissions::from_mode(0o000))
-                    .expect("unreadable registry");
-            }
-            let output = run(command, &fixture.input(&fixture.alpha, "alpha-sid", false));
-            fs::set_permissions(&fixture.registry, fs::Permissions::from_mode(0o700))
-                .expect("restore registry");
+                while_unreadable(&fixture.registry, || run(command, &input))
+            };
             if mode == "audit" {
                 assert_silent_audit(&output);
             } else {
@@ -2815,7 +3257,10 @@ fn routing_failed_known_loop_append_never_copies_to_estate() {
         let fixture = RoutingFixture::new();
         let target = fixture.directory.path().join("untouched");
         fs::write(&target, b"sentinel").expect("journal symlink target");
-        symlink(&target, fixture.alpha.join("local/state/escalations.jsonl")).expect("failed sink");
+        link(
+            &target,
+            &fixture.alpha.join("local/state/escalations.jsonl"),
+        );
         let output = run(
             fixture.command(mode, "loop", "failed-sink"),
             &fixture.input(&fixture.alpha, "alpha-sid", false),
@@ -2847,33 +3292,15 @@ fn routing_failed_known_loop_append_never_copies_to_estate() {
 fn routing_registry_mutation_cannot_mix_role_with_another_root() {
     let fixture = RoutingFixture::new();
     let replacement = fixture.directory.path().join("replacement");
-    fs::write(
+    private_file(
         &replacement,
-        format!(
-            "LOOP_NAME=alpha\nLOOP_SID=alpha-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+        &format!(
+            "LOOP_NAME=alpha\nLOOP_SID=alpha-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
             fixture.alpha.display(),
             fixture.beta.join("local/state").display()
         ),
-    )
-    .expect("replacement entry");
-    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))
-        .expect("private replacement");
-    let cli = fixture.directory.path().join("mutating-cli");
-    support::write_executable(
-        &cli,
-        format!(
-            "#!/bin/sh\nmv '{}' '{}'\nexec '{}' \"$@\"\n",
-            replacement.display(),
-            fixture.registry.join("alpha.env").display(),
-            fake_cli().display()
-        )
-        .as_bytes(),
-        0o700,
-    )
-    .expect("mutating classifier");
-    let mut command = fixture.command("enforce", "loop", "snapshot");
-    command.env("PERMISSION_TRIAGE_CLI", cli);
-    let output = run(command, &fixture.input(&fixture.alpha, "alpha-sid", false));
+    );
+    let output = run_while_replacing(&fixture, &replacement);
     assert_reason_prefix(&output, "allow", "safe:");
     let records = routed_records(&fixture.alpha, "loop");
     assert_eq!(records.len(), 1);
@@ -2890,6 +3317,50 @@ fn routing_registry_mutation_cannot_mix_role_with_another_root() {
         routed_records(&fixture.estate, "estate"),
         [] as [serde_json::Value; 0]
     );
+}
+
+/// Judge a call of `alpha` whose row the classifier replaces before it answers.
+#[cfg(unix)]
+fn run_while_replacing(fixture: &RoutingFixture, replacement: &Path) -> Output {
+    let cli = fixture.directory.path().join("mutating-cli");
+    support::write_executable(
+        &cli,
+        format!(
+            "#!/bin/sh\nmv '{}' '{}'\nexec '{}' \"$@\"\n",
+            replacement.display(),
+            fixture.registry.join("alpha.env").display(),
+            fake_cli().display()
+        )
+        .as_bytes(),
+        0o700,
+    )
+    .expect("mutating classifier");
+    let mut command = fixture.command("enforce", "loop", "snapshot");
+    command.env("PERMISSION_TRIAGE_CLI", cli);
+    run(command, &fixture.input(&fixture.alpha, "alpha-sid", false))
+}
+
+/// Judge a call of `alpha` whose row is replaced while the classifier delays its answer.
+#[cfg(windows)]
+fn run_while_replacing(fixture: &RoutingFixture, replacement: &Path) -> Output {
+    let mut command = fixture.command("enforce", "loop", "snapshot");
+    command.env("PERMISSION_TRIAGE_FAKE_DELAY_MS", "5000");
+    let record = capture_file(&fixture.directory.path().join("snapshot"), ".calls");
+    let calls = || fs::read_to_string(&record).unwrap_or_default();
+    thread::scope(|scope| {
+        let replaced = scope.spawn(|| {
+            let started = Instant::now();
+            while !calls().contains("STDIN\t") {
+                assert!(started.elapsed() < HANG_BOUND, "no classifier call");
+                thread::sleep(Duration::from_millis(5));
+            }
+            fs::rename(replacement, fixture.registry.join("alpha.env")).expect("replaced row");
+            assert!(!calls().contains("EXIT\t"), "the row was replaced too late");
+        });
+        let output = run(command, &fixture.input(&fixture.alpha, "alpha-sid", false));
+        replaced.join().expect("replacement during the judgment");
+        output
+    })
 }
 
 /// ´test:integration:routing-invalid-deployment-roots-never-launch-or-fall-back´
@@ -2945,11 +3416,7 @@ fn routing_invalid_deployment_roots_never_launch_or_fall_back() {
 fn routing_invalid_peer_root_names_entry_in_both_modes() {
     for mode in ["audit", "enforce"] {
         let fixture = RoutingFixture::new();
-        fs::set_permissions(
-            fixture.beta.join("local/state"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .expect("peer root becomes unsafe");
+        publish_directory(&fixture.beta.join("local/state"));
         let capture = format!("invalid-peer-{mode}");
         let output = run(
             fixture.command(mode, "loop", &capture),
@@ -3098,14 +3565,14 @@ fn rotated_session_denies_with_caller_identity_failure() {
 fn routing_estate_and_loop_locks_are_independent() {
     let fixture = RoutingFixture::new();
     let lock = fixture.estate.join("local/state/estate-escalations.lock");
-    fs::write(&lock, format!("{}\n", std::process::id())).expect("held estate lock");
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("private lock");
     let mut command = fixture.command("enforce", "loop", "independent-lock");
     command.env("PERMISSION_TRIAGE_HOOK_CEILING_MS", "25");
-    let output = run(
-        command,
-        &fixture.input(&fixture.estate, "estate-sid", false),
-    );
+    let output = while_locked(&lock, || {
+        run(
+            command,
+            &fixture.input(&fixture.estate, "estate-sid", false),
+        )
+    });
     assert_reason_prefix(&output, "allow", "safe:");
     assert!(lock.exists());
     assert_eq!(routed_records(&fixture.estate, "loop").len(), 1);
@@ -3115,11 +3582,12 @@ fn routing_estate_and_loop_locks_are_independent() {
     );
     fs::remove_file(lock).expect("release estate lock");
     let lock = fixture.estate.join("local/state/escalations.lock");
-    fs::write(&lock, format!("{}\n", std::process::id())).expect("held loop lock");
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("private loop lock");
+
     let mut command = fixture.command("enforce", "estate", "independent-estate-lock");
     command.env("PERMISSION_TRIAGE_HOOK_CEILING_MS", "25");
-    let output = run(command, &fixture.input(&fixture.estate, "estate-sid", true));
+    let output = while_locked(&lock, || {
+        run(command, &fixture.input(&fixture.estate, "estate-sid", true))
+    });
     assert_reason_prefix(&output, "allow", "safe:");
     assert!(lock.exists());
     assert_eq!(routed_records(&fixture.estate, "loop").len(), 1);
@@ -3151,16 +3619,16 @@ fn invalidate_routing_root(fixture: &RoutingFixture, shape: &str) {
         ),
         "symlink" => {
             fs::remove_dir(&root).expect("remove root");
-            symlink(fixture.beta.join("local/state"), &root).expect("symlink root");
+            link(&fixture.beta.join("local/state"), &root);
             original
         }
         "ancestor-symlink" => {
             let alias = fixture.alpha.join("local/alias");
-            symlink(fixture.beta.join("local"), &alias).expect("symlink ancestor");
+            link(&fixture.beta.join("local"), &alias);
             original.replace(root_text, &alias.join("state").to_string_lossy())
         }
         "public" => {
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("unsafe mode");
+            publish_directory(&root);
             original
         }
         "outside" => original.replace(
@@ -3187,13 +3655,11 @@ fn invalidate_routing_root(fixture: &RoutingFixture, shape: &str) {
         "overlap" => {
             let nested = root.join("nested");
             let nested_root = nested.join("local/state");
-            fs::create_dir_all(&nested_root).expect("nested root");
-            fs::set_permissions(&nested_root, fs::Permissions::from_mode(0o700))
-                .expect("private nested root");
+            private_directory(&nested_root);
             fs::write(
                 fixture.registry.join("beta.env"),
                 format!(
-                    "LOOP_NAME=beta\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+                    "LOOP_NAME=beta\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
                     nested.display(),
                     nested_root.display()
                 ),
@@ -3224,19 +3690,15 @@ fn write_overlapping_routing_entry(fixture: &RoutingFixture, case: &str) {
         fixture.alpha.clone()
     };
     let root = selected.join("local/second-state");
-    fs::create_dir_all(&root).expect("second private tree");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("second private root");
-    let entry = fixture.registry.join("second.env");
-    fs::write(
-        &entry,
-        format!(
-            "LOOP_NAME=second\nLOOP_SID=second-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n",
+    private_directory(&root);
+    private_file(
+        &fixture.registry.join("second.env"),
+        &format!(
+            "LOOP_NAME=second\nLOOP_SID=second-sid\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
             selected.display(),
             root.display()
         ),
-    )
-    .expect("second entry");
-    fs::set_permissions(entry, fs::Permissions::from_mode(0o600)).expect("second private entry");
+    );
 }
 
 fn routing_identity_expectation(fixture: &RoutingFixture, case: &str) -> RoutingIdentity {
@@ -3322,5 +3784,89 @@ fn routing_escalation_uses_stable_journal_label() {
         let records = routed_records(root, scope);
         assert_eq!(records.len(), 1);
         assert!(reason.contains(records[0]["event_id"].as_str().expect("event identity")));
+    }
+}
+
+/// ´test:integration:windows-hook-compares-the-row-with-the-owners-ledger´
+#[cfg(windows)]
+#[test]
+fn windows_hook_compares_the_row_with_the_owners_ledger() {
+    let directory = FixtureDirectory::new();
+    let checkout = loop_checkout(&directory, "orchestration");
+    let config = directory.allocation_home().join(".config/loops");
+    private_directory(&config);
+    let ledger = config.join("allocations.toml");
+    let source = "[orchestration]\nworkers = ['one', 'two']\n";
+    private_file(&ledger, source);
+    let entry = loop_entry("orchestration", "session-main", &checkout);
+    let registry = write_registry(&directory, &[("orchestration.env", &entry)]);
+    let row = registry.join("orchestration.env");
+    let input = role_request("session-main", &checkout, None, None);
+    let refuses = |name: &str, refusal: &str| {
+        let (output, prompt) = role_prompt(&directory, name, &registry, &input);
+        assert_reason_prefix(&output, "deny", "infrastructure-failure:");
+        assert!(reason_text(&output).contains(refusal), "{output:?}");
+        assert_eq!(prompt, [] as [u8; 0]);
+    };
+    refuses("row-without-workers", "allocation snapshot stale");
+
+    let digest = permission_triage::rubric::sha256_digest(source.as_bytes());
+    let plain = fs::read_to_string(&row).expect("row");
+    private_file(
+        &row,
+        &format!(
+            "{plain}LOOP_WORKERS=one,two\nLOOP_ALLOCATIONS_SHA256={digest}\nLOOP_ALLOCATIONS_COPIED_AT=2026-01-01T00:00:00.000000000Z\n"
+        ),
+    );
+    let (output, prompt) = role_prompt(&directory, "row-as-the-ledger", &registry, &input);
+    assert_reason_prefix(&output, "allow", "safe:");
+    assert_prompt_contains(&prompt, "role=orchestrator loop=orchestration", "ledger");
+
+    private_file(&ledger, "[orchestration]\nworkers = ['one']\n");
+    refuses("changed-ledger", "allocation snapshot stale");
+    fs::remove_file(ledger).expect("ledger");
+    refuses("absent-ledger", "allocation snapshot ledger unavailable");
+}
+
+/// ´test:integration:windows-hook-takes-a-readable-registry-only-with-its-estate-loop´
+#[cfg(windows)]
+#[test]
+fn windows_hook_takes_a_readable_registry_only_with_its_estate_loop() {
+    let directory = FixtureDirectory::new();
+    let checkout = loop_checkout(&directory, "estate");
+    let root = checkout.join("local/state");
+    private_directory(&root);
+    // A plain directory and row inherit a rule that lets the host's administrators read them.
+    let registry = directory.path().join("estate-registry");
+    fs::create_dir(&registry).expect("estate registry");
+    fs::write(
+        registry.join("estate.env"),
+        format!(
+            "{}LOOP_STATE_ROOT={}\n{BOUNDARY_ROW}",
+            loop_entry("estate", "estate-session", &checkout),
+            root.display()
+        ),
+    )
+    .expect("estate row");
+    let input = role_request("estate-session", &checkout, None, None);
+    for (name, declared) in [
+        ("declared", Some("estate")),
+        ("other", Some("other")),
+        ("undeclared", None),
+    ] {
+        let capture = directory.path().join(name);
+        let mut command = hook_command(&capture, "safe");
+        command.env("PERMISSION_TRIAGE_LOOP_REGISTRY", &registry);
+        if let Some(declared) = declared {
+            command.env("PERMISSION_TRIAGE_ESTATE_LOOP", declared);
+        }
+        let output = run(command, &input);
+        let accepted = declared == Some("estate");
+        if accepted {
+            assert_envelope(&output, "allow", "safe: fixture reason");
+        } else {
+            assert_reason_prefix(&output, "deny", "infrastructure-failure: caller identity");
+        }
+        assert_eq!(capture_file(&capture, ".argv").exists(), accepted, "{name}");
     }
 }

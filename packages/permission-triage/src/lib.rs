@@ -2,27 +2,21 @@
 
 pub mod command_checks;
 pub mod evidence;
-#[cfg(target_os = "linux")]
 pub mod hook;
-#[cfg(target_os = "linux")]
 pub mod hook_entry;
-#[cfg(target_os = "linux")]
 pub mod journal;
-#[cfg(target_os = "linux")]
 pub mod model;
+#[cfg(target_os = "linux")]
 mod proc;
 pub mod request;
 pub mod requests;
-#[cfg(target_os = "linux")]
 pub mod review;
-#[cfg(target_os = "linux")]
 pub mod role;
-#[cfg(unix)]
 pub mod rubric;
 #[cfg(target_os = "linux")]
 pub mod topology;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 compile_error!("owner rubric loading requires a no-follow open with a known symlink error");
 
 // Role checks also depend on anchored descriptor paths and atomic registry replacement.
@@ -34,7 +28,16 @@ pub use command_checks::{
     classify, matching_read_only_entry,
 };
 pub use request::{BashInput, DecodeResult, PermissionRequest, decode_request};
+pub use role::{
+    CallerRole, Registry, RegistryEntry, RegistryError, ResolvedLoop, load_registry,
+    parse_registry, resolve_role,
+};
+pub use rubric::{Prompt, RubricError, Rubrics, load_rubrics};
 #[cfg(target_os = "linux")]
+pub use topology::{
+    MAX_TOPOLOGY_CEILING_MS, ProbeReport, ProbeStatus, SUPPORTED_HARNESS_VERSION, TOPOLOGY_COMMAND,
+    TOPOLOGY_INSTRUCTION, TopologyError, run_topology_probe,
+};
 pub use {
     hook::{
         EscalationRecord, EscalationSink, HookInputError, HookOutcome, HookResponse,
@@ -52,16 +55,11 @@ pub use {
         COMMAND_CREDENTIAL_WARNING, Review, ReviewError, ReviewEscalation, ReviewGroup,
         load_review, review_from_bytes,
     },
-    role::{
-        CallerRole, Registry, RegistryEntry, RegistryError, ResolvedLoop, load_registry,
-        parse_registry, resolve_role,
-    },
-    rubric::{Prompt, RubricError, Rubrics, load_rubrics},
-    topology::{
-        MAX_TOPOLOGY_CEILING_MS, ProbeReport, ProbeStatus, SUPPORTED_HARNESS_VERSION,
-        TOPOLOGY_COMMAND, TOPOLOGY_INSTRUCTION, TopologyError, run_topology_probe,
-    },
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/request.rs"]
+mod request_tests;

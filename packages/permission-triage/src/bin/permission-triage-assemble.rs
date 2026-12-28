@@ -1,39 +1,135 @@
 #![deny(clippy::indexing_slicing)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg, RenameFlags, renameat2};
 
 use loop_home::allocations::{Allocations, allocations_path};
 use permission_triage::Mode;
 use permission_triage::evidence::{AuditEvidence, EvidenceContext};
-use permission_triage::role::{
-    Registry, SubordinateMapping, effective_uid, load_registry_with_estate_uid,
-};
+use permission_triage::role::Registry;
+#[cfg(windows)]
+use permission_triage::role::{ESTATE_LOOP_VARIABLE, HostRefusal};
+#[cfg(unix)]
+use permission_triage::role::{SubordinateMapping, effective_uid, load_registry_with_estate_uid};
 use permission_triage::rubric::{
     load_rubrics_from_paths, refused_worker_rubric_roots, sha256_digest,
 };
+#[cfg(unix)]
+use permission_triage::{RegistryEntry, RegistryError};
 use serde_json::{Map, Value, json};
+
+#[cfg(windows)]
+#[path = "../entry/assemble/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    EstateValue, PlannedGeneration, StagedOutputs, StagedSnapshot, WORKERS_FIELD,
+    absolute_normal_path, beneath, has_workers, inspect_classifier_binary, load_declared_registry,
+    lock_allocation_source, lock_configuration_source, lock_registry_parent, plan_generation,
+    publish_staged_outputs, publish_staged_snapshot, registry_failure, same_ledger, same_path,
+    settings_for_adapter, stage_outputs, stage_snapshot, user_root, validate_dedicated_output,
+    view_ledger, write_worker_verdict,
+};
 
 const USAGE: &str = "usage: permission-triage-assemble --verdict FILE --repo DIR --instance FILE --out DIR [--audit-evidence FILE] [--check]";
 const WORKER_CHECK_USAGE: &str =
     "usage: permission-triage-assemble --worker-rubric-check --instance FILE --loop NAME";
+#[cfg(unix)]
 const SETTINGS_FRAGMENT: &str = include_str!("../../deploy/settings-fragment.json");
 const MAX_HOOK_CEILING_MS: u64 = 60_000;
 const MAX_MODEL_DEADLINE_MS: u64 = 55_000;
 static NEXT_REGISTRY_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Start of the registry line that lists a loop's workers.
+#[cfg(unix)]
+const WORKERS_FIELD: &str = "LOOP_WORKER_UIDS=";
+/// The declaration that admits an estate registry: the uid of its owner.
+#[cfg(unix)]
+type EstateValue = u32;
+/// What tells one state of the allocation ledger from another.
+#[cfg(unix)]
+type LedgerView = fs::Metadata;
 
-fn main() -> ExitCode {
+/// The owner's home directory.
+#[cfg(unix)]
+fn user_root(purpose: &str) -> Result<PathBuf, CommandError> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| infrastructure(format!("HOME is required for {purpose}")))
+}
+
+/// Load a registry with the instance's estate declaration, an owner uid.
+#[cfg(unix)]
+fn load_declared_registry(
+    path: &Path,
+    estate: Option<&EstateValue>,
+) -> Result<Option<Registry>, RegistryError> {
+    load_registry_with_estate_uid(
+        Some(path.as_os_str().to_os_string()),
+        estate.map(|uid| uid.to_string().into()),
+    )
+}
+
+/// Report a refused registry.
+#[cfg(unix)]
+fn registry_failure(context: &str, error: &RegistryError) -> CommandError {
+    infrastructure(format!("{context}: {error}"))
+}
+
+/// Whether the row grants the loop workers, by a uid block.
+#[cfg(unix)]
+const fn has_workers(entry: &RegistryEntry) -> bool {
+    entry.worker_uids().is_some()
+}
+
+#[cfg(unix)]
+fn view_ledger(path: &Path) -> io::Result<LedgerView> {
+    fs::metadata(path)
+}
+
+/// Compare device, inode, length and modification time.
+#[cfg(unix)]
+fn same_ledger(before: &LedgerView, after: &LedgerView) -> bool {
+    (
+        before.dev(),
+        before.ino(),
+        before.len(),
+        before.modified().ok(),
+    ) == (after.dev(), after.ino(), after.len(), after.modified().ok())
+}
+
+/// Whether `path` is `root` or lies below it. Names compare by their bytes.
+#[cfg(unix)]
+fn beneath(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether two paths have the same components.
+#[cfg(unix)]
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+}
+
+pub fn main() -> ExitCode {
     superloop_machine_output::version_or_exit(
         "permission-triage-assemble",
         env!("CARGO_PKG_VERSION"),
@@ -55,6 +151,11 @@ fn main() -> ExitCode {
                 write_stderr(&format!("worker-rubric: {reason}"));
                 ExitCode::from(2)
             }
+            #[cfg(windows)]
+            Err(CommandError::Unsupported(reason)) => {
+                write_stderr(&reason);
+                ExitCode::from(2)
+            }
         };
     }
     match run(&arguments) {
@@ -70,6 +171,11 @@ fn main() -> ExitCode {
         Err(CommandError::Infrastructure(reason)) => {
             write_stderr(&format!("infrastructure: {reason}"));
             ExitCode::from(1)
+        }
+        #[cfg(windows)]
+        Err(CommandError::Unsupported(reason)) => {
+            write_stderr(&reason);
+            ExitCode::from(2)
         }
     }
 }
@@ -87,17 +193,12 @@ fn run_worker_rubric_check(arguments: &[OsString]) -> Result<bool, CommandError>
     let registry_path = values
         .loop_registry
         .ok_or_else(|| infrastructure("loop registry is required for worker rubric check"))?;
-    let registry = load_registry_with_estate_uid(
-        Some(registry_path.into_os_string()),
-        values.estate_uid.map(|uid| uid.to_string().into()),
-    )
-    .map_err(|error| infrastructure(format!("loop registry inspection failed: {error}")))?
-    .ok_or_else(|| infrastructure("loop registry is required for worker rubric check"))?;
+    let registry = load_declared_registry(&registry_path, values.estate.as_ref())
+        .map_err(|error| registry_failure("loop registry inspection failed", &error))?
+        .ok_or_else(|| infrastructure("loop registry is required for worker rubric check"))?;
     registry
         .validate_deployment_structure(None)
-        .map_err(|error| {
-            infrastructure(format!("loop registry root deployment failed: {error}"))
-        })?;
+        .map_err(|error| registry_failure("loop registry root deployment failed", &error))?;
     registry
         .validate_rubric_layout(values.owner_rubric.as_deref())
         .map_err(|error| {
@@ -108,6 +209,8 @@ fn run_worker_rubric_check(arguments: &[OsString]) -> Result<bool, CommandError>
         .iter()
         .find(|entry| OsStr::new(entry.name()) == loop_name)
         .ok_or_else(|| infrastructure("requested loop is not registered"))?;
+    #[cfg(windows)]
+    windows::require_open_home(entry)?;
     let orchestrator_path = entry.orchestrator_rubric().ok_or_else(|| {
         infrastructure(format!(
             "{} has no registered orchestrator rubric",
@@ -189,6 +292,7 @@ fn worker_verdict_bytes(
     Ok(document.into_bytes())
 }
 
+#[cfg(unix)]
 fn write_worker_verdict(runs: &Path, bytes: &[u8]) -> Result<(), CommandError> {
     if !fs::symlink_metadata(runs)
         .map_err(|error| infrastructure(format!("worker run tree inspection failed: {error}")))?
@@ -252,14 +356,17 @@ fn run(arguments: &[OsString]) -> Result<(), CommandError> {
     validate_output_separation(&parsed.out, &parsed, &instance, None)?;
     let assembly_lock = lock_registry_parent(registry_path)?;
     let snapshot = plan_allocation_snapshot(&instance)?;
-    let staged = snapshot.as_ref().map(stage_snapshot).transpose()?;
-    let mut proposed_instance = instance.clone();
-    if let Some(staged) = &staged {
-        proposed_instance.loop_registry = Some(staged.path.clone());
-    }
-    let inventory =
-        inspect_registry_inventory(&proposed_instance, &parsed.repo).map_err(readiness_error)?;
+    #[cfg(unix)]
+    let proposed = snapshot.as_ref().map(stage_snapshot).transpose()?;
+    // The planned rows stay in memory, so a check or a refusal leaves no generation behind.
+    #[cfg(windows)]
+    let proposed = snapshot.as_ref().map(plan_generation).transpose()?;
+    let inventory = inspect_proposed_inventory(proposed.as_ref(), &instance, &parsed.repo)
+        .map_err(readiness_error)?;
     validate_output_separation(&parsed.out, &parsed, &instance, Some(&inventory.registry))?;
+    // Every check that needs no measured harness has passed. Nothing is published before this one.
+    #[cfg(windows)]
+    windows::require_measured_topology()?;
     let version = permission_triage_version()?;
     let verdict_digest = sha256_digest(&verdict_bytes);
     let rendered_instance = audit_instance(&instance_bytes)?;
@@ -314,6 +421,10 @@ fn run(arguments: &[OsString]) -> Result<(), CommandError> {
         // Validate the planned generation before discarding its scratch directory.
         return Ok(());
     }
+    #[cfg(unix)]
+    let staged = proposed;
+    #[cfg(windows)]
+    let staged = proposed.as_ref().map(stage_snapshot).transpose()?;
     let mut outputs = stage_outputs(&parsed.out, &settings, &record, &rendered_instance, &marker)?;
     // The registry-parent lock precedes the configuration-root and ledger locks; prepare takes
     // the configuration-root lock first and never takes the registry-parent lock.
@@ -367,6 +478,7 @@ fn read_audit_evidence(
     .transpose()
 }
 
+#[cfg(unix)]
 fn lock_registry_parent(path: &Path) -> Result<Flock<File>, CommandError> {
     let parent = path
         .parent()
@@ -380,23 +492,24 @@ fn lock_registry_parent(path: &Path) -> Result<Flock<File>, CommandError> {
         .map_err(|(_directory, error)| infrastructure(format!("assembly-busy: {error}")))
 }
 
+#[cfg(unix)]
 fn lock_configuration_source(
     registry_parent_lock: &Flock<File>,
 ) -> Result<Option<Flock<File>>, CommandError> {
-    let home = env::var_os("HOME")
-        .ok_or_else(|| infrastructure("HOME is required for allocation publication"))?;
     lock_configuration_path(
-        &Path::new(&home).join(".config/loops"),
+        &user_root("allocation publication")?.join(".config/loops"),
         Some(registry_parent_lock),
     )
 }
 
+#[cfg(unix)]
 fn owner_only_configuration_root(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_dir()
         && metadata.uid() == nix::unistd::Uid::effective().as_raw()
         && metadata.mode() & 0o7777 == 0o700
 }
 
+#[cfg(unix)]
 fn lock_configuration_path(
     path: &Path,
     registry_parent_lock: Option<&Flock<File>>,
@@ -453,12 +566,14 @@ struct SnapshotPlan {
     copied_at: String,
 }
 
+#[cfg(unix)]
 struct StagedSnapshot {
     path: PathBuf,
     directory: PathBuf,
     published: bool,
 }
 
+#[cfg(unix)]
 impl Drop for StagedSnapshot {
     fn drop(&mut self) {
         if !self.published {
@@ -474,22 +589,13 @@ fn plan_allocation_snapshot(
         .loop_registry
         .as_deref()
         .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
-    let registry = load_registry_with_estate_uid(
-        Some(directory.as_os_str().to_os_string()),
-        instance.estate_uid.map(|uid| uid.to_string().into()),
-    )
-    .map_err(|error| infrastructure(format!("loop registry inspection failed: {error}")))?
-    .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
-    let home = env::var_os("HOME")
-        .ok_or_else(|| infrastructure("HOME is required for allocation publication"))?;
-    let ledger_path = allocations_path(Path::new(&home));
+    let registry = load_declared_registry(directory, instance.estate.as_ref())
+        .map_err(|error| registry_failure("loop registry inspection failed", &error))?
+        .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
+    let ledger_path = allocations_path(&user_root("allocation publication")?);
     match fs::symlink_metadata(&ledger_path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if registry
-                .entries()
-                .iter()
-                .any(|entry| entry.worker_uids().is_some())
-            {
+            if registry.entries().iter().any(has_workers) {
                 return Err(infrastructure("allocation snapshot has no ledger"));
             }
             return Ok(None);
@@ -501,19 +607,13 @@ fn plan_allocation_snapshot(
         }
         Ok(_metadata) => {}
     }
-    let before = fs::metadata(&ledger_path)
+    let before = view_ledger(&ledger_path)
         .map_err(|error| infrastructure(format!("allocation ledger metadata failed: {error}")))?;
     let (allocations, source) = Allocations::read_with_source(&ledger_path)
         .map_err(|error| infrastructure(format!("allocation ledger inspection failed: {error}")))?;
-    let after = fs::metadata(&ledger_path)
+    let after = view_ledger(&ledger_path)
         .map_err(|error| infrastructure(format!("allocation ledger metadata failed: {error}")))?;
-    if (
-        before.dev(),
-        before.ino(),
-        before.len(),
-        before.modified().ok(),
-    ) != (after.dev(), after.ino(), after.len(), after.modified().ok())
-    {
+    if !same_ledger(&before, &after) {
         return Err(infrastructure("allocation ledger changed during assembly"));
     }
     let modified = timestamp_at(after.modified().map_err(|error| {
@@ -523,8 +623,13 @@ fn plan_allocation_snapshot(
     })?)?;
     let digest = sha256_digest(source.as_bytes());
     let copied_at = timestamp()?;
+    // The live rows lie in the generation that the registry's pointer names.
+    #[cfg(windows)]
+    let rows_directory = &windows::rows_directory(directory)?;
+    #[cfg(unix)]
+    let rows_directory = directory;
     let rows = planned_allocation_rows(
-        directory,
+        rows_directory,
         &registry,
         &allocations,
         &digest,
@@ -557,6 +662,9 @@ fn planned_allocation_rows(
             ))
         })?;
         let expected = allocations.get(entry.name());
+        #[cfg(windows)]
+        let differs = windows::workers_differ(entry, expected);
+        #[cfg(unix)]
         let differs = entry
             .worker_uids()
             .map(|block| (block.base(), block.count()))
@@ -565,7 +673,7 @@ fn planned_allocation_rows(
             && entry
                 .allocation_copied_at()
                 .is_some_and(|copied| copied.len() == modified.len() && modified > copied);
-        if differs && entry.worker_uids().is_some() && !ledger_newer {
+        if differs && has_workers(entry) && !ledger_newer {
             return Err(infrastructure(format!(
                 "allocation row disagrees with ledger for {}",
                 entry.name()
@@ -573,7 +681,7 @@ fn planned_allocation_rows(
         }
         let mut updated = String::new();
         for line in original.lines().filter(|line| {
-            !line.starts_with("LOOP_WORKER_UIDS=")
+            !line.starts_with(WORKERS_FIELD)
                 && !line.starts_with("LOOP_ALLOCATIONS_SHA256=")
                 && !line.starts_with("LOOP_ALLOCATIONS_COPIED_AT=")
         }) {
@@ -581,7 +689,11 @@ fn planned_allocation_rows(
                 .map_err(|_error| infrastructure("allocation row formatting failed"))?;
         }
         if let Some(block) = expected {
-            writeln!(updated, "LOOP_WORKER_UIDS={}:{}", block.base, block.count)
+            #[cfg(windows)]
+            let workers = windows::worker_list(block);
+            #[cfg(unix)]
+            let workers = format!("{}:{}", block.base, block.count);
+            writeln!(updated, "{WORKERS_FIELD}{workers}")
                 .map_err(|_error| infrastructure("allocation row formatting failed"))?;
         }
         writeln!(updated, "LOOP_ALLOCATIONS_SHA256={digest}")
@@ -601,18 +713,16 @@ fn planned_allocation_rows(
 }
 
 fn recheck_allocation_source(planned: Option<&SnapshotPlan>) -> Result<(), CommandError> {
-    let home = env::var_os("HOME")
-        .ok_or_else(|| infrastructure("HOME is required for allocation publication"))?;
-    let path = allocations_path(Path::new(&home));
+    let path = allocations_path(&user_root("allocation publication")?);
     recheck_allocation_path(&path, planned.map(|plan| plan.ledger_digest.as_str()))
 }
 
+#[cfg(unix)]
 fn lock_allocation_source() -> Result<Option<Flock<File>>, CommandError> {
-    let home = env::var_os("HOME")
-        .ok_or_else(|| infrastructure("HOME is required for allocation publication"))?;
-    lock_allocation_path(&allocations_path(Path::new(&home)))
+    lock_allocation_path(&allocations_path(&user_root("allocation publication")?))
 }
 
+#[cfg(unix)]
 fn lock_allocation_path(path: &Path) -> Result<Option<Flock<File>>, CommandError> {
     let file = match OpenOptions::new()
         .read(true)
@@ -665,6 +775,7 @@ fn recheck_allocation_path(path: &Path, expected: Option<&str>) -> Result<(), Co
     Ok(())
 }
 
+#[cfg(unix)]
 fn stage_snapshot(plan: &SnapshotPlan) -> Result<StagedSnapshot, CommandError> {
     let parent = plan
         .directory
@@ -733,6 +844,7 @@ fn stage_snapshot(plan: &SnapshotPlan) -> Result<StagedSnapshot, CommandError> {
     Ok(staged)
 }
 
+#[cfg(unix)]
 fn publish_staged_snapshot(staged: &mut StagedSnapshot) -> Result<Vec<PathBuf>, CommandError> {
     let parent = staged
         .directory
@@ -786,6 +898,7 @@ fn publish_staged_snapshot(staged: &mut StagedSnapshot) -> Result<Vec<PathBuf>, 
     Ok(older)
 }
 
+#[cfg(unix)]
 fn write_private_row(
     directory: &Path,
     target: &Path,
@@ -830,24 +943,61 @@ fn write_private_row(
     result.map_err(|error| infrastructure(format!("allocation row publication failed: {error}")))
 }
 
+/// Inspect the staged registry, or the configured one when no allocation is copied.
+#[cfg(unix)]
+fn inspect_proposed_inventory(
+    proposed: Option<&StagedSnapshot>,
+    instance: &ValidatedInstance,
+    repo: &Path,
+) -> Result<RegistryInventory, CommandError> {
+    let mut proposed_instance = instance.clone();
+    if let Some(staged) = proposed {
+        proposed_instance.loop_registry = Some(staged.path.clone());
+    }
+    inspect_registry_inventory(&proposed_instance, repo)
+}
+
+/// Inspect the planned rows at the configured registry's place, or the configured registry when no
+/// allocation is copied.
+#[cfg(windows)]
+fn inspect_proposed_inventory(
+    proposed: Option<&PlannedGeneration>,
+    instance: &ValidatedInstance,
+    repo: &Path,
+) -> Result<RegistryInventory, CommandError> {
+    match proposed {
+        Some(planned) => {
+            inspect_loaded_registry(planned.registry()?, &planned.directory, instance, repo)
+        }
+        None => inspect_registry_inventory(instance, repo),
+    }
+}
+
 fn inspect_registry_inventory(
     instance: &ValidatedInstance,
     repo: &Path,
 ) -> Result<RegistryInventory, CommandError> {
     let path = instance
         .loop_registry
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
-    let registry = load_registry_with_estate_uid(
-        Some(path.clone().into_os_string()),
-        instance.estate_uid.map(|uid| uid.to_string().into()),
-    )
-    .map_err(|error| infrastructure(format!("loop registry inspection failed: {error}")))?
-    .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
-    registry.validate_deployment().map_err(|error| {
-        infrastructure(format!("loop registry root deployment failed: {error}"))
-    })?;
-    let mut authorization_sources = vec![path.as_path()];
+    let registry = load_declared_registry(path, instance.estate.as_ref())
+        .map_err(|error| registry_failure("loop registry inspection failed", &error))?
+        .ok_or_else(|| infrastructure("loop registry is required for assembly"))?;
+    inspect_loaded_registry(registry, path, instance, repo)
+}
+
+/// Judge a loaded registry whose directory is `path`.
+fn inspect_loaded_registry(
+    registry: Registry,
+    path: &Path,
+    instance: &ValidatedInstance,
+    repo: &Path,
+) -> Result<RegistryInventory, CommandError> {
+    registry
+        .validate_deployment()
+        .map_err(|error| registry_failure("loop registry root deployment failed", &error))?;
+    let mut authorization_sources = vec![path];
     if let Some(owner) = instance.owner_rubric.as_deref() {
         authorization_sources.push(owner);
     }
@@ -861,11 +1011,9 @@ fn inspect_registry_inventory(
         .map_err(|error| {
             infrastructure(format!("loop registry rubric deployment failed: {error}"))
         })?;
-    if registry
-        .entries()
-        .iter()
-        .any(|entry| entry.worker_uids().is_some())
-    {
+    // Windows derives a worker's marker from names, so no mapping limits it.
+    #[cfg(unix)]
+    if registry.entries().iter().any(has_workers) {
         let mapping = SubordinateMapping::read_system(effective_uid().map_err(|error| {
             infrastructure(format!("deployment uid inspection failed: {error}"))
         })?)
@@ -882,7 +1030,10 @@ fn inspect_registry_inventory(
         .entries()
         .iter()
         .filter(|entry| {
-            entry.checkout() == repo && entry.state_root() == Some(instance.state_root.as_path())
+            same_path(entry.checkout(), repo)
+                && entry
+                    .state_root()
+                    .is_some_and(|root| same_path(root, &instance.state_root))
         })
         .count()
         != 1
@@ -908,15 +1059,15 @@ fn inspect_registry_inventory(
             infrastructure(format!("domain rubric is missing for {}", entry.name()))
         })?;
         domains.insert(entry.name().to_owned(), domain.digest().to_owned());
-        if entry.worker_uids().is_some() {
+        if has_workers(entry) {
             let verdict = inspect_worker_verdict(entry, domain.digest())?;
             worker_verdicts.insert(entry.name().to_owned(), verdict);
         }
-        if instance.owner_rubric.as_deref().is_some_and(|owner| {
-            entry
-                .state_root()
-                .is_some_and(|root| owner.starts_with(root))
-        }) {
+        if instance
+            .owner_rubric
+            .as_deref()
+            .is_some_and(|owner| entry.state_root().is_some_and(|root| beneath(owner, root)))
+        {
             return Err(infrastructure(
                 "state root contains the configured owner rubric",
             ));
@@ -1157,6 +1308,8 @@ fn parse_verdict(bytes: &[u8]) -> Result<Verdict, CommandError> {
             "topology verdict test roster is not deployable; full roster required",
         ));
     }
+    // The rows describe Linux harness trials: `require_measured_topology` stands in on Windows.
+    #[cfg(unix)]
     validate_topology_rows(&value)?;
     let bypass_bytes = serde_json::to_vec(&object.get("bypass")).map_err(|error| {
         infrastructure(format!("bypass evidence serialization failed: {error}"))
@@ -1176,6 +1329,8 @@ fn harness_identity(object: &Map<String, Value>) -> Result<(String, String), Com
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| infrastructure("topology verdict harness_version is missing"))?;
+    // Windows has no pinned version: `require_measured_topology` refuses every verdict there.
+    #[cfg(unix)]
     if harness_version != permission_triage::topology::SUPPORTED_HARNESS_VERSION {
         return Err(infrastructure("topology verdict harness version is stale"));
     }
@@ -1219,7 +1374,7 @@ struct InstanceValues {
     model_deadline_ms: Option<u64>,
     classifier_binary: Option<PathBuf>,
     loop_registry: Option<PathBuf>,
-    estate_uid: Option<u32>,
+    estate: Option<EstateValue>,
 }
 
 fn validate_instance(bytes: &[u8], repo: &Path) -> Result<ValidatedInstance, CommandError> {
@@ -1258,7 +1413,7 @@ fn validate_instance(bytes: &[u8], repo: &Path) -> Result<ValidatedInstance, Com
         classifier_binary,
         owner_rubric: values.owner_rubric,
         loop_registry: values.loop_registry,
-        estate_uid: values.estate_uid,
+        estate: values.estate,
     })
 }
 
@@ -1275,6 +1430,8 @@ fn parse_instance_values(bytes: &[u8]) -> Result<InstanceValues, CommandError> {
             .split_once('=')
             .ok_or_else(|| infrastructure("instance file line is malformed"))?;
         if value.is_empty() || !value.bytes().all(instance_value_byte) {
+            #[cfg(windows)]
+            windows::require_representable_path(key, value)?;
             return Err(infrastructure("instance file value is malformed"));
         }
         match key {
@@ -1317,10 +1474,18 @@ fn parse_instance_values(bytes: &[u8]) -> Result<InstanceValues, CommandError> {
             "PERMISSION_TRIAGE_LOOP_REGISTRY" => {
                 set_once(&mut values.loop_registry, PathBuf::from(value), key)?;
             }
+            #[cfg(unix)]
             "PERMISSION_TRIAGE_ESTATE_UID" => {
                 let uid = instance_uid(value)?;
-                set_once(&mut values.estate_uid, uid, key)?;
+                set_once(&mut values.estate, uid, key)?;
             }
+            #[cfg(windows)]
+            "PERMISSION_TRIAGE_ESTATE_UID" => {
+                let refusal = HostRefusal::UidKey("PERMISSION_TRIAGE_ESTATE_UID");
+                return Err(CommandError::Unsupported(refusal.to_string()));
+            }
+            #[cfg(windows)]
+            ESTATE_LOOP_VARIABLE => set_once(&mut values.estate, value.to_owned(), key)?,
             _ => return Err(infrastructure("instance file contains an unknown key")),
         }
     }
@@ -1334,7 +1499,7 @@ struct ValidatedInstance {
     classifier_binary: PathBuf,
     owner_rubric: Option<PathBuf>,
     loop_registry: Option<PathBuf>,
-    estate_uid: Option<u32>,
+    estate: Option<EstateValue>,
 }
 
 const fn instance_value_byte(byte: u8) -> bool {
@@ -1345,6 +1510,7 @@ const fn instance_value_byte(byte: u8) -> bool {
         )
 }
 
+#[cfg(unix)]
 fn instance_uid(value: &str) -> Result<u32, CommandError> {
     value
         .bytes()
@@ -1413,6 +1579,7 @@ fn validate_private_path(
     Ok(())
 }
 
+#[cfg(unix)]
 fn absolute_normal_path(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -1425,6 +1592,7 @@ struct ClassifierBinary {
     digest: String,
 }
 
+#[cfg(unix)]
 fn inspect_classifier_binary(path: &Path) -> Result<ClassifierBinary, CommandError> {
     let metadata = fs::metadata(path)
         .map_err(|error| infrastructure(format!("classifier binary metadata failed: {error}")))?;
@@ -1511,6 +1679,7 @@ fn permission_adapter_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(unix)]
 fn settings_for_adapter(adapter: &Path) -> Result<Vec<u8>, CommandError> {
     let adapter = adapter
         .to_str()
@@ -1681,19 +1850,17 @@ fn validate_output_separation(
         ));
     }
     let output = resolved_path(out)?;
-    let live = env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".claude/permission-triage.env"));
+    let home = user_root("output separation")?;
     let mut protected = vec![
         parsed.instance.clone(),
         parsed.verdict.clone(),
         parsed.repo.clone(),
         instance.classifier_binary.clone(),
         instance.state_root.clone(),
-        PathBuf::from("/etc/passwd"),
-        PathBuf::from("/etc/subuid"),
-        PathBuf::from("/etc/subgid"),
+        home.join(".claude/permission-triage.env"),
     ];
+    #[cfg(unix)]
+    protected.extend(["/etc/passwd", "/etc/subuid", "/etc/subgid"].map(PathBuf::from));
     if let Some(path) = parsed.audit_evidence.as_deref() {
         protected.push(path.to_path_buf());
     }
@@ -1706,12 +1873,7 @@ fn validate_output_separation(
             protected.push(parent.to_path_buf());
         }
     }
-    if let Some(path) = live.as_deref() {
-        protected.push(path.to_path_buf());
-    }
-    let home = env::var_os("HOME")
-        .ok_or_else(|| infrastructure("HOME is required for output separation"))?;
-    let ledger = allocations_path(Path::new(&home));
+    let ledger = allocations_path(&home);
     if let Some(parent) = ledger.parent() {
         protected.push(parent.to_path_buf());
     }
@@ -1753,7 +1915,7 @@ fn validate_output_separation(
     }
     for path in protected {
         let input = resolved_path(&path)?;
-        if output.starts_with(&input) || input.starts_with(&output) {
+        if beneath(&output, &input) || beneath(&input, &output) {
             return Err(CommandError::Blocked(
                 "deployment blocked: output overlaps a protected input".to_owned(),
             ));
@@ -1762,6 +1924,7 @@ fn validate_output_separation(
     validate_dedicated_output(out)
 }
 
+#[cfg(unix)]
 fn validate_dedicated_output(out: &Path) -> Result<(), CommandError> {
     let entries = match fs::symlink_metadata(out) {
         Ok(metadata) if metadata.file_type().is_dir() => fs::read_dir(out)
@@ -1885,12 +2048,14 @@ fn civil_date(days_since_epoch: u64) -> Result<(i64, u64, u64), CommandError> {
     Ok((year, month, day))
 }
 
+#[cfg(unix)]
 struct StagedOutputs {
     path: PathBuf,
     target: PathBuf,
     published: bool,
 }
 
+#[cfg(unix)]
 impl Drop for StagedOutputs {
     fn drop(&mut self) {
         if !self.published {
@@ -1899,6 +2064,7 @@ impl Drop for StagedOutputs {
     }
 }
 
+#[cfg(unix)]
 fn stage_outputs(
     out: &Path,
     settings: &[u8],
@@ -1909,6 +2075,7 @@ fn stage_outputs(
     stage_outputs_with_hook(out, settings, record, instance, marker, &mut |_path| Ok(()))
 }
 
+#[cfg(unix)]
 fn stage_outputs_with_hook(
     out: &Path,
     settings: &[u8],
@@ -1983,6 +2150,7 @@ fn stage_outputs_with_hook(
     Ok(staged)
 }
 
+#[cfg(unix)]
 fn publish_staged_outputs(staged: &mut StagedOutputs) -> Result<(), CommandError> {
     validate_dedicated_output(&staged.target)?;
     let parent = staged
@@ -2020,6 +2188,7 @@ fn publish_staged_outputs(staged: &mut StagedOutputs) -> Result<(), CommandError
     Ok(())
 }
 
+#[cfg(unix)]
 fn write_atomic(out: &Path, name: &str, bytes: &[u8]) -> Result<(), CommandError> {
     let target = out.join(name);
     let (mut file, temporary) = loop {
@@ -2055,6 +2224,7 @@ fn write_atomic(out: &Path, name: &str, bytes: &[u8]) -> Result<(), CommandError
     result.map_err(|error| infrastructure(format!("output write failed: {error}")))
 }
 
+#[cfg(unix)]
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
@@ -2064,6 +2234,9 @@ enum CommandError {
     Usage,
     Blocked(String),
     Infrastructure(String),
+    /// A property that this host does not provide. The text starts with the refusal's name.
+    #[cfg(windows)]
+    Unsupported(String),
 }
 
 fn readiness_error(error: CommandError, checking_evidence: bool) -> CommandError {
@@ -2089,6 +2262,7 @@ fn write_stderr_to(writer: &mut impl io::Write, reason: &str) -> io::Result<()> 
     writeln!(writer, "{}", reason.escape_debug())
 }
 
+#[cfg(unix)]
 fn validate_topology_rows(verdict: &Value) -> Result<(), CommandError> {
     let expected_roster = permission_triage::topology::planned_topology_roster();
     if verdict.get("roster") != Some(&json!(expected_roster))
@@ -2178,6 +2352,7 @@ fn validate_topology_rows(verdict: &Value) -> Result<(), CommandError> {
     validate_topology_friction(verdict)
 }
 
+#[cfg(unix)]
 fn validate_topology_friction(verdict: &Value) -> Result<(), CommandError> {
     let friction = verdict
         .get("friction")
@@ -2210,6 +2385,7 @@ fn validate_topology_friction(verdict: &Value) -> Result<(), CommandError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_repetitions(
     ids: Option<&Value>,
     trials: &[Value],
@@ -2257,7 +2433,7 @@ fn validate_repetitions(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2357,7 +2533,7 @@ mod tests {
             classifier_binary: fixture.0.join("classifier"),
             owner_rubric: None,
             loop_registry: Some(registry_path),
-            estate_uid: None,
+            estate: None,
         };
         let inventory = inspect_registry_inventory(&instance, &repo).expect("inventory");
         assert_eq!(

@@ -127,6 +127,7 @@ pub fn classify(request: &PermissionRequest) -> FastLane {
 }
 
 /// Carry the caller's computed scope into the shared verdict before rendering.
+#[cfg(unix)]
 #[must_use]
 pub fn classify_scoped(request: &PermissionRequest, scope: &str) -> FastLane {
     observe(request, |request, observation| {
@@ -152,6 +153,16 @@ pub fn classify_scoped(request: &PermissionRequest, scope: &str) -> FastLane {
             return FastLane::ReadOnlyAllow { rule: entry.entry };
         }
         FastLane::ToModel
+    })
+}
+
+/// Declare that the harness on this host takes command text from a Windows shell, so a deletion is
+/// also judged by its drive and network targets. That classification carries no scope.
+#[cfg(windows)]
+#[must_use]
+pub fn classify_scoped(request: &PermissionRequest, _scope: &str) -> FastLane {
+    observe(request, |request, observation| {
+        FastLane::classify_windows_shell(request, observation)
     })
 }
 
@@ -201,6 +212,62 @@ pub(crate) fn binding_from_digests(
         context_digest: request_core::request_id(context.to_string().as_bytes())
             .try_into()
             .expect("SHA-256 text"),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use serde_json::json;
+
+    use super::{FastLane, HYGIENE_RULES, classify};
+    use crate::hook::{HookTiming, ModelStage, PermissionDecision, adapt_hook};
+    use crate::request::DecodeResult;
+    use crate::request_tests::{decode, input};
+
+    /// The hook denies a broad deletion before any classifier could be asked.
+    /// ´test:unit:windows-hook-denies-a-deletion-of-a-drive-target´
+    #[test]
+    fn windows_hook_denies_a_deletion_of_a_drive_target() {
+        let judged = |command: &str| {
+            let decoded = decode(&input("Bash", json!({ "command": command })));
+            let DecodeResult::Decoded(request) = &decoded else {
+                panic!("fixture did not decode: {command}");
+            };
+            let lane = classify(request);
+            let outcome = adapt_hook(
+                &decoded,
+                Some(&lane),
+                ModelStage::NotRun,
+                HookTiming::new(0, 0),
+            );
+            (lane, outcome.response().decision())
+        };
+        for command in [
+            "rm -rf C:/",
+            "rm -rf 'C:\\'",
+            r"rm -rf C:\Windows\System32",
+            r#"rm -rf "c:\Users""#,
+            "rm -rf /c/Users",
+            "rm -rf //host/share/build",
+            "bash -c 'rm -rf D:/data'",
+            // Bash removes the backslash, so the intended target is lost.
+            r"rm -rf build\out",
+        ] {
+            let (lane, decision) = judged(command);
+            assert!(
+                matches!(lane, FastLane::AgentError { rule, .. } if rule == HYGIENE_RULES[5].rule),
+                "{command}: {lane:?}"
+            );
+            assert_eq!(decision, PermissionDecision::Deny, "{command}");
+        }
+        // A bounded target stays with the classifier.
+        for command in [
+            "rm -rf build/generated",
+            "rm -rf C:/work/repo/build/generated",
+            r"rm -rf 'build\out'",
+        ] {
+            assert_eq!(judged(command).0, FastLane::ToModel, "{command}");
+        }
     }
 }
 

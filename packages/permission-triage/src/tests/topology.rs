@@ -39,7 +39,7 @@ fn preexisting_deny_command() -> &'static str {
         .expect("real hook specifications carry a pre-existing-deny row")
 }
 
-fn evidence<'a>(
+const fn evidence<'a>(
     events: &'a [super::super::topology::AuditEvent],
     ran: bool,
     permission_denials: &'a [Value],

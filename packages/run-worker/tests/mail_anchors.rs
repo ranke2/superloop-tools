@@ -1,4 +1,6 @@
 //! Real worker lifetime entry through the production composer and rootless Podman.
+#![cfg(unix)]
+
 use loop_home::mail::birth::Identity;
 use loop_home::{IoMode, ProcessRunner, Runner};
 use std::fs;

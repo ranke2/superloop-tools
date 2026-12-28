@@ -1,20 +1,35 @@
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use crate::model::{
-    CLASSIFICATION_SCHEMA, Classification, DEFAULT_MODEL, MAX_MODEL_DEADLINE_MS, MAX_STDOUT_BYTES,
-    ModelError, PollClock, configuration_from_test_environment, fixed_kill_programs_for_test,
-    mint_nesting_token_for_test, run_fixture_model, run_fixture_model_after_marker,
-    run_fixture_model_with_clock, run_fixture_model_with_kill_program_after_marker,
-    run_fixture_model_with_self_stat, run_model_from_test_environment, settings_arguments_for_test,
+    CLASSIFICATION_SCHEMA, Classification, DEFAULT_MODEL, MAX_STDOUT_BYTES, ModelError,
 };
+#[cfg(unix)]
+use crate::model::{
+    MAX_MODEL_DEADLINE_MS, PollClock, configuration_from_test_environment,
+    fixed_kill_programs_for_test, mint_nesting_token_for_test, run_fixture_model,
+    run_fixture_model_after_marker, run_fixture_model_with_clock,
+    run_fixture_model_with_kill_program_after_marker, run_fixture_model_with_self_stat,
+    run_model_from_test_environment, settings_arguments_for_test,
+};
+#[cfg(windows)]
+use crate::role::Fixture;
 use crate::rubric::{
     GENERAL_RUBRIC, GENERAL_RUBRIC_DIGEST, MAX_OWNER_RUBRIC_BYTES, Prompt, RubricError,
     SYSTEM_INSTRUCTION, load_rubrics_from_path, load_rubrics_from_paths,
@@ -35,21 +50,25 @@ const COMPLETING_RUN_DEADLINE: Duration = Duration::from_secs(120);
 ///
 /// Waiting costs nothing when the event arrives, so the window is sized for the slowest machine the
 /// suite runs on rather than the fastest, and only a genuine absence pays it.
+#[cfg(unix)]
 const FIXTURE_EVENT_WAIT: Duration = Duration::from_secs(120);
 
 /// Poll interval inside those waits.
+#[cfg(unix)]
 const FIXTURE_EVENT_POLL: Duration = Duration::from_millis(2);
 
 /// Cap on an interrupting deadline.
 ///
 /// The interrupted fixtures stage 300-second hangs. Four seconds stays clear of their natural
 /// exit, while the enclosing 120-second run guard catches a missing kill.
+#[cfg(unix)]
 const INTERRUPTING_DEADLINE_CAP: Duration = Duration::from_secs(4);
 
 /// Cap on observing completion before the poll-clock seam reports expiry.
 ///
 /// The original settle bound remains, but the seam now waits for the child and both I/O helpers
 /// instead of sampling their state after a sleep. This stays inside the completing-run hang bound.
+#[cfg(unix)]
 const POLL_SETTLE_CAP: Duration = Duration::from_secs(5);
 
 /// Number of load samples; the maximum of them stands.
@@ -57,6 +76,7 @@ const POLL_SETTLE_CAP: Duration = Duration::from_secs(5);
 /// One sample is a coin toss on a loaded machine, where a single descheduled run reads the same as
 /// a slow machine. Three runs taken in sequence let the maximum stand for the worst moment the
 /// bounds built on it are about to meet.
+#[cfg(unix)]
 const LOAD_SAMPLE_COUNT: usize = 3;
 
 /// Largest of three timed fixture-model runs, in milliseconds.
@@ -69,6 +89,7 @@ const LOAD_SAMPLE_COUNT: usize = 3;
 /// The sampler lives beside the fixtures it runs rather than in the test module root, because the
 /// root is also where the fast-lane guard asserts that no filesystem, environment or process path
 /// appears in it; a sampler there would be the very marker that guard forbids.
+#[cfg(unix)]
 fn measured_fixture_run_ms() -> u64 {
     static MEASURED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MEASURED.get_or_init(|| {
@@ -115,6 +136,7 @@ fn measured_fixture_run_ms() -> u64 {
 /// timeout the assertion is about.
 ///
 /// Every caller measures fixture launch before using this interrupting deadline.
+#[cfg(unix)]
 fn interrupting_deadline(floor: Duration) -> Duration {
     super::load_scaled_bound(
         floor,
@@ -125,13 +147,18 @@ fn interrupting_deadline(floor: Duration) -> Duration {
 }
 
 /// Millisecond value a deadline is reported with when it fires.
+#[cfg(unix)]
 fn reported_deadline_ms(deadline: Duration) -> u64 {
     u64::try_from(deadline.as_millis()).expect("the deadline fits its report")
 }
 
+#[cfg(unix)]
 struct FixtureDirectory(PathBuf);
+#[cfg(windows)]
+struct FixtureDirectory(Fixture);
 
 impl FixtureDirectory {
+    #[cfg(unix)]
     fn new() -> Self {
         let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -142,17 +169,152 @@ impl FixtureDirectory {
         Self(path)
     }
 
+    #[cfg(windows)]
+    fn new() -> Self {
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        Self(Fixture::new(&format!("rubric-model-{sequence}")))
+    }
+
+    /// The directory of a test whose classifier answers. The fixture program needs no preparation.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_wraps)] // The Windows sibling withholds it from the first process.
+    fn for_classifier(_test: &str) -> Option<Self> {
+        Some(Self::new())
+    }
+
+    /// The directory of a test whose classifier answers, or `None` after a second process ran the
+    /// same test successfully with the stand-in as its classifier.
+    #[cfg(windows)]
+    fn for_classifier(test: &str) -> Option<Self> {
+        if classifier_is_stand_in() {
+            return Some(Self::new());
+        }
+        rerun_with_stand_in(test, &[]);
+        None
+    }
+
+    #[cfg(unix)]
     fn path(&self) -> &Path {
         &self.0
     }
+
+    #[cfg(windows)]
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
 }
 
+#[cfg(unix)]
 impl Drop for FixtureDirectory {
     fn drop(&mut self) {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
 }
 
+/// Present in a test process whose environment names the stand-in as the classifier.
+#[cfg(windows)]
+const STAND_IN_RUN: &str = "PERMISSION_TRIAGE_TEST_STAND_IN_RUN";
+#[cfg(windows)]
+const CLI: &str = "PERMISSION_TRIAGE_CLI";
+/// The stand-in's record of its calls, beside the stand-in.
+#[cfg(windows)]
+const CALLS: &str = "classifier.calls";
+
+#[cfg(windows)]
+fn classifier_is_stand_in() -> bool {
+    std::env::var_os(STAND_IN_RUN).is_some()
+}
+
+/// Run one test of this file again in a process whose classifier is the stand-in.
+///
+/// The runner takes its program and state root from the environment, which a test cannot change for
+/// its own process. The unit's name follows from the process, so such tests also run side by side.
+#[cfg(windows)]
+fn rerun_with_stand_in(test: &str, changes: &[(&str, &str)]) -> FixtureDirectory {
+    let directory = FixtureDirectory::new();
+    let stand_in = std::env::var_os("SUPERLOOP_TEST_STAND_IN")
+        .expect("build superloop-test-stand-in and bind SUPERLOOP_TEST_STAND_IN");
+    let program = directory.path().join("classifier.exe");
+    fs::copy(stand_in, &program).expect("published stand-in");
+    let mut command = Command::new(std::env::current_exe().expect("test program"));
+    command.args(["--exact", &format!("tests::rubric_model::{test}")]);
+    for inherited in ["NESTED", "MODEL", "ISOLATION", "MODEL_DEADLINE_MS"] {
+        command.env_remove(format!("PERMISSION_TRIAGE_{inherited}"));
+    }
+    let output = command
+        .env(STAND_IN_RUN, "1")
+        .env(CLI, program)
+        .env(
+            "PERMISSION_TRIAGE_STATE_ROOT",
+            directory.path().join("state"),
+        )
+        .envs(changes.iter().copied())
+        .output()
+        .expect("second test process");
+    let report = String::from_utf8_lossy(&output.stdout);
+    // A name that selects no test would succeed as well.
+    assert!(
+        output.status.success() && report.contains("test result: ok. 1 passed"),
+        "{report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    directory
+}
+
+/// Classify with a stand-in that reads the whole prompt and gives this answer.
+#[cfg(windows)]
+fn classify_answer(stdout: &str, status: u8) -> Result<crate::ModelResult, ModelError> {
+    let program = PathBuf::from(std::env::var_os(CLI).expect("stand-in"));
+    let calls = program.with_file_name(CALLS);
+    let calls = calls.to_str().expect("record path is UTF-8");
+    // The format of `superloop_test_support::stand_in`.
+    let table = format!(
+        "record\t{}\ncase\nmore-arguments\nread-stdin\nstdout\t{}\nstatus\t{status}\n",
+        calls.escape_default(),
+        stdout.as_bytes().escape_ascii()
+    );
+    fs::write(program.with_file_name("classifier.exe.stand-in"), table).expect("stand-in table");
+    crate::run_model(&prompt())
+}
+
+/// The output and status of one response of `fake-cli.sh`.
+#[cfg(windows)]
+fn fixture_answer(response: &str) -> (String, u8) {
+    let stdout = match response {
+        "nonzero" => return (String::new(), 17),
+        "oversized" => format!(r#"{{"result":"{}"}}"#, "x".repeat(70_000)),
+        "routine-general" | "routine-superloop" | "safe" | "advanced-read-only" | "agent-error"
+        | "suspicious" => {
+            let verdict = serde_json::json!({
+                "scope": "estate", "classification": response, "reason": "fixture reason"
+            });
+            serde_json::json!({ "result": verdict.to_string() }).to_string()
+        }
+        literal => include_str!("../../tests/fixtures/fake-cli.sh")
+            .lines()
+            .skip_while(|line| line.trim() != format!("{literal})"))
+            .nth(1)
+            .and_then(|line| line.trim().strip_prefix(r"printf '%s\n' '"))
+            .and_then(|line| line.strip_suffix('\''))
+            .expect("the fixture program prints one literal line")
+            .to_owned(),
+    };
+    (stdout + "\n", 0)
+}
+
+/// Classify the fixture's response. The capture has no use here, and the configured maximum of the
+/// runner ends a run before the deadline of the Unix sibling.
+#[cfg(windows)]
+fn run_fixture(
+    _capture: &Path,
+    response: &str,
+    _deadline: Duration,
+) -> Result<crate::ModelResult, ModelError> {
+    let (stdout, status) = fixture_answer(response);
+    classify_answer(&stdout, status)
+}
+
+#[cfg(unix)]
 fn fake_cli() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-cli.sh")
 }
@@ -162,10 +324,12 @@ fn prompt() -> Prompt {
     Prompt::build(&rubrics, "Bash", "/workspace/project", "time cargo test")
 }
 
+#[cfg(unix)]
 fn fixture_environment(capture: &Path, response: &str) -> Vec<(OsString, OsString)> {
     fixture_environment_at_root(capture, response, &capture_file(capture, ".state"))
 }
 
+#[cfg(unix)]
 fn fixture_environment_at_root(
     capture: &Path,
     response: &str,
@@ -191,6 +355,7 @@ fn fixture_environment_at_root(
     ]
 }
 
+#[cfg(unix)]
 fn run_fixture(
     capture: &Path,
     response: &str,
@@ -200,6 +365,7 @@ fn run_fixture(
     run_fixture_with_prompt(capture, response, deadline, &submitted)
 }
 
+#[cfg(unix)]
 fn run_fixture_with_prompt(
     capture: &Path,
     response: &str,
@@ -214,6 +380,7 @@ fn run_fixture_with_prompt(
     )
 }
 
+#[cfg(unix)]
 fn run_fixture_after_marker(
     capture: &Path,
     response: &str,
@@ -232,6 +399,7 @@ fn run_fixture_after_marker(
 
 /// WAIT: a model that fails to kill its 300-second fixture must fail at this distant guard.
 /// The fixture group is signalled on that failure so the test leaves no child behind.
+#[cfg(unix)]
 fn run_model_with_hang_guard(
     capture: &Path,
     run: impl FnOnce() -> Result<crate::ModelResult, ModelError> + Send + 'static,
@@ -259,8 +427,10 @@ fn run_model_with_hang_guard(
     }
 }
 
+#[cfg(unix)]
 struct FixtureGroupGuard(i32);
 
+#[cfg(unix)]
 impl FixtureGroupGuard {
     fn for_capture(capture: &Path) -> Self {
         let pid = captured_process_id(capture, ".pid")
@@ -270,6 +440,7 @@ impl FixtureGroupGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FixtureGroupGuard {
     fn drop(&mut self) {
         let _killed = nix::sys::signal::kill(
@@ -279,6 +450,7 @@ impl Drop for FixtureGroupGuard {
     }
 }
 
+#[cfg(unix)]
 fn run_fixture_after_marker_guarded(
     capture: &Path,
     response: &str,
@@ -295,6 +467,7 @@ fn run_fixture_after_marker_guarded(
     })
 }
 
+#[cfg(unix)]
 fn run_fixture_with_kill_after_marker_guarded(
     capture: &Path,
     response: &str,
@@ -319,10 +492,12 @@ fn run_fixture_with_kill_after_marker_guarded(
     })
 }
 
+#[cfg(unix)]
 fn capture_file(capture: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", capture.display()))
 }
 
+#[cfg(unix)]
 fn large_prompt(directory: &FixtureDirectory) -> Prompt {
     let owner_path = directory.path().join("large-owner.md");
     let size = usize::try_from(MAX_OWNER_RUBRIC_BYTES).expect("owner cap fits in usize");
@@ -333,10 +508,12 @@ fn large_prompt(directory: &FixtureDirectory) -> Prompt {
 
 /// WAIT: the fixture writes a complete numeric line after creating its process-id file.
 /// A reader scheduled between those operations must not accept an empty or partial id.
+#[cfg(unix)]
 fn captured_process_id(capture: &Path, suffix: &str) -> String {
     captured_process_id_after_unready(capture, suffix, || {})
 }
 
+#[cfg(unix)]
 fn captured_process_id_after_unready(
     capture: &Path,
     suffix: &str,
@@ -385,6 +562,7 @@ fn captured_process_id_after_unready(
 /// # Panics
 ///
 /// Panics only if a present fixture marker cannot be read, or its diagnostic cannot be written.
+#[cfg(unix)]
 fn started_fixture_process_ids(
     capture: &Path,
     suffixes: &[&str],
@@ -431,6 +609,7 @@ fn started_fixture_process_ids(
 }
 
 /// WAIT: the kernel removes the entry once the process is reaped, which load defers.
+#[cfg(unix)]
 fn assert_process_gone(process_id: &str) {
     let process_path = Path::new("/proc").join(process_id);
     let started = Instant::now();
@@ -444,6 +623,7 @@ fn assert_process_gone(process_id: &str) {
     );
 }
 
+#[cfg(unix)]
 fn assert_process_alive(process_id: &str) {
     assert!(
         Path::new("/proc").join(process_id).exists(),
@@ -451,11 +631,13 @@ fn assert_process_alive(process_id: &str) {
     );
 }
 
+#[cfg(unix)]
 struct FixtureProcessGuard {
     process_id: String,
     killed: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 impl FixtureProcessGuard {
     fn new(process_id: String) -> Self {
         Self {
@@ -474,6 +656,7 @@ impl FixtureProcessGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FixtureProcessGuard {
     fn drop(&mut self) {
         let status = Command::new("/bin/kill")
@@ -494,6 +677,7 @@ impl Drop for FixtureProcessGuard {
     }
 }
 
+#[cfg(unix)]
 fn assert_guard_killed(outcome: &Arc<AtomicBool>) {
     assert!(
         outcome.load(Ordering::Acquire),
@@ -531,6 +715,7 @@ fn untrusted_section(prompt: &Prompt, name: &str) -> (String, Vec<u8>) {
     )
 }
 
+#[cfg(unix)]
 fn captured_system_instruction(prompt: &[u8]) -> (String, Vec<u8>) {
     let text = std::str::from_utf8(prompt).expect("captured prompt is UTF-8");
     let marker = "=== BEGIN REPLACEMENT SYSTEM INSTRUCTION NONCE=";
@@ -555,6 +740,7 @@ fn captured_system_instruction(prompt: &[u8]) -> (String, Vec<u8>) {
 }
 
 /// ´test:crate:model-argv-stdin-nesting-and-environment-boundary-are-pinned´
+#[cfg(unix)]
 #[test]
 fn model_argv_stdin_nesting_and_environment_boundary_are_pinned() {
     let directory = FixtureDirectory::new();
@@ -653,6 +839,7 @@ fn model_argv_stdin_nesting_and_environment_boundary_are_pinned() {
 }
 
 /// ´test:crate:blocking-model-stdin-is-governed-by-the-model-deadline´
+#[cfg(unix)]
 #[test]
 fn blocking_model_stdin_is_governed_by_the_model_deadline() {
     let directory = FixtureDirectory::new();
@@ -680,6 +867,7 @@ fn blocking_model_stdin_is_governed_by_the_model_deadline() {
 }
 
 /// ´test:crate:model-timeout-terminates-the-entire-child-process-group´
+#[cfg(unix)]
 #[test]
 fn model_timeout_terminates_the_entire_child_process_group() {
     let directory = FixtureDirectory::new();
@@ -706,6 +894,7 @@ fn model_timeout_terminates_the_entire_child_process_group() {
 }
 
 /// ´test:crate:termination-failure-still-reaps-child-and-joins-io-helpers´
+#[cfg(unix)]
 #[test]
 fn termination_failure_still_reaps_child_and_joins_io_helpers() {
     let directory = FixtureDirectory::new();
@@ -730,6 +919,7 @@ fn termination_failure_still_reaps_child_and_joins_io_helpers() {
 /// # Panics
 /// Panics only if fixture setup fails or direct termination leaves its child unreaped.
 /// ´test:crate:failed-group-kill-reaps-after-cleanup-deadline´
+#[cfg(unix)]
 #[test]
 fn failed_group_kill_reaps_after_cleanup_deadline() {
     let directory = FixtureDirectory::new();
@@ -754,6 +944,7 @@ fn failed_group_kill_reaps_after_cleanup_deadline() {
 }
 
 /// ´test:crate:group-signalling-never-resolves-kill-through-path´
+#[cfg(unix)]
 #[test]
 fn group_signalling_never_resolves_kill_through_path() {
     assert_eq!(
@@ -767,6 +958,7 @@ fn group_signalling_never_resolves_kill_through_path() {
 }
 
 /// ´test:crate:failed-group-kill-bounds-helper-joins´
+#[cfg(unix)]
 #[test]
 fn failed_group_kill_bounds_helper_joins() {
     let directory = FixtureDirectory::new();
@@ -812,6 +1004,7 @@ fn failed_group_kill_bounds_helper_joins() {
 }
 
 /// ´test:crate:daemonized-model-descendant-is-reported-within-cleanup-bound´
+#[cfg(unix)]
 #[test]
 fn daemonized_model_descendant_is_reported_within_cleanup_bound() {
     let directory = FixtureDirectory::new();
@@ -891,6 +1084,7 @@ fn daemonized_model_descendant_is_reported_within_cleanup_bound() {
 ///
 /// Assertions about the escape test's own source must read that function and nothing else:
 /// searching the whole file lets the assertion's own text satisfy it.
+#[cfg(unix)]
 fn test_function_body<'a>(source: &'a str, name: &str) -> &'a str {
     let definition = format!("\nfn {name}() {{");
     let start = source
@@ -905,6 +1099,7 @@ fn test_function_body<'a>(source: &'a str, name: &str) -> &'a str {
 }
 
 /// ´test:crate:double-fork-fixture-has-setsid-fallback-and-reported-skip´
+#[cfg(unix)]
 #[test]
 fn double_fork_fixture_has_setsid_fallback_and_reported_skip() {
     let fixture = include_str!("../../tests/fixtures/fake-cli.sh");
@@ -924,6 +1119,7 @@ fn double_fork_fixture_has_setsid_fallback_and_reported_skip() {
 }
 
 /// ´test:crate:unmintable-nesting-token-fails-before-any-spawn´
+#[cfg(unix)]
 #[test]
 fn unmintable_nesting_token_fails_before_any_spawn() {
     let directory = FixtureDirectory::new();
@@ -949,6 +1145,7 @@ fn unmintable_nesting_token_fails_before_any_spawn() {
 }
 
 /// ´test:crate:minted-nesting-token-pins-its-exact-bytes´
+#[cfg(unix)]
 #[test]
 fn minted_nesting_token_pins_its_exact_bytes() {
     let stat = b"4242 (permission (triage) hook) R 77 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1200 0\n";
@@ -967,6 +1164,7 @@ fn minted_nesting_token_pins_its_exact_bytes() {
 }
 
 /// ´test:crate:model-configuration-defaults-to-settings-and-bare-remains-selectable´
+#[cfg(unix)]
 #[test]
 fn model_configuration_defaults_to_settings_and_bare_remains_selectable() {
     let defaults = configuration_from_test_environment(&[]).expect("defaults are valid");
@@ -1012,6 +1210,7 @@ fn model_configuration_defaults_to_settings_and_bare_remains_selectable() {
 }
 
 /// ´test:crate:settings-argument-vector-is-pinned-verbatim´
+#[cfg(unix)]
 #[test]
 fn settings_argument_vector_is_pinned_verbatim() {
     let captured = settings_arguments_for_test("fixture-model");
@@ -1048,6 +1247,7 @@ fn settings_argument_vector_is_pinned_verbatim() {
 }
 
 /// ´test:crate:settings-isolation-is-runnable´
+#[cfg(unix)]
 #[test]
 fn settings_isolation_is_runnable() {
     let Ok(configured) =
@@ -1058,7 +1258,104 @@ fn settings_isolation_is_runnable() {
     assert_eq!(configured.isolation, "settings");
 }
 
+/// ´test:crate:windows-model-configuration-and-prompt-reach-the-classifier´
+#[cfg(windows)]
+#[test]
+fn windows_model_configuration_and_prompt_reach_the_classifier() {
+    const TEST: &str = "windows_model_configuration_and_prompt_reach_the_classifier";
+    if classifier_is_stand_in() {
+        classify_answer(&fixture_answer("safe").0, 0).expect("classification");
+        return;
+    }
+    let settings = [
+        "--setting-sources",
+        "",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ];
+    let selected = [
+        ("PERMISSION_TRIAGE_ISOLATION", "bare"),
+        ("PERMISSION_TRIAGE_MODEL", "fixture-model"),
+    ];
+    for (changes, isolation, model) in [
+        (&[][..], &settings[..], DEFAULT_MODEL),
+        (&selected[..], &["--bare"][..], "fixture-model"),
+    ] {
+        let directory = rerun_with_stand_in(TEST, changes);
+        let expected = [
+            &["--print"][..],
+            isolation,
+            &[
+                "--model",
+                model,
+                "--output-format",
+                "json",
+                "--json-schema",
+                CLASSIFICATION_SCHEMA,
+                "--tools",
+                "",
+                "--system-prompt",
+                SYSTEM_INSTRUCTION,
+                "--no-session-persistence",
+            ],
+        ]
+        .concat();
+        let calls = fs::read_to_string(directory.path().join(CALLS)).expect("recorded calls");
+        let [call, stdin, exit] = calls.lines().collect::<Vec<_>>()[..] else {
+            panic!("one call expected: {calls}");
+        };
+        let escaped = |text: &str| text.as_bytes().escape_ascii().to_string();
+        assert_eq!(
+            call.split('\t').skip(1).collect::<Vec<_>>(),
+            expected.into_iter().map(escaped).collect::<Vec<_>>()
+        );
+        assert!(stdin.starts_with("STDIN\t=== BEGIN REPLACEMENT SYSTEM INSTRUCTION NONCE="));
+        for part in [SYSTEM_INSTRUCTION, GENERAL_RUBRIC, "time cargo test"] {
+            assert!(stdin.contains(&escaped(part)), "{part}");
+        }
+        assert_eq!(exit, "EXIT\t0");
+    }
+}
+
+/// ´test:crate:windows-model-configuration-errors-precede-any-start´
+#[cfg(windows)]
+#[test]
+fn windows_model_configuration_errors_precede_any_start() {
+    const TEST: &str = "windows_model_configuration_errors_precede_any_start";
+    const DEADLINE: &str = "PERMISSION_TRIAGE_MODEL_DEADLINE_MS";
+    const ISOLATION: &str = "PERMISSION_TRIAGE_ISOLATION";
+    const NESTED: &str = "PERMISSION_TRIAGE_NESTED";
+    if classifier_is_stand_in() {
+        let error = classify_answer(&fixture_answer("safe").0, 0).expect_err("configuration");
+        let set = |name: &str| std::env::var(name).ok();
+        match error {
+            ModelError::InvalidDeadline(value) => assert_eq!(set(DEADLINE), Some(value)),
+            ModelError::InvalidIsolation(value) => assert_eq!(set(ISOLATION), Some(value)),
+            ModelError::NestedInvocation => assert_eq!(set(NESTED).as_deref(), Some("1")),
+            other => panic!("other refusal: {other}"),
+        }
+        return;
+    }
+    for change in [
+        (DEADLINE, "0"),
+        (DEADLINE, "not-a-number"),
+        (ISOLATION, "unknown"),
+        (NESTED, "1"),
+    ] {
+        let directory = rerun_with_stand_in(TEST, &[change]);
+        for effect in [CALLS, "state"] {
+            assert!(
+                !directory.path().join(effect).exists(),
+                "{change:?}: {effect}"
+            );
+        }
+    }
+}
+
 /// ´test:crate:unsafe-preexisting-classifier-working-directory-is-refused´
+#[cfg(unix)]
 #[test]
 fn unsafe_preexisting_classifier_working_directory_is_refused() {
     let directory = FixtureDirectory::new();
@@ -1088,6 +1385,7 @@ fn unsafe_preexisting_classifier_working_directory_is_refused() {
 }
 
 /// ´test:crate:model-deadline-default-cap-and-invalid-values-are-pinned´
+#[cfg(unix)]
 #[test]
 fn model_deadline_default_cap_and_invalid_values_are_pinned() {
     // PIN: configured millisecond values and the cap they resolve to, read without a clock and
@@ -1116,6 +1414,7 @@ fn model_deadline_default_cap_and_invalid_values_are_pinned() {
 }
 
 /// ´test:crate:zero-model-deadline-is-a-configuration-error-before-launch´
+#[cfg(unix)]
 #[test]
 fn zero_model_deadline_is_a_configuration_error_before_launch() {
     let directory = FixtureDirectory::new();
@@ -1131,6 +1430,7 @@ fn zero_model_deadline_is_a_configuration_error_before_launch() {
 }
 
 /// ´test:crate:model-configuration-rejects-unknown-isolation´
+#[cfg(unix)]
 #[test]
 fn model_configuration_rejects_unknown_isolation() {
     assert!(matches!(
@@ -1140,6 +1440,7 @@ fn model_configuration_rejects_unknown_isolation() {
 }
 
 /// ´test:crate:nested-model-invocation-is-refused-before-spawn´
+#[cfg(unix)]
 #[test]
 fn nested_model_invocation_is_refused_before_spawn() {
     assert!(matches!(
@@ -1157,8 +1458,14 @@ fn nested_model_invocation_is_refused_before_spawn() {
 /// ´test:crate:model-launch-and-envelope-error-variants-are-covered´
 #[test]
 fn model_launch_and_envelope_error_variants_are_covered() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_launch_and_envelope_error_variants_are_covered")
+    else {
+        return;
+    };
+    #[cfg(unix)]
     let missing_cli = directory.path().join("missing-cli");
+    #[cfg(unix)]
     assert!(matches!(
         run_fixture_model(
             missing_cli.as_os_str(),
@@ -1191,7 +1498,11 @@ fn model_launch_and_envelope_error_variants_are_covered() {
 /// ´test:crate:model-accepts-all-six-classifications-in-fixed-order´
 #[test]
 fn model_accepts_all_six_classifications_in_fixed_order() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_accepts_all_six_classifications_in_fixed_order")
+    else {
+        return;
+    };
     let cases = [
         ("routine-general", Classification::RoutineGeneral),
         ("routine-superloop", Classification::RoutineSuperloop),
@@ -1213,7 +1524,11 @@ fn model_accepts_all_six_classifications_in_fixed_order() {
 /// ´test:crate:model-accepts-the-structured-output-envelope´
 #[test]
 fn model_accepts_the_structured_output_envelope() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_accepts_the_structured_output_envelope")
+    else {
+        return;
+    };
     let capture = directory.path().join("structured");
     let result = run_fixture(&capture, "structured", COMPLETING_RUN_DEADLINE)
         .expect("structured output succeeds");
@@ -1224,7 +1539,11 @@ fn model_accepts_the_structured_output_envelope() {
 /// ´test:crate:model-accepts-agreeing-dual-field-envelope´
 #[test]
 fn model_accepts_agreeing_dual_field_envelope() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_accepts_agreeing_dual_field_envelope")
+    else {
+        return;
+    };
     let capture = directory.path().join("dual-field-safe");
     let result = run_fixture(&capture, "dual-field-safe", COMPLETING_RUN_DEADLINE)
         .expect("\ntest result: BACKLOG-74-SECOND-ACCEPTANCE-FAIL-BEFORE dual-field-envelope");
@@ -1238,7 +1557,11 @@ fn model_accepts_agreeing_dual_field_envelope() {
 /// ´test:crate:model-rejects-disagreeing-dual-field-envelope´
 #[test]
 fn model_rejects_disagreeing_dual_field_envelope() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_rejects_disagreeing_dual_field_envelope")
+    else {
+        return;
+    };
     let capture = directory.path().join("both-payloads");
     assert!(matches!(
         run_fixture(&capture, "both-payloads", COMPLETING_RUN_DEADLINE),
@@ -1249,7 +1572,11 @@ fn model_rejects_disagreeing_dual_field_envelope() {
 /// ´test:crate:model-rejects-non-string-result-in-dual-field-envelope´
 #[test]
 fn model_rejects_non_string_result_in_dual_field_envelope() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_rejects_non_string_result_in_dual_field_envelope")
+    else {
+        return;
+    };
     let capture = directory.path().join("dual-field-non-string-result");
     assert!(matches!(
         run_fixture(
@@ -1264,7 +1591,11 @@ fn model_rejects_non_string_result_in_dual_field_envelope() {
 /// ´test:crate:model-reports-malformed-result-in-dual-field-envelope´
 #[test]
 fn model_reports_malformed_result_in_dual_field_envelope() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_reports_malformed_result_in_dual_field_envelope")
+    else {
+        return;
+    };
     let capture = directory.path().join("dual-field-malformed-result");
     let error = run_fixture(
         &capture,
@@ -1281,7 +1612,9 @@ fn model_reports_malformed_result_in_dual_field_envelope() {
 /// ´test:crate:model-rejects-trailing-data´
 #[test]
 fn model_rejects_trailing_data() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) = FixtureDirectory::for_classifier("model_rejects_trailing_data") else {
+        return;
+    };
     let capture = directory.path().join("trailing");
     let error = run_fixture(&capture, "trailing", COMPLETING_RUN_DEADLINE)
         .expect_err("trailing envelope data is rejected");
@@ -1290,6 +1623,7 @@ fn model_rejects_trailing_data() {
 }
 
 /// ´test:crate:model-timeout-kills-and-reaps-the-child´
+#[cfg(unix)]
 #[test]
 fn model_timeout_kills_and_reaps_the_child() {
     let directory = FixtureDirectory::new();
@@ -1314,7 +1648,9 @@ fn model_timeout_kills_and_reaps_the_child() {
 /// ´test:crate:model-reports-a-nonzero-exit´
 #[test]
 fn model_reports_a_nonzero_exit() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) = FixtureDirectory::for_classifier("model_reports_a_nonzero_exit") else {
+        return;
+    };
     let capture = directory.path().join("nonzero");
     assert!(matches!(
         run_fixture(&capture, "nonzero", COMPLETING_RUN_DEADLINE),
@@ -1325,7 +1661,9 @@ fn model_reports_a_nonzero_exit() {
 /// ´test:crate:model-rejects-oversized-output´
 #[test]
 fn model_rejects_oversized_output() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) = FixtureDirectory::for_classifier("model_rejects_oversized_output") else {
+        return;
+    };
     let capture = directory.path().join("oversized");
     // The output ceiling is the subject; allow the producer to be scheduled
     // under shared-node load before the independent hang backstop fires.
@@ -1339,6 +1677,7 @@ fn model_rejects_oversized_output() {
 /// # Panics
 /// Panics only if fixture setup fails or an exited group masks the observed ceiling.
 /// ´test:crate:oversized-output-survives-producer-exit-before-cleanup´
+#[cfg(unix)]
 #[test]
 fn oversized_output_survives_producer_exit_before_cleanup() {
     let directory = FixtureDirectory::new();
@@ -1357,6 +1696,7 @@ fn oversized_output_survives_producer_exit_before_cleanup() {
 }
 
 /// ´test:crate:reaped-child-does-not-mask-the-real-model-error´
+#[cfg(unix)]
 #[test]
 fn reaped_child_does_not_mask_the_real_model_error() {
     let directory = FixtureDirectory::new();
@@ -1369,6 +1709,7 @@ fn reaped_child_does_not_mask_the_real_model_error() {
 }
 
 /// ´test:crate:model-poll-observes-child-exit-before-deadline-flags´
+#[cfg(unix)]
 #[test]
 fn model_poll_observes_child_exit_before_deadline_flags() {
     let directory = FixtureDirectory::new();
@@ -1404,6 +1745,7 @@ fn model_poll_observes_child_exit_before_deadline_flags() {
 }
 
 /// ´test:crate:reaped-oversized-cleanup-preserves-kill-failure´
+#[cfg(unix)]
 #[test]
 fn reaped_oversized_cleanup_preserves_kill_failure() {
     let directory = FixtureDirectory::new();
@@ -1435,6 +1777,7 @@ fn reaped_oversized_cleanup_preserves_kill_failure() {
 }
 
 /// ´test:crate:captured-process-id-waits-for-fixture-file´
+#[cfg(unix)]
 #[test]
 fn captured_process_id_waits_for_fixture_file() {
     let directory = FixtureDirectory::new();
@@ -1466,7 +1809,11 @@ fn captured_process_id_waits_for_fixture_file() {
 /// ´test:crate:model-revalidates-the-classification-schema´
 #[test]
 fn model_revalidates_the_classification_schema() {
-    let directory = FixtureDirectory::new();
+    let Some(directory) =
+        FixtureDirectory::for_classifier("model_revalidates_the_classification_schema")
+    else {
+        return;
+    };
     let capture = directory.path().join("unknown");
     assert!(matches!(
         run_fixture(&capture, "unknown", COMPLETING_RUN_DEADLINE),
@@ -1534,6 +1881,7 @@ fn oversized_owner_rubric_is_rejected() {
 }
 
 /// ´test:crate:owner-rubric-final-symlink-is-rejected´
+#[cfg(unix)]
 #[test]
 fn owner_rubric_final_symlink_is_rejected() {
     let directory = FixtureDirectory::new();
@@ -1645,6 +1993,7 @@ fn prompt_markers_use_an_unpredictable_per_prompt_nonce() {
 }
 
 /// ´test:crate:linux-no-follow-numeric-constants-are-platform-guarded´
+#[cfg(unix)]
 #[test]
 fn linux_no_follow_numeric_constants_are_platform_guarded() {
     assert_eq!(crate::role::OPEN_NO_FOLLOW, nix::libc::O_NOFOLLOW);
@@ -1653,6 +2002,7 @@ fn linux_no_follow_numeric_constants_are_platform_guarded() {
 }
 
 /// ´test:crate:fixture-runner-environment-is-applied-to-the-child´
+#[cfg(unix)]
 #[test]
 fn fixture_runner_environment_is_applied_to_the_child() {
     let directory = FixtureDirectory::new();
@@ -1668,6 +2018,7 @@ fn fixture_runner_environment_is_applied_to_the_child() {
 }
 
 /// ´test:crate:fixture-kill-program-is-used-for-group-signalling´
+#[cfg(unix)]
 #[test]
 fn fixture_kill_program_is_used_for_group_signalling() {
     let directory = FixtureDirectory::new();
@@ -1730,6 +2081,7 @@ fn prompt_has_only_length_delimited_approved_fields() {
     }
 }
 
+#[cfg(unix)]
 fn scope_envelope_result(value: &serde_json::Value) -> Result<crate::ModelResult, ModelError> {
     let directory = FixtureDirectory::new();
     let capture = directory.path().join("scope");
@@ -1746,9 +2098,25 @@ fn scope_envelope_result(value: &serde_json::Value) -> Result<crate::ModelResult
     )
 }
 
+#[cfg(windows)]
+fn scope_envelope_result(value: &serde_json::Value) -> Result<crate::ModelResult, ModelError> {
+    let result = classify_answer(&format!("{value}\n"), 0);
+    // An error of the answer, not of the start: the callers accept every error.
+    let calls = PathBuf::from(std::env::var_os(CLI).expect("stand-in")).with_file_name(CALLS);
+    let record = fs::read_to_string(&calls).expect("the classifier was started");
+    assert!(record.ends_with("EXIT\t0\n"), "{record}");
+    fs::remove_file(calls).expect("record of this call");
+    result
+}
+
 /// ´test:crate:scope-grammar-accepts-both-scopes-for-every-class´
 #[test]
 fn scope_grammar_accepts_both_scopes_for_every_class() {
+    let Some(_directory) =
+        FixtureDirectory::for_classifier("scope_grammar_accepts_both_scopes_for_every_class")
+    else {
+        return;
+    };
     for scope in ["loop", "estate"] {
         for class in [
             "routine-general",
@@ -1771,12 +2139,22 @@ fn scope_grammar_accepts_both_scopes_for_every_class() {
 /// ´test:crate:scope-grammar-requires-scope-without-a-default´
 #[test]
 fn scope_grammar_requires_scope_without_a_default() {
+    let Some(_directory) =
+        FixtureDirectory::for_classifier("scope_grammar_requires_scope_without_a_default")
+    else {
+        return;
+    };
     assert!(scope_envelope_result(&serde_json::json!({"structured_output": {"classification": "safe", "reason": "bounded fixture"}})).is_err());
 }
 
 /// ´test:crate:scope-grammar-rejects-null-unknown-extra-and-disagreement´
 #[test]
 fn scope_grammar_rejects_null_unknown_extra_and_disagreement() {
+    let Some(_directory) = FixtureDirectory::for_classifier(
+        "scope_grammar_rejects_null_unknown_extra_and_disagreement",
+    ) else {
+        return;
+    };
     let valid =
         serde_json::json!({"classification": "safe", "reason": "bounded fixture", "scope": "loop"});
     assert!(

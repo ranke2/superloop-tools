@@ -1,23 +1,59 @@
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::thread::sleep;
+#[cfg(unix)]
 use std::time::Duration;
 
 use crate::clock::epoch_from_stamp;
 use crate::error::WorkerError;
+#[cfg(windows)]
+use crate::windows::store::{Place, TableLock, admit_lane, publish_table, reserve_claim};
+
+/// Where the run table lies.
+#[cfg(unix)]
+pub type Table = Path;
+/// Where the run table lies, and how its folder is opened.
+#[cfg(windows)]
+pub type Table = Place;
 
 /// The run table's header row.
+#[cfg(unix)]
 pub const HEADER: &str = "uid\tlane\tdriver\tcommit\tstarted\tclaimed";
+/// The run table's header row. A Unix table names another first column and is refused, as
+/// this one is on Unix.
+#[cfg(windows)]
+pub const HEADER: &str = "slot\tlane\tdriver\tcommit\tstarted\tclaimed";
 
+/// What a row's number is, in refusals.
+#[cfg(unix)]
+const NUMBER: &str = "uid";
+/// What a row's number is, in refusals.
+#[cfg(windows)]
+const NUMBER: &str = "slot";
+
+/// The refusal of a table with another header.
+#[cfg(unix)]
+const HEADER_REFUSAL: &str = "run table requires claimed-column reconciliation; close old prepared lanes with the retained deployment before cutover";
+/// The refusal of a table with another header. No form of the table moves between hosts.
+#[cfg(windows)]
+const HEADER_REFUSAL: &str = "run table was not written on Windows or is incomplete";
+
+#[cfg(unix)]
 const LOCK_ATTEMPTS: u32 = 100;
+#[cfg(unix)]
 const LOCK_PAUSE: Duration = Duration::from_millis(20);
 
 /// One live lane's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The allocated worker UID.
+    /// The allocated worker UID; on Windows the slot, from which no identity follows.
     pub uid: u32,
     /// The lane the UID belongs to.
     pub lane: String,
@@ -58,10 +94,12 @@ impl Row {
     }
 }
 
+#[cfg(unix)]
 struct TableLock {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl TableLock {
     fn take(table: &Path) -> Result<Self, WorkerError> {
         let path = table.with_extension("lock");
@@ -81,6 +119,7 @@ impl TableLock {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TableLock {
     fn drop(&mut self) {
         let _removed = fs::remove_file(&self.path);
@@ -99,13 +138,14 @@ fn validate_started(started: &str) -> Result<(), WorkerError> {
 fn decode(source: &str) -> Result<Vec<Row>, WorkerError> {
     let mut lines = source.lines();
     let header = lines.next();
-    if header == Some("uid\tlane\tdriver\tcommit\tstarted") && lines.clone().next().is_none() {
+    if cfg!(unix)
+        && header == Some("uid\tlane\tdriver\tcommit\tstarted")
+        && lines.clone().next().is_none()
+    {
         return Ok(Vec::new());
     }
     if header != Some(HEADER) || !source.ends_with('\n') {
-        return Err(WorkerError::refusal(
-            "run table requires claimed-column reconciliation; close old prepared lanes with the retained deployment before cutover",
-        ));
+        return Err(WorkerError::refusal(HEADER_REFUSAL));
     }
     lines
         .map(|line| {
@@ -120,6 +160,8 @@ fn decode(source: &str) -> Result<Vec<Row>, WorkerError> {
         .collect()
 }
 
+/// Advance the synced claim watermark, a private file only the run tree's owner can replace.
+#[cfg(unix)]
 fn reserve_claim(table: &Path, now: u128) -> Result<String, WorkerError> {
     let result = (|| -> std::io::Result<String> {
         let parent = table
@@ -178,6 +220,7 @@ fn reserve_claim(table: &Path, now: u128) -> Result<String, WorkerError> {
 ///
 /// Returns a runtime failure when an existing table cannot be read, or a named
 /// refusal when a nonempty start stamp is not a valid UTC Z instant.
+#[cfg(unix)]
 pub fn read_rows(table: &Path) -> Result<Vec<Row>, WorkerError> {
     match fs::read_to_string(table) {
         Ok(source) => decode(&source),
@@ -189,14 +232,24 @@ pub fn read_rows(table: &Path) -> Result<Vec<Row>, WorkerError> {
     }
 }
 
-fn write_rows(table: &Path, rows: &[Row]) -> Result<(), WorkerError> {
-    let mut source = String::from(HEADER);
-    for row in rows {
-        validate_started(&row.started)?;
-        source.push('\n');
-        source.push_str(&row.line());
-    }
-    source.push('\n');
+/// Read every live row, treating an absent table as an empty one.
+///
+/// The table is reached without a link and must carry exactly the owner's rule.
+///
+/// # Errors
+///
+/// Returns a runtime failure when an existing table cannot be read, or a named
+/// refusal for a link, a foreign rule, a Unix table, or a nonempty start stamp that is
+/// not a valid UTC Z instant.
+#[cfg(windows)]
+pub fn read_rows(table: &Table) -> Result<Vec<Row>, WorkerError> {
+    crate::windows::store::read_table(table)?
+        .map_or_else(|| Ok(Vec::new()), |source| decode(&source))
+}
+
+/// Write the table's bytes, readable by every account and writable by its owner.
+#[cfg(unix)]
+fn publish_table(table: &Path, source: &str) -> Result<(), WorkerError> {
     fs::write(table, source).map_err(|error| {
         WorkerError::runtime(format!("could not write {}: {error}", table.display()))
     })?;
@@ -205,16 +258,27 @@ fn write_rows(table: &Path, rows: &[Row]) -> Result<(), WorkerError> {
     })
 }
 
+fn write_rows(table: &Table, rows: &[Row]) -> Result<(), WorkerError> {
+    let mut source = String::from(HEADER);
+    for row in rows {
+        validate_started(&row.started)?;
+        source.push('\n');
+        source.push_str(&row.line());
+    }
+    source.push('\n');
+    publish_table(table, &source)
+}
+
 fn guarded_push(rows: &mut Vec<Row>, row: &Row) -> Result<(), WorkerError> {
     if let Some(live) = rows.iter().find(|live| live.lane == row.lane) {
         return Err(WorkerError::refusal(format!(
-            "lane {} is already live at uid {}",
+            "lane {} is already live at {NUMBER} {}",
             live.lane, live.uid
         )));
     }
     if let Some(live) = rows.iter().find(|live| live.uid == row.uid) {
         return Err(WorkerError::refusal(format!(
-            "uid {} is already live as lane {}",
+            "{NUMBER} {} is already live as lane {}",
             live.uid, live.lane
         )));
     }
@@ -228,7 +292,9 @@ fn guarded_push(rows: &mut Vec<Row>, row: &Row) -> Result<(), WorkerError> {
 ///
 /// Returns a status-four refusal when the lane or the UID is already live, and a
 /// runtime failure when the lock or the table itself cannot be taken.
-pub fn append_row(table: &Path, row: &Row) -> Result<(), WorkerError> {
+pub fn append_row(table: &Table, row: &Row) -> Result<(), WorkerError> {
+    #[cfg(windows)]
+    admit_lane(&row.lane)?;
     let _lock = TableLock::take(table)?;
     let mut rows = read_rows(table)?;
     guarded_push(&mut rows, row)?;
@@ -246,15 +312,17 @@ pub fn append_row(table: &Path, row: &Row) -> Result<(), WorkerError> {
 ///
 /// Returns whatever the chooser refuses, a status-four refusal when the lane or
 /// the chosen UID is already live, and a runtime failure when the lock cannot be taken.
-pub fn claim_slot<F>(table: &Path, lane: &str, choose: F) -> Result<Row, WorkerError>
+pub fn claim_slot<F>(table: &Table, lane: &str, choose: F) -> Result<Row, WorkerError>
 where
     F: FnOnce(&[u32]) -> Result<u32, WorkerError>,
 {
+    #[cfg(windows)]
+    admit_lane(lane)?;
     let _lock = TableLock::take(table)?;
     let mut rows = read_rows(table)?;
     if let Some(live) = rows.iter().find(|live| live.lane == lane) {
         return Err(WorkerError::refusal(format!(
-            "lane {} is already live at uid {}",
+            "lane {} is already live at {NUMBER} {}",
             live.lane, live.uid
         )));
     }
@@ -283,7 +351,7 @@ where
 /// # Errors
 ///
 /// Returns a status-four refusal when the lane has no claimed row.
-pub fn fill_commit(table: &Path, lane: &str, commit: &str) -> Result<Row, WorkerError> {
+pub fn fill_commit(table: &Table, lane: &str, commit: &str) -> Result<Row, WorkerError> {
     let _lock = TableLock::take(table)?;
     let mut rows = read_rows(table)?;
     let row = rows
@@ -301,7 +369,7 @@ pub fn fill_commit(table: &Path, lane: &str, commit: &str) -> Result<Row, Worker
 /// # Errors
 ///
 /// Returns a runtime failure when the lock or the table cannot be taken.
-pub fn remove_row(table: &Path, lane: &str) -> Result<(), WorkerError> {
+pub fn remove_row(table: &Table, lane: &str) -> Result<(), WorkerError> {
     let _lock = TableLock::take(table)?;
     let mut rows = read_rows(table)?;
     rows.retain(|row| row.lane != lane);
@@ -315,7 +383,7 @@ pub fn remove_row(table: &Path, lane: &str) -> Result<(), WorkerError> {
 /// Returns a status-four refusal when the lane has no prepared row or already
 /// carries a start instant.
 pub fn fill_launch(
-    table: &Path,
+    table: &Table,
     lane: &str,
     driver: &str,
     started: &str,
@@ -344,6 +412,7 @@ mod tests {
     use super::*;
     /// ´claim:runworker:preparation-claim-watermark-survives-clock-rollback´
     /// ´test:unit:preparation-claim-watermark-survives-clock-rollback´
+    #[cfg(unix)]
     #[test]
     fn preparation_claim_watermark_survives_clock_rollback() {
         let root =
@@ -369,5 +438,21 @@ mod tests {
             [] as [Row; 0]
         );
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Neither host reads the table of the other, not even an empty one.
+    ///
+    /// ´claim:runworker:a-run-table-with-the-other-hosts-header-is-refused-even-when-empty´
+    /// ´test:unit:a-run-table-of-the-other-host-is-refused´
+    #[test]
+    fn a_run_table_of_the_other_host_is_refused() {
+        const FOREIGN: &str = if cfg!(unix) { "slot" } else { "uid" };
+        let foreign = HEADER.replacen(NUMBER, FOREIGN, 1);
+        assert_eq!(decode(&format!("{HEADER}\n")), Ok(Vec::new()));
+        for rows in ["", "1\trw1\t\t\t\t1\n"] {
+            let refusal = decode(&format!("{foreign}\n{rows}")).expect_err("foreign table");
+            assert_eq!(refusal.status(), 4);
+            assert_eq!(refusal.message(), HEADER_REFUSAL);
+        }
     }
 }

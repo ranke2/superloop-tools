@@ -1,4 +1,11 @@
 //! Exact-path transport to the calling loop's private request journal.
+//!
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`windows_helper_refusal_of_the_host_keeps_its_name`] |  | — |
+//! | [`windows_layer_refusals_carry_the_listed_words`] |  | — |
 
 use crate::GatewayError;
 use request_core::Request;
@@ -12,7 +19,51 @@ fn failure(detail: impl Into<String>) -> GatewayError {
     GatewayError::RequestChannel(detail.into())
 }
 
-fn is_commit_conflict(error: &GatewayError) -> bool {
+/// The error of a helper that ended without success, from its diagnostic.
+#[cfg(unix)]
+fn helper_failure(diagnostic: String) -> GatewayError {
+    failure(diagnostic)
+}
+
+/// Words by which the helper and the platform layer below it name a refusal of the host.
+#[cfg(windows)]
+const HOST_REFUSALS: [&str; 7] = [
+    "access-policy-mismatch",
+    "durability-undeclared",
+    "host-unsupported",
+    "identity-strength-insufficient",
+    "name-not-representable",
+    "unmeasured-combination",
+    "untrusted-replacer",
+];
+
+/// The error of a helper that ended without success, from its diagnostic.
+///
+/// The helper names a refusal of the host by the class of its diagnostic object, or by a word
+/// before a colon in the detail of a general class. That refusal keeps its name, because a
+/// repeated call cannot succeed. A conflict or an uncertain commit stays one whatever its detail
+/// says, because the caller then reads the journal to learn whether its change is stored.
+#[cfg(windows)]
+fn helper_failure(diagnostic: String) -> GatewayError {
+    let record = serde_json::from_str::<Value>(&diagnostic).unwrap_or_default();
+    let (Some(class), Some(detail)) = (record["class"].as_str(), record["detail"].as_str()) else {
+        return failure(diagnostic);
+    };
+    let mut parts = detail.split(": ");
+    match class {
+        "requests-conflict" | "requests-commit-uncertain" => failure(diagnostic),
+        word if HOST_REFUSALS.contains(&word) && !detail.starts_with(&format!("{word}: ")) => {
+            GatewayError::RequestHostUnsupported(format!("{word}: {detail}"))
+        }
+        _ if parts.any(|part| HOST_REFUSALS.contains(&part)) => {
+            GatewayError::RequestHostUnsupported(detail.to_owned())
+        }
+        _ => failure(diagnostic),
+    }
+}
+
+/// Whether the helper reports a changed stored state or a commit of unknown outcome.
+pub fn is_commit_conflict(error: &GatewayError) -> bool {
     let GatewayError::RequestChannel(detail) = error else {
         return false;
     };
@@ -167,6 +218,8 @@ impl RequestChannel {
         input: Option<&Value>,
     ) -> Result<Value, GatewayError> {
         let mut command = Command::new(&self.helper);
+        #[cfg(windows)]
+        crate::windows::own_console_group(&mut command);
         command.arg(phase);
         if matches!(phase, "--owner-scoped-preview" | "--owner-scoped-commit") {
             command.arg(action);
@@ -224,7 +277,9 @@ impl RequestChannel {
             .map_err(|error| failure(error.to_string()))?;
         read.map_err(|error| failure(error.to_string()))?;
         if !status?.success() {
-            return Err(failure(String::from_utf8_lossy(&diagnostic).into_owned()));
+            return Err(helper_failure(
+                String::from_utf8_lossy(&diagnostic).into_owned(),
+            ));
         }
         written.map_err(|error| failure(error.to_string()))?;
         if output.len() as u64 > CAP || diagnostic.len() > 65_536 {
@@ -232,5 +287,115 @@ impl RequestChannel {
         }
         serde_json::from_slice(&output)
             .map_err(|error| failure(format!("invalid helper reply: {error}")))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use superloop_cli_common::platform::access::AccessError;
+    use superloop_cli_common::platform::confine::ConfineError;
+    use superloop_cli_common::platform::dir::DirError;
+    use superloop_cli_common::platform::identity::IdentityError;
+    use superloop_cli_common::platform::lock::LockError;
+    use superloop_cli_common::platform::validate_component;
+
+    /// The class or a word before a colon names a host refusal. A conflict and an uncertain commit
+    /// stay what they are, and text that merely mentions a word stays a failed request.
+    ///
+    /// ´test:unit:windows-helper-refusal-of-the-host-keeps-its-name´
+    #[test]
+    fn windows_helper_refusal_of_the_host_keeps_its_name() {
+        let answer = |class: &str, detail: &str| {
+            helper_failure(json!({"class":class,"detail":detail}).to_string() + "\n")
+        };
+        for word in HOST_REFUSALS {
+            let named = format!("{word}: the property");
+            let wrapped = format!("loop registry entry fixture: {named}");
+            for (class, detail, expected) in [
+                (word, "the property", &named),
+                (word, &named, &named),
+                ("requests-helper", &named, &named),
+                ("requests-permission", &wrapped, &wrapped),
+                ("requests-storage", &wrapped, &wrapped),
+            ] {
+                let error = answer(class, detail);
+                assert!(matches!(error, GatewayError::RequestHostUnsupported(_)));
+                assert_eq!(&error.to_string(), expected);
+            }
+            for class in ["requests-conflict", "requests-commit-uncertain"] {
+                assert!(is_commit_conflict(&answer(class, &named)), "{class}");
+            }
+            for detail in [
+                format!("the property {word}"),
+                format!("unknown field `{word}`, expected `schema`"),
+            ] {
+                assert!(matches!(
+                    answer("requests-helper", &detail),
+                    GatewayError::RequestChannel(_)
+                ));
+            }
+        }
+        let refusal = "host-unsupported: requests-helper requires a request store";
+        for diagnostic in [refusal, "", r#"{"class":"host-unsupported"}"#] {
+            assert!(matches!(
+                helper_failure(diagnostic.to_owned()),
+                GatewayError::RequestChannel(detail) if detail == diagnostic
+            ));
+        }
+    }
+
+    /// The texts that the platform layer gives its refusals, behind the path that the helper puts
+    /// before them, are recognised by every listed word. `durability-undeclared` is a class of the
+    /// helper itself. A held, an absent and an inexpressible object is a failure and no refusal of
+    /// the host.
+    ///
+    /// ´test:unit:windows-layer-refusals-carry-the-listed-words´
+    #[test]
+    fn windows_layer_refusals_carry_the_listed_words() {
+        let found = || "other accounts modify".to_owned();
+        let answer = |detail: &str| {
+            let detail = format!(r"D:\loops\alpha: {detail}");
+            helper_failure(json!({"class":"requests-helper","detail":detail}).to_string())
+        };
+        let refusals = [
+            AccessError::Mismatch {
+                expected: "owner full".to_owned(),
+                found: found(),
+            }
+            .to_string(),
+            AccessError::UntrustedReplacer { found: found() }.to_string(),
+            IdentityError::RoleUnavailable("loop").to_string(),
+            IdentityError::RoleName.to_string(),
+            IdentityError::EntryNotInForce.to_string(),
+            LockError::Unsupported("a lock file").to_string(),
+            ConfineError::Unmeasured("the requested form".to_owned()).to_string(),
+            validate_component("nul".as_ref())
+                .expect_err("device name")
+                .to_string(),
+        ];
+        for refusal in &refusals {
+            assert!(
+                matches!(answer(refusal), GatewayError::RequestHostUnsupported(_)),
+                "{refusal}"
+            );
+        }
+        for word in HOST_REFUSALS {
+            assert!(
+                word == "durability-undeclared"
+                    || refusals.iter().any(|refusal| refusal.starts_with(word)),
+                "{word}"
+            );
+        }
+        for failure in [
+            DirError::Busy.to_string(),
+            DirError::NotFound.to_string(),
+            AccessError::NotExpressible { found: found() }.to_string(),
+        ] {
+            assert!(
+                matches!(answer(&failure), GatewayError::RequestChannel(_)),
+                "{failure}"
+            );
+        }
     }
 }

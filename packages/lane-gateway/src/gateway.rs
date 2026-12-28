@@ -28,6 +28,11 @@ use crate::types::{
     ResultVerdict, parse_request, safe_lane_name,
 };
 
+#[cfg(windows)]
+pub use crate::windows::replace_state_file;
+#[cfg(windows)]
+use crate::windows::{admit_state_root, prepare_state_root, state_is_inside, verify_layout};
+
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Filesystem-backed offline gateway trust core.
@@ -63,17 +68,24 @@ impl Gateway {
     /// Create a gateway from `LANE_GATEWAY_STATE`, falling back to the
     /// standard user state directory.
     ///
+    /// The home directory is `HOME` on Unix and the user profile directory on
+    /// Windows, where `HOME` is not read.
+    ///
     /// # Errors
     ///
     /// Returns an error when neither state-directory environment variable can
-    /// provide the default's home directory.
+    /// provide the default's home directory. On Windows it also refuses an
+    /// existing state directory whose access rules let another account change it.
     pub fn from_environment() -> Result<Self, GatewayError> {
-        Ok(Self::from_environment_values(
+        let gateway = Self::from_environment_values(
             std::env::var_os("LANE_GATEWAY_STATE").map(PathBuf::from),
             std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
-            std::env::var_os("HOME").map(PathBuf::from),
+            user_home(),
         )?
-        .with_request_channel(crate::RequestChannel::configured()?))
+        .with_request_channel(crate::RequestChannel::configured()?);
+        #[cfg(windows)]
+        admit_state_root(&gateway.absolute_state_dir()?)?;
+        Ok(gateway)
     }
 
     /// Resolve raw environment values into the configured gateway state root.
@@ -142,7 +154,7 @@ impl Gateway {
 
         let state_dir = lexical_normalize(&self.absolute_state_dir()?);
         let worktree = lexical_normalize(&registration.worktree);
-        if state_dir.starts_with(worktree) {
+        if state_is_inside(&state_dir, &worktree)? {
             return Err(GatewayError::Registration(RegistrationRefusal::new(
                 RegistrationRule::StateInsideWorktree,
             )));
@@ -521,8 +533,13 @@ impl Gateway {
             }
             Err(source) => return Err(GatewayError::io("read_registration", source)),
         };
-        Registration::from_toml(&source)
-            .map_err(|_refusal| GatewayError::CorruptState("registration"))
+        let registration = Registration::from_toml(&source)
+            .map_err(|_refusal| GatewayError::CorruptState("registration"))?;
+        // Windows opens the file of another lane whose name differs in case only.
+        if cfg!(windows) && registration.lane != lane {
+            return Err(GatewayError::UnregisteredLane);
+        }
+        Ok(registration)
     }
 
     pub(crate) fn latest_snapshot(
@@ -567,7 +584,7 @@ impl Gateway {
             return Err(GatewayError::io("write_registration_update", source));
         }
         drop(file);
-        if let Err(source) = fs::rename(&temporary, path) {
+        if let Err(source) = replace_state_file(&temporary, &path) {
             drop(fs::remove_file(&temporary));
             return Err(GatewayError::io("publish_registration_update", source));
         }
@@ -760,7 +777,7 @@ impl Gateway {
         }
         drop(file);
 
-        if let Err(source) = fs::rename(&temporary, self.watermark_path(lane)) {
+        if let Err(source) = replace_state_file(&temporary, &self.watermark_path(lane)) {
             drop(fs::remove_file(&temporary));
             return Err(GatewayError::io("publish_watermark", source));
         }
@@ -844,6 +861,9 @@ impl Gateway {
     }
 
     pub(crate) fn ensure_layout(&self) -> Result<(), GatewayError> {
+        // A new layout inherits the rule of the root. An existing one can carry another.
+        #[cfg(windows)]
+        let root = prepare_state_root(&self.absolute_state_dir()?)?;
         for directory in [
             self.registrations_dir(),
             self.audit_dir(),
@@ -855,6 +875,8 @@ impl Gateway {
             fs::create_dir_all(directory)
                 .map_err(|source| GatewayError::io("create_state_layout", source))?;
         }
+        #[cfg(windows)]
+        verify_layout(&root)?;
         Ok(())
     }
 
@@ -966,6 +988,31 @@ fn read_lane_lock(path: &Path) -> StoredLaneLock {
         Err(source) if source.kind() == io::ErrorKind::NotFound => StoredLaneLock::Missing,
         Err(_source) => StoredLaneLock::MalformedOrUnreadable,
     }
+}
+
+/// The home directory of the default state root: `HOME`, unset or not.
+#[cfg(unix)]
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The home directory of the default state root: the profile directory of the user.
+#[cfg(windows)]
+fn user_home() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/// Replace a state file by its finished sibling with one rename.
+#[cfg(unix)]
+pub fn replace_state_file(staged: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(staged, target)
+}
+
+/// Whether the normalized state root lies in the normalized worktree.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // The Windows sibling can fail.
+fn state_is_inside(state: &Path, worktree: &Path) -> Result<bool, GatewayError> {
+    Ok(state.starts_with(worktree))
 }
 
 /// Observe a lock holder; PID reuse deliberately keeps a lock live.
@@ -1175,6 +1222,15 @@ pub enum GatewayError {
     ClockBeforeEpoch,
     /// System time cannot fit the audit timestamp field.
     ClockOverflow,
+    /// This host lacks a property that the command's contract requires.
+    HostUnsupported {
+        /// Command that refused.
+        command: &'static str,
+        /// Property the host cannot establish.
+        property: &'static str,
+    },
+    /// The request helper refused this host. Holds its refusal with the word that names it.
+    RequestHostUnsupported(String),
     /// Filesystem operation failed.
     Io {
         /// Stable operation class without a caller-controlled path.
@@ -1259,6 +1315,10 @@ impl fmt::Display for GatewayError {
             Self::ClockBeforeEpoch | Self::ClockOverflow => {
                 formatter.write_str("audit clock is unavailable")
             }
+            Self::HostUnsupported { command, property } => {
+                write!(formatter, "host-unsupported: {command} requires {property}")
+            }
+            Self::RequestHostUnsupported(refusal) => formatter.write_str(refusal),
             Self::Io { operation, .. } => write!(formatter, "gateway {operation} failed"),
         }
     }

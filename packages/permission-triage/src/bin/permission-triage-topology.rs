@@ -11,7 +11,7 @@ use permission_triage::{ProbeStatus, run_topology_probe};
 const USAGE: &str =
     "usage: permission-triage-topology --fixture-root DIR [--verdict FILE] [--test-roster ROSTER]";
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     superloop_machine_output::version_or_exit(
         "permission-triage-topology",
         env!("CARGO_PKG_VERSION"),

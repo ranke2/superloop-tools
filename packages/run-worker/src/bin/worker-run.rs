@@ -1,8 +1,26 @@
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     superloop_machine_output::version_or_exit("worker-run", env!("CARGO_PKG_VERSION"), None);
-    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    run(std::env::args_os().skip(1).collect())
+}
+
+/// Run one command line. The driver starts below the normal priority by its own plan.
+#[cfg(windows)]
+fn run(arguments: Vec<OsString>) -> ExitCode {
+    ExitCode::from(run_worker::run_worker_entry(
+        arguments,
+        &run_worker::windows::app::Environment::from_process(),
+        &mut run_worker::windows::app::ProcessHost,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ))
+}
+
+/// Run a private mail entry or a public command through the process runner.
+#[cfg(unix)]
+fn run(arguments: Vec<OsString>) -> ExitCode {
     if arguments.first().is_some_and(|argument| {
         argument == "_mail-worker-birth"
             || argument == "_mail-worker-home"

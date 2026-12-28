@@ -1,3 +1,6 @@
+// Linux fixtures; windows_assemble.rs covers Windows.
+#![cfg(target_os = "linux")]
+
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 

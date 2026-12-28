@@ -2,6 +2,8 @@
 //! remains an execution claim, never an alternative human decision channel.
 
 use std::fs;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 
 use execute_command::escalation::{Answer, ReviewAnswer, validate_answer};
 use execute_command::process::{
@@ -16,11 +18,29 @@ use crate::{
     AuditEvent, Gateway, GatewayError, OperationResult, ParkedProposal, Registration, ServeConfig,
 };
 
+#[cfg(windows)]
+use crate::windows::retire_proposal;
+
 fn failure(detail: impl Into<String>) -> GatewayError {
     GatewayError::RequestChannel(detail.into())
 }
 
+/// Make the names in a directory durable.
+#[cfg(unix)]
+fn sync_directory(path: &Path, operation: &'static str) -> Result<(), GatewayError> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| GatewayError::io(operation, error))
+}
+
+/// Move a migrated proposal body into recovery with one rename.
+#[cfg(unix)]
+fn retire_proposal(source: &Path, target: &Path) -> Result<(), GatewayError> {
+    fs::rename(source, target).map_err(|error| GatewayError::io("retire_migrated_proposal", error))
+}
+
 impl Gateway {
+    #[cfg(unix)]
     pub(crate) fn service_guard(&self) -> Result<nix::fcntl::Flock<fs::File>, GatewayError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         self.ensure_layout()?;
@@ -33,8 +53,14 @@ impl Gateway {
             |(_, error)| failure(format!("gateway service or migration is active: {error}")),
         )
     }
+    /// The path whose bytes identify this gateway: the state root as configured.
+    #[cfg(unix)]
+    fn identity_path(&self) -> Result<PathBuf, GatewayError> {
+        self.absolute_state_dir()
+    }
+
     fn gateway_identity(&self) -> Result<String, GatewayError> {
-        let root = self.absolute_state_dir()?;
+        let root = self.identity_path()?;
         Ok(request_core::request_id(
             root.as_os_str().as_encoded_bytes(),
         ))
@@ -102,6 +128,14 @@ impl Gateway {
     pub fn migrate_proposals(&self) -> Result<serde_json::Value, GatewayError> {
         let _guard = self.service_guard()?;
         let proposals = self.legacy_proposal_bodies(None)?;
+        // A refusal by the request helper must not follow the move of another proposal.
+        #[cfg(windows)]
+        for proposal in &proposals {
+            if !self.resolution_exists(&proposal.lane, proposal.seq)? {
+                self.admit_request_journal()?;
+                break;
+            }
+        }
         let mut moved = 0;
         for proposal in proposals {
             let _lock = self.lock_lane(&proposal.lane)?;
@@ -132,16 +166,16 @@ impl Gateway {
                 fs::remove_file(&source)
                     .map_err(|error| GatewayError::io("retire_migrated_proposal", error))?;
             } else {
-                fs::rename(&source, &target)
-                    .map_err(|error| GatewayError::io("retire_migrated_proposal", error))?;
+                retire_proposal(&source, &target)?;
             }
-            fs::File::open(&recovery)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| GatewayError::io("sync_proposal_recovery", error))?;
-            if let Some(parent) = source.parent() {
-                fs::File::open(parent)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|error| GatewayError::io("sync_proposal_retirement", error))?;
+            // Windows requests write-through of the recovery copy instead. A removal that
+            // a power loss undoes is repeated by the next migration.
+            #[cfg(unix)]
+            {
+                sync_directory(&recovery, "sync_proposal_recovery")?;
+                if let Some(parent) = source.parent() {
+                    sync_directory(parent, "sync_proposal_retirement")?;
+                }
             }
             moved += 1;
         }
@@ -386,8 +420,15 @@ impl ProposalCustody for CommonProposalCustody<'_> {
 
     fn recover(&mut self) -> Result<OperationResult, GatewayError> {
         let proposal = self.proposal()?;
-        self.gateway
-            .reconcile_open_proposals(self.config.result_size_limit_bytes())?;
+        let unsettled = self
+            .gateway
+            .reconcile_proposals(self.config.result_size_limit_bytes())?;
+        if let Some((_, error)) = unsettled
+            .into_iter()
+            .find(|(other, _)| other.lane == proposal.lane && other.seq == proposal.seq)
+        {
+            return Err(error);
+        }
         self.gateway
             .audit_records(&proposal.lane)?
             .into_iter()

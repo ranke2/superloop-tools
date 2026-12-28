@@ -6,17 +6,23 @@
 //! `configured_hook_ceiling` and the verified proof in `PERMISSION_TRIAGE_NESTED`.
 //! `adapt_hook` itself remains a pure response adapter.
 
+#[cfg(unix)]
+use std::borrow::Cow;
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs;
+#[cfg(any(unix, test))]
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use execute_command::checks::{ScopeProjectionError, scope_projection};
+use execute_command::checks::{ScopeProjectionError, ScopeWord, scope_projection};
 use execute_command::record::{HookRecordFailure, hook_record_failure};
+#[cfg(unix)]
 use loop_home::allocations::{Allocations, allocations_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -26,15 +32,29 @@ use crate::journal::{
     LOCK_BUDGET_FLOOR, LOCK_WAIT, journal_filename, request_digest, verdict_event_id,
 };
 use crate::model::{Classification, ModelError, ModelResult, run_model_at_root};
+#[cfg(unix)]
 use crate::proc;
 use crate::request::{DecodeResult, PermissionRequest, Scope, decode_request};
 use crate::role::{
-    CallerRole, ESTATE_UID_VARIABLE, LOOP_REGISTRY_VARIABLE, Registry, RegistryError,
-    effective_uid, load_registry_with_estate_uid, resolve_role,
+    CallerRole, HeldDirectory, LOOP_REGISTRY_VARIABLE, Registry, RegistryError, effective_uid,
+    resolve_role,
 };
+#[cfg(unix)]
+use crate::role::{ESTATE_UID_VARIABLE, load_registry_with_estate_uid};
 use crate::rubric::{
     GENERAL_RUBRIC_DIGEST, Prompt, RubricError, RubricSource, load_rubrics_for_domain,
     rubric_root_matches, rubric_root_spans,
+};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::verify_nesting_guard;
+#[cfg(windows)]
+use windows::{
+    NESTING_GUARD_FAILURE, UNCHECKED_POWERSHELL, has_host_separator, host_estate_operation,
+    load_caller_registry, local_scope_path, may_lose_separator, remote_path, scope_word_views,
+    validate_allocation_snapshot,
 };
 
 /// Maximum serialized permission-decision reason size.
@@ -46,6 +66,7 @@ pub const HOOK_CEILING_MS: u64 = 60_000;
 const HOOK_CEILING_VARIABLE: &str = "PERMISSION_TRIAGE_HOOK_CEILING_MS";
 /// Required environment key selecting observation or permission enforcement.
 pub const MODE_VARIABLE: &str = "PERMISSION_TRIAGE_MODE";
+#[cfg(unix)]
 const NESTING_GUARD_FAILURE: &str =
     "infrastructure-failure: nesting guard failed; no policy judgment was made";
 const ELLIPSIS: &str = "…";
@@ -752,7 +773,7 @@ pub trait EscalationSink {
     }
 
     /// Duplicate the caller-loop root descriptor for classifier working-directory setup.
-    fn classifier_root(&self) -> Option<File> {
+    fn classifier_root(&self) -> Option<HeldDirectory> {
         None
     }
 
@@ -817,6 +838,9 @@ pub trait EscalationSink {
 pub enum ReductionError {
     /// A safety-relevant target is missing or has the wrong type.
     MissingSafetyTarget,
+    /// The tool runs a `PowerShell` command, whose text nothing here can check.
+    #[cfg(windows)]
+    UncheckedPowerShell,
 }
 
 impl fmt::Display for ReductionError {
@@ -826,6 +850,8 @@ impl fmt::Display for ReductionError {
                 formatter,
                 "a required safety-relevant target is missing or has the wrong type"
             ),
+            #[cfg(windows)]
+            Self::UncheckedPowerShell => formatter.write_str(UNCHECKED_POWERSHELL),
         }
     }
 }
@@ -903,6 +929,7 @@ pub enum NestingGuard {
 }
 
 /// Verify the optional nesting proof from process identity available through `/proc`.
+#[cfg(unix)]
 #[must_use]
 pub fn verify_nesting_guard(value: Option<&OsStr>) -> NestingGuard {
     verify_nesting_guard_with(
@@ -914,7 +941,7 @@ pub fn verify_nesting_guard(value: Option<&OsStr>) -> NestingGuard {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn verify_nesting_guard_for_test(
     value: Option<&OsStr>,
     read_self_stat: impl Fn() -> io::Result<Vec<u8>>,
@@ -925,6 +952,7 @@ pub(crate) fn verify_nesting_guard_for_test(
     verify_nesting_guard_with(value, read_self_stat, read_stat, read_exe, current_exe)
 }
 
+#[cfg(unix)]
 fn verify_nesting_guard_with(
     value: Option<&OsStr>,
     read_self_stat: impl Fn() -> io::Result<Vec<u8>>,
@@ -973,6 +1001,7 @@ fn canonical_decimal(field: &str) -> bool {
         && (field.len() == 1 || !field.starts_with('0'))
 }
 
+#[cfg(unix)]
 fn named_pid_is_ancestor(
     named_pid: u32,
     read_self_stat: &impl Fn() -> io::Result<Vec<u8>>,
@@ -1078,13 +1107,10 @@ pub fn execute_invocation<S: EscalationSink + ?Sized>(
             let decoded = match hook_input {
                 Ok(input) => decode_request(input),
                 Err(error) => {
-                    let registry = load_registry_with_estate_uid(
-                        env::var_os(LOOP_REGISTRY_VARIABLE),
-                        env::var_os(ESTATE_UID_VARIABLE),
-                    )
-                    .ok()
-                    .flatten()
-                    .filter(|registry| !registry.entries().is_empty());
+                    let registry = load_caller_registry()
+                        .ok()
+                        .flatten()
+                        .filter(|registry| !registry.entries().is_empty());
                     sink.configure(registry.as_ref(), &CallerRole::Unknown);
                     return serialize_hook_outcome(
                         mode,
@@ -1307,13 +1333,19 @@ fn run_pipeline<S: EscalationSink + ?Sized>(
     outcome
 }
 
+/// Load the configured registry with the estate's declaration by uid.
+#[cfg(unix)]
+fn load_caller_registry() -> Result<Option<Registry>, RegistryError> {
+    load_registry_with_estate_uid(
+        env::var_os(LOOP_REGISTRY_VARIABLE),
+        env::var_os(ESTATE_UID_VARIABLE),
+    )
+}
+
 fn resolve_caller_context(
     decoded: &DecodeResult,
 ) -> Result<(CallerRole, Vec<PathBuf>, Option<Registry>), &'static str> {
-    let registry = match load_registry_with_estate_uid(
-        env::var_os(LOOP_REGISTRY_VARIABLE),
-        env::var_os(ESTATE_UID_VARIABLE),
-    ) {
+    let registry = match load_caller_registry() {
         Ok(registry) => registry.filter(|registry| !registry.entries().is_empty()),
         Err(RegistryError::GenerationChanged) => return Err("loop registry generation changed"),
         Err(_error) => None,
@@ -1353,6 +1385,7 @@ fn resolve_caller_context(
     Ok((role, peers, registry))
 }
 
+#[cfg(unix)]
 fn validate_allocation_snapshot(registry: &Registry) -> Result<(), &'static str> {
     let uid = effective_uid().map_err(|_error| "allocation snapshot identity failed")?;
     if registry
@@ -1864,7 +1897,8 @@ fn decoded_request(decoded: &DecodeResult) -> Option<&PermissionRequest> {
 /// # Errors
 ///
 /// Returns [`ReductionError`] when a safety-relevant target cannot be represented without copying
-/// arbitrary input.
+/// arbitrary input, and on Windows for the `PowerShell` tool: its field names alone would hide the
+/// command from the model.
 pub fn reduced_action(request: &PermissionRequest) -> Result<String, ReductionError> {
     if let Some(bash) = request.bash() {
         return Ok(bash.command().to_owned());
@@ -1894,6 +1928,8 @@ pub fn reduced_action(request: &PermissionRequest) -> Result<String, ReductionEr
         "SearchPlugins" | "SearchSkills" => keywords_action(request.tool_name(), input, true),
         "Artifact" => artifact_action(input),
         "Monitor" => monitor_action(input),
+        #[cfg(windows)]
+        "PowerShell" => Err(ReductionError::UncheckedPowerShell),
         tool if tool.starts_with("mcp__") => mcp_action(tool, input),
         _ => unknown_action(request.tool_name(), input),
     }
@@ -2411,6 +2447,8 @@ const fn reduction_error_summary(error: ReductionError) -> &'static str {
         ReductionError::MissingSafetyTarget => {
             "a required safety-relevant target is missing or invalid"
         }
+        #[cfg(windows)]
+        ReductionError::UncheckedPowerShell => UNCHECKED_POWERSHELL,
     }
 }
 
@@ -2923,11 +2961,18 @@ fn assess_scope(
 }
 
 fn shell_scope(command: &str, context: &ScopeContext<'_>) -> ScopeFloor {
-    shell_scope_projection(scope_projection(command), context)
+    let projection = scope_projection(command);
+    if projection
+        .as_ref()
+        .is_ok_and(|words| may_lose_separator(command, words))
+    {
+        return ScopeFloor::Estate;
+    }
+    shell_scope_projection(projection, context)
 }
 
 fn shell_scope_projection(
-    projection: Result<Vec<execute_command::checks::ScopeWord>, ScopeProjectionError>,
+    projection: Result<Vec<ScopeWord>, ScopeProjectionError>,
     context: &ScopeContext<'_>,
 ) -> ScopeFloor {
     let scoped_words = match projection {
@@ -2945,13 +2990,17 @@ fn shell_scope_projection(
     }) {
         return ScopeFloor::Estate;
     }
-    if estate_operation(&words) {
+    if estate_operation(&words) || host_estate_operation(&scoped_words) {
         return ScopeFloor::Estate;
     }
     let mut result = ScopeFloor::Loop;
     for scoped in &scoped_words {
-        for word in scope_path_views(&scoped.text) {
-            if !word.starts_with('-') || word.contains('=') || word.contains('/') {
+        for word in scope_word_views(scoped) {
+            if !word.starts_with('-')
+                || word.contains('=')
+                || word.contains('/')
+                || has_host_separator(scoped)
+            {
                 let floor = if scoped.remote {
                     remote_scope_path(word, context)
                 } else if local_scope_path(word, context) {
@@ -2968,6 +3017,24 @@ fn shell_scope_projection(
         }
     }
     result
+}
+
+/// A backslash separates no names here, so its loss changes no operand's directory.
+#[cfg(unix)]
+const fn may_lose_separator(_command: &str, _words: &[ScopeWord]) -> bool {
+    false
+}
+
+/// The slash is the only separator here, and the caller looks for it itself.
+#[cfg(unix)]
+const fn has_host_separator(_word: &ScopeWord) -> bool {
+    false
+}
+
+/// The parts of one word that can be operand paths.
+#[cfg(unix)]
+fn scope_word_views(word: &ScopeWord) -> Vec<&str> {
+    scope_path_views(&word.text)
 }
 
 fn scope_path_views(word: &str) -> Vec<&str> {
@@ -2992,11 +3059,11 @@ fn scope_path_views(word: &str) -> Vec<&str> {
     views
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn scope_with_interpretation_for_test(
     command: &str,
     checkout: &Path,
-    interpretation: Result<Vec<execute_command::checks::ScopeWord>, ScopeProjectionError>,
+    interpretation: Result<Vec<ScopeWord>, ScopeProjectionError>,
 ) -> Scope {
     let context = ScopeContext {
         cwd: checkout,
@@ -3078,6 +3145,12 @@ fn estate_operation(words: &[String]) -> bool {
     })
 }
 
+/// Program names are case-sensitive and carry no extension here, so the shared list is complete.
+#[cfg(unix)]
+const fn host_estate_operation(_words: &[ScopeWord]) -> bool {
+    false
+}
+
 fn operation_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -3141,6 +3214,12 @@ fn estate_path(path: &Path) -> bool {
     .any(|root| path.starts_with(root))
 }
 
+/// The path that a word names on the remote host.
+#[cfg(unix)]
+fn remote_path(value: &str) -> Cow<'_, Path> {
+    Cow::Borrowed(Path::new(value))
+}
+
 fn remote_scope_path(value: &str, context: &ScopeContext<'_>) -> ScopeFloor {
     let value = value.split_once('=').map_or(value, |(_, target)| target);
     if matches!(
@@ -3152,7 +3231,8 @@ fn remote_scope_path(value: &str, context: &ScopeContext<'_>) -> ScopeFloor {
     if value.is_empty() || value.contains(['$', '`', '*', '?', '~', '@']) || value.contains("://") {
         return ScopeFloor::Estate;
     }
-    let path = Path::new(value);
+    let path = remote_path(value);
+    let path = path.as_ref();
     // Reject parent components before normalization or prefix matching, including relative words.
     if path
         .components()
@@ -3163,7 +3243,7 @@ fn remote_scope_path(value: &str, context: &ScopeContext<'_>) -> ScopeFloor {
     if estate_path(path) || protected_name(path) {
         return ScopeFloor::Estate;
     }
-    if !path.is_absolute() {
+    if !execute_command::posix::is_absolute(value) {
         // Operand roles are not known: ordinary relative words retain the existing approximation,
         // without assigning them a caller-local base or exempting protected remote names.
         return ScopeFloor::Loop;
@@ -3186,6 +3266,7 @@ fn remote_scope_path(value: &str, context: &ScopeContext<'_>) -> ScopeFloor {
     }
 }
 
+#[cfg(unix)]
 fn local_scope_path(value: &str, context: &ScopeContext<'_>) -> bool {
     let cwd = context.cwd;
     let checkout = context.checkout;
@@ -3294,6 +3375,7 @@ fn permission_settings_path(path: &Path) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn protected_name_outside_checkout(path: &Path, checkout: &Path) -> bool {
     if path.starts_with(checkout) {
         return false;
@@ -3586,23 +3668,23 @@ mod lock_denial_tests {
     /// ´test:unit:approval-lookup-only-lock-refusal-names-cause-and-next-step´
     #[test]
     fn approval_lookup_only_lock_refusal_names_cause_and_next_step() {
+        #[cfg(unix)]
+        let (checkout, caller) = ("/workspace/project", 4_000_000_000);
+        #[cfg(windows)]
+        let (checkout, caller) = (
+            r"C:\workspace\project",
+            effective_uid().expect("own identity"),
+        );
         let entries = BTreeMap::from([(
             "orchestration.env".to_owned(),
-            b"LOOP_NAME=orchestration\nLOOP_CWD=/workspace/project\nLOOP_SID=main\n".to_vec(),
+            format!("LOOP_NAME=orchestration\nLOOP_CWD={checkout}\nLOOP_SID=main\n").into_bytes(),
         )]);
         let registry = crate::parse_registry(b"orchestration.env\n", &entries);
-        let role = crate::resolve_role(
-            Some(&registry),
-            4_000_000_000,
-            "main",
-            "/workspace/project",
-            None,
-            false,
-        );
+        let role = crate::resolve_role(Some(&registry), caller, "main", checkout, None, false);
         assert!(role.is_orchestrator());
         let input = json!({
             "session_id": "main",
-            "cwd": "/workspace/project",
+            "cwd": checkout,
             "permission_mode": "manual",
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",

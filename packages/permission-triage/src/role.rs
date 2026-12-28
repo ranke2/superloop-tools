@@ -2,25 +2,83 @@
 
 //! Pure loop-registry parsing and caller-role resolution with one secure filesystem loader.
 
+#[cfg(unix)]
 pub(crate) use nix::libc::O_NOFOLLOW as OPEN_NO_FOLLOW;
+#[cfg(unix)]
 use nix::libc::{ELOOP, O_DIRECTORY, O_PATH};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use loop_home::registry::Boundary;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::Dir;
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::TokenIdentity;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(all(test, windows))]
+pub(crate) use windows::tests::{Fixture, junction, make_directory, make_file, readable};
+#[cfg(windows)]
+pub use windows::{
+    ALLOCATIONS_LOCK, DIRECTORY_LOCK, ESTATE_LOOP_VARIABLE, GENERATION_POINTER,
+    GENERATIONS_DIRECTORY, HostRefusal, effective_uid, is_beneath, load_registry_with_estate_loop,
+    load_registry_with_estate_uid, local_path, may_be_beneath, reason, registry_from_rows,
+};
+#[cfg(windows)]
+use windows::{
+    absolute_path, marks, names_subagent, normalized_request_cwd, registered_root, registry_name,
+    worker_names,
+};
+#[cfg(windows)]
+pub(crate) use windows::{
+    io_error, open_directory_no_follow, open_plain_root, open_public_root, open_state_root,
+    open_state_root_for_review, require_own_path, worker_role,
+};
+
+/// The kernel's statement about the calling process: its effective uid.
+#[cfg(unix)]
+pub type CallerIdentity = u32;
+/// The kernel's statement about the calling process: the user, container and group
+/// identities of its token. A worker is known by the marker of its run, not by a uid.
+#[cfg(windows)]
+pub type CallerIdentity = TokenIdentity;
+
+/// A validated directory, held by descriptor.
+#[cfg(unix)]
+pub type HeldDirectory = File;
+/// A validated directory, held by a handle that also keeps its name in place.
+#[cfg(windows)]
+pub type HeldDirectory = Dir;
 
 /// The registry selected by the deployment instance.
 pub const LOOP_REGISTRY_VARIABLE: &str = "PERMISSION_TRIAGE_LOOP_REGISTRY";
-/// Decimal uid of the owner of a shared estate registry.
+/// Decimal uid of the owner of a shared estate registry. Windows refuses a value.
 pub const ESTATE_UID_VARIABLE: &str = "PERMISSION_TRIAGE_ESTATE_UID";
+#[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
+#[cfg(unix)]
 const ENTRY_MODE: u32 = 0o600;
+#[cfg(unix)]
 const ESTATE_DIRECTORY_MODE: u32 = 0o755;
+#[cfg(unix)]
 const ESTATE_ENTRY_MODE: u32 = 0o644;
 const MAX_REGISTRY_ENTRIES: usize = 1_024;
 const MAX_DIRECTORY_LISTING_BYTES: usize = 64 * 1_024;
@@ -33,9 +91,15 @@ pub struct RegistryEntry {
     identifier: Option<String>,
     checkout: PathBuf,
     state_root: Option<PathBuf>,
+    #[cfg(unix)]
     uid: Option<u32>,
+    #[cfg(windows)]
+    boundary: Option<Boundary>,
     home: Option<PathBuf>,
+    #[cfg(unix)]
     worker_uids: Option<WorkerBlock>,
+    #[cfg(windows)]
+    workers: Vec<String>,
     allocation_digest: Option<String>,
     allocation_copied_at: Option<String>,
     orchestrator_rubric: Option<PathBuf>,
@@ -64,6 +128,7 @@ impl RegistryEntry {
     ///
     /// Deployment metadata only: a uid a loop could assert by editing its own entry is not an
     /// identity, so no resolution rule reads this field.
+    #[cfg(unix)]
     #[must_use]
     pub const fn uid(&self) -> Option<u32> {
         self.uid
@@ -71,7 +136,7 @@ impl RegistryEntry {
 
     /// Registered private home of the loop.
     ///
-    /// Deployment metadata only, for the same reason as [`Self::uid`]: it records where a loop's
+    /// Deployment metadata only, because a loop could assert it by editing its own entry: it records where a loop's
     /// material lives so a deployment check can test placement against it, and no resolution rule
     /// reads it.
     #[must_use]
@@ -86,6 +151,7 @@ impl RegistryEntry {
     }
 
     /// Run directory owned by a worker uid beneath this loop's registered home.
+    #[cfg(unix)]
     #[must_use]
     pub fn worker_run_root(&self, uid: u32) -> Option<PathBuf> {
         self.home()
@@ -93,6 +159,7 @@ impl RegistryEntry {
     }
 
     /// Worker UID block copied from the allocations ledger into the deployment snapshot.
+    #[cfg(unix)]
     #[must_use]
     pub const fn worker_uids(&self) -> Option<WorkerBlock> {
         self.worker_uids
@@ -115,7 +182,7 @@ impl RegistryEntry {
     /// # Errors
     ///
     /// Rejects absent roots and unsafe directories.
-    pub fn validated_state_root(&self) -> Result<File, RegistryError> {
+    pub fn validated_state_root(&self) -> Result<HeldDirectory, RegistryError> {
         let root = self.state_root_path()?;
         open_state_root(root)
     }
@@ -125,7 +192,7 @@ impl RegistryEntry {
     /// # Errors
     ///
     /// Rejects absent roots and directories that are not private owner-readable roots.
-    pub fn validated_state_root_for_review(&self) -> Result<File, RegistryError> {
+    pub fn validated_state_root_for_review(&self) -> Result<HeldDirectory, RegistryError> {
         let root = self.state_root_path()?;
         open_state_root_for_review(root)
     }
@@ -134,8 +201,10 @@ impl RegistryEntry {
         let root = self
             .state_root()
             .ok_or(RegistryError::StateRoot("LOOP_STATE_ROOT is required"))?;
+        #[cfg(windows)]
+        self.require_comparable_paths()?;
         for authorization in ["local/permissions/domain.md", "local/permissions/owner.md"] {
-            if self.checkout().join(authorization).starts_with(root) {
+            if may_be_beneath(&self.checkout().join(authorization), root) {
                 return Err(RegistryError::StateRoot(
                     "root contains an authorization source",
                 ));
@@ -152,12 +221,14 @@ impl RegistryEntry {
 }
 
 /// Inclusive uid block assigned to one loop's workers.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerBlock {
     base: u32,
     count: u32,
 }
 
+#[cfg(unix)]
 impl WorkerBlock {
     /// Lowest UID in the deployed block.
     #[must_use]
@@ -182,12 +253,14 @@ impl WorkerBlock {
 }
 
 /// Namespace-internal uid and gid capacity of the deployment account.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubordinateMapping {
     uid_count: u32,
     gid_count: u32,
 }
 
+#[cfg(unix)]
 impl SubordinateMapping {
     /// Parse the deployment account and sum all of its matching subordinate ranges.
     ///
@@ -252,6 +325,7 @@ impl SubordinateMapping {
     }
 }
 
+#[cfg(unix)]
 fn subordinate_count(
     file: &'static str,
     bytes: &[u8],
@@ -328,6 +402,7 @@ enum DeploymentAccess {
     Review,
 }
 
+#[cfg(unix)]
 fn reject_duplicate_loop_uid(
     entry: &RegistryEntry,
     peer: &RegistryEntry,
@@ -367,12 +442,15 @@ impl Registry {
         self.validate_deployment_for(DeploymentAccess::Review)
     }
 
-    /// Validate a deployment as a supplied uid, for a caller with write access.
+    /// Validate a deployment as a supplied identity, for a caller with write access.
     ///
     /// # Errors
     ///
     /// Rejects unsafe roots or worker blocks that collide with another principal.
-    pub fn validate_deployment_as(&self, deployment_uid: u32) -> Result<(), RegistryError> {
+    pub fn validate_deployment_as(
+        &self,
+        deployment_uid: CallerIdentity,
+    ) -> Result<(), RegistryError> {
         self.validate_deployment_for_uid(DeploymentAccess::Write, deployment_uid)
     }
 
@@ -381,6 +459,7 @@ impl Registry {
     /// # Errors
     ///
     /// Rejects any loop uid or worker block outside either mapping count.
+    #[cfg(unix)]
     pub fn validate_subordinate_mapping(
         &self,
         mapping: &SubordinateMapping,
@@ -431,7 +510,7 @@ impl Registry {
     fn validate_deployment_for_uid(
         &self,
         access: DeploymentAccess,
-        deployment_uid: u32,
+        deployment_uid: CallerIdentity,
     ) -> Result<(), RegistryError> {
         self.validate_deployment_structure(Some(deployment_uid))?;
         for entry in &self.entries {
@@ -466,23 +545,31 @@ impl Registry {
     /// does not know that principal's uid, so it passes `None` and still checks every other
     /// structural invariant.
     ///
+    /// On Windows every entry also declares its boundary, two loop names differ in more than letter
+    /// case, and an entry that declares the entry service is refused where none issues its marker.
+    /// An entry that declares the lock also names its home and has no workers.
+    ///
     /// # Errors
     ///
     /// Rejects entries without `LOOP_SID`, missing or overlapping roots, nested homes or launch
     /// directories, launch directories in homes, duplicate names, and colliding worker blocks.
+    // Keep the structural rules of both hosts in one reading order.
+    #[allow(clippy::too_many_lines)]
     pub fn validate_deployment_structure(
         &self,
-        deployment_uid: Option<u32>,
+        deployment_uid: Option<CallerIdentity>,
     ) -> Result<(), RegistryError> {
         if self.entries.is_empty() {
             return Err(RegistryError::StateRoot("registry has no deployable loops"));
         }
+        #[cfg(windows)]
+        let deployment_marks = deployment_uid.map_or_else(Vec::new, marks);
         for (index, entry) in self.entries.iter().enumerate() {
             Self::validate_registered_session(entry)?;
             for home_entry in &self.entries {
                 if home_entry
                     .home()
-                    .is_some_and(|home| entry.checkout().starts_with(home))
+                    .is_some_and(|home| may_be_beneath(entry.checkout(), home))
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -494,9 +581,10 @@ impl Registry {
                 }
             }
             for peer in self.entries.iter().take(index) {
+                #[cfg(unix)]
                 reject_duplicate_loop_uid(entry, peer)?;
-                if entry.checkout().starts_with(peer.checkout())
-                    || peer.checkout().starts_with(entry.checkout())
+                if may_be_beneath(entry.checkout(), peer.checkout())
+                    || may_be_beneath(peer.checkout(), entry.checkout())
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -504,7 +592,7 @@ impl Registry {
                     });
                 }
                 if let (Some(home), Some(peer_home)) = (entry.home(), peer.home())
-                    && (home.starts_with(peer_home) || peer_home.starts_with(home))
+                    && (may_be_beneath(home, peer_home) || may_be_beneath(peer_home, home))
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -515,6 +603,9 @@ impl Registry {
                     });
                 }
             }
+            #[cfg(windows)]
+            self.validate_host_identity(index, entry, &deployment_marks)?;
+            #[cfg(unix)]
             if let Some(block) = entry.worker_uids() {
                 if deployment_uid.is_some_and(|uid| block.contains(uid)) {
                     return Err(RegistryError::DeploymentEntry {
@@ -559,8 +650,8 @@ impl Registry {
                             detail: "loop state root: LOOP_STATE_ROOT is required".to_owned(),
                         })?;
                 if peer.name() == entry.name()
-                    || root.starts_with(peer_root)
-                    || peer_root.starts_with(root)
+                    || may_be_beneath(root, peer_root)
+                    || may_be_beneath(peer_root, root)
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -579,12 +670,15 @@ impl Registry {
     /// # Errors
     ///
     /// Names the entry whose root overlaps a home or contains a registered authorization source,
-    /// or whose home contains an authorization source or the estate tree.
+    /// or whose home contains an authorization source or the estate tree. On Windows it also refuses
+    /// every path that cannot be compared: one without a plain local form or with a short 8.3 name.
     pub fn validate_root_layout(
         &self,
         authorization_sources: &[&Path],
         registry_directory: Option<&Path>,
     ) -> Result<(), RegistryError> {
+        #[cfg(windows)]
+        self.require_comparable_paths(authorization_sources, registry_directory)?;
         for entry in &self.entries {
             let root = entry
                 .state_root()
@@ -593,7 +687,7 @@ impl Registry {
                     detail: "LOOP_STATE_ROOT is required".to_owned(),
                 })?;
             for peer in &self.entries {
-                if peer.home().is_some_and(|home| root.starts_with(home)) {
+                if peer.home().is_some_and(|home| may_be_beneath(root, home)) {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
                         detail: format!(
@@ -603,7 +697,7 @@ impl Registry {
                     });
                 }
                 for rubric in ["local/permissions/domain.md", "local/permissions/owner.md"] {
-                    if peer.checkout().join(rubric).starts_with(root) {
+                    if may_be_beneath(&peer.checkout().join(rubric), root) {
                         return Err(RegistryError::DeploymentEntry {
                             entry: entry.name().to_owned(),
                             detail: format!(
@@ -615,7 +709,7 @@ impl Registry {
                 }
                 if peer
                     .orchestrator_rubric()
-                    .is_some_and(|rubric| rubric.starts_with(root))
+                    .is_some_and(|rubric| may_be_beneath(rubric, root))
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -628,7 +722,7 @@ impl Registry {
             }
             if authorization_sources
                 .iter()
-                .any(|source| source.starts_with(root))
+                .any(|source| may_be_beneath(source, root))
             {
                 return Err(RegistryError::DeploymentEntry {
                     entry: entry.name().to_owned(),
@@ -641,7 +735,7 @@ impl Registry {
                 if registry_directory
                     .filter(|directory| authorization_sources.contains(directory))
                     .and_then(Path::parent)
-                    .is_some_and(|estate_tree| estate_tree.starts_with(home))
+                    .is_some_and(|estate_tree| may_be_beneath(estate_tree, home))
                 {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -650,13 +744,13 @@ impl Registry {
                 }
                 if authorization_sources
                     .iter()
-                    .any(|source| source.starts_with(home))
+                    .any(|source| may_be_beneath(source, home))
                     || self.entries.iter().any(|peer| {
                         peer.orchestrator_rubric()
-                            .is_some_and(|rubric| rubric.starts_with(home))
+                            .is_some_and(|rubric| may_be_beneath(rubric, home))
                             || ["local/permissions/domain.md", "local/permissions/owner.md"]
                                 .iter()
-                                .any(|rubric| peer.checkout().join(rubric).starts_with(home))
+                                .any(|rubric| may_be_beneath(&peer.checkout().join(rubric), home))
                     })
                 {
                     return Err(RegistryError::DeploymentEntry {
@@ -680,8 +774,9 @@ impl Registry {
                 let owner_directory = owner_rubric.and_then(Path::parent);
                 if !owner_directory.is_some_and(|directory| {
                     directory != Path::new("/")
-                        && rubric.starts_with(directory)
-                        && rubric != directory
+                        && (cfg!(unix) || directory.parent().is_some())
+                        && is_beneath(rubric, directory)
+                        && !is_beneath(directory, rubric)
                 }) {
                     return Err(RegistryError::DeploymentEntry {
                         entry: entry.name().to_owned(),
@@ -749,7 +844,8 @@ impl ResolvedLoop {
         self.stale_session
     }
 
-    /// Whether the caller was selected by its registered worker uid block.
+    /// Whether the caller was selected by its registered worker uid block, or on Windows by the
+    /// marker of a registered worker.
     #[must_use]
     pub const fn worker(&self) -> bool {
         self.worker
@@ -948,6 +1044,9 @@ pub enum RegistryError {
     IncompleteGeneration,
     /// The bounded registry snapshot exceeded its entry or byte cap.
     TooLarge,
+    /// A refusal that only the Windows access rules, names and roles can produce.
+    #[cfg(windows)]
+    Host(HostRefusal),
 }
 
 impl fmt::Display for RegistryError {
@@ -1055,6 +1154,8 @@ impl fmt::Display for RegistryError {
                 )
             }
             Self::TooLarge => write!(formatter, "loop registry exceeds its bounded read cap"),
+            #[cfg(windows)]
+            Self::Host(refusal) => refusal.fmt(formatter),
         }
     }
 }
@@ -1068,6 +1169,8 @@ impl std::error::Error for RegistryError {
             Self::EstateComponentRead { source, .. } | Self::SubordinateFileRead { source, .. } => {
                 Some(source)
             }
+            #[cfg(windows)]
+            Self::Host(refusal) => refusal.source(),
             Self::StateRoot(_)
             | Self::DeploymentEntry { .. }
             | Self::SubordinateMapping { .. }
@@ -1112,10 +1215,13 @@ pub fn parse_registry(listing: &[u8], entry_texts: &BTreeMap<String, Vec<u8>>) -
 }
 
 /// Resolve one caller role from supplied registry and request values.
+///
+/// On Windows a caller that carries exactly one registered worker marker is that loop's worker. A
+/// caller with several, and a confined caller with none, stay unknown.
 #[must_use]
 pub fn resolve_role(
     registry: Option<&Registry>,
-    effective_uid: u32,
+    effective_uid: CallerIdentity,
     session_id: &str,
     cwd: &str,
     transcript_path: Option<&str>,
@@ -1124,11 +1230,17 @@ pub fn resolve_role(
     let Some(registry) = registry else {
         return CallerRole::Unknown;
     };
+    #[cfg(windows)]
+    if let Some(role) = worker_role(registry, effective_uid) {
+        return role;
+    }
+    #[cfg(unix)]
     let mut worker = registry.entries.iter().filter(|entry| {
         entry
             .worker_uids()
             .is_some_and(|block| block.contains(effective_uid))
     });
+    #[cfg(unix)]
     if let Some(entry) = worker.next() {
         if worker.next().is_some() {
             return CallerRole::Unknown;
@@ -1167,13 +1279,33 @@ pub fn resolve_role(
         stale_session: false,
         worker: false,
     };
-    if agent_id_truthy || transcript_path.is_some_and(|path| path.contains("/subagents/")) {
+    if agent_id_truthy || transcript_path.is_some_and(names_subagent) {
         CallerRole::OrchestratorSubagent(loop_match)
     } else {
         CallerRole::Orchestrator(loop_match)
     }
 }
 
+/// Whether `path` is `root` or lies below it.
+#[cfg(unix)]
+fn is_beneath(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether `path` can be `root` or lie below it. Names are compared exactly here, so the answer
+/// equals that of [`is_beneath`].
+#[cfg(unix)]
+fn may_be_beneath(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether a transcript path has the directory that holds in-session subagents.
+#[cfg(unix)]
+fn names_subagent(path: &str) -> bool {
+    path.contains("/subagents/")
+}
+
+#[cfg(unix)]
 fn normalized_request_cwd(cwd: &str) -> Option<PathBuf> {
     let path = Path::new(cwd);
     if !path.is_absolute() {
@@ -1197,7 +1329,7 @@ fn checkout_candidate(registry: &Registry, cwd: &Path) -> Option<usize> {
         .entries
         .iter()
         .enumerate()
-        .filter(|(_index, entry)| cwd.starts_with(entry.checkout()))
+        .filter(|(_index, entry)| may_be_beneath(cwd, entry.checkout()))
     {
         let Some((_, current)) = candidate else {
             candidate = Some((index, entry));
@@ -1205,16 +1337,17 @@ fn checkout_candidate(registry: &Registry, cwd: &Path) -> Option<usize> {
         };
         let current_checkout = current.checkout();
         let checkout = entry.checkout();
-        if checkout == current_checkout {
+        let nested = may_be_beneath(checkout, current_checkout);
+        if nested == may_be_beneath(current_checkout, checkout) {
             return None;
         }
-        if checkout.starts_with(current_checkout) {
+        if nested {
             candidate = Some((index, entry));
-        } else if !current_checkout.starts_with(checkout) {
-            return None;
         }
     }
-    candidate.map(|(index, _entry)| index)
+    candidate
+        .filter(|(_index, entry)| is_beneath(cwd, entry.checkout()))
+        .map(|(index, _entry)| index)
 }
 
 /// Load the configured registry securely, returning `None` without a filesystem read when unset.
@@ -1231,6 +1364,7 @@ pub fn load_registry(value: Option<OsString>) -> Result<Option<Registry>, Regist
 /// # Errors
 ///
 /// Returns [`RegistryError`] for an invalid uid value or a registry that cannot be read safely.
+#[cfg(unix)]
 pub fn load_registry_with_estate_uid(
     value: Option<OsString>,
     estate_uid_value: Option<OsString>,
@@ -1259,12 +1393,14 @@ pub fn load_registry_with_estate_uid(
 /// # Errors
 ///
 /// Returns a metadata error if the process identity cannot be read.
+#[cfg(unix)]
 pub fn effective_uid() -> Result<u32, RegistryError> {
     fs::metadata("/proc/self")
         .map_err(RegistryError::DirectoryMetadata)
         .map(|metadata| metadata.uid())
 }
 
+#[cfg(unix)]
 pub(crate) fn load_registry_from_path_with_uids(
     path: &Path,
     effective_uid: u32,
@@ -1279,6 +1415,7 @@ enum ReadPhase {
     AfterListing,
 }
 
+#[cfg(unix)]
 fn load_registry_with_listing_hook(
     path: &Path,
     effective_uid: u32,
@@ -1300,6 +1437,7 @@ fn load_registry_with_listing_hook(
     Err(RegistryError::GenerationChanged)
 }
 
+#[cfg(unix)]
 fn load_registry_once(
     path: &Path,
     effective_uid: u32,
@@ -1395,6 +1533,7 @@ fn load_registry_once(
     Ok(registry)
 }
 
+#[cfg(unix)]
 fn open_estate_registry_directory(path: &Path, declared: u32) -> Result<File, RegistryError> {
     if !absolute_normal_path(path) {
         return Err(RegistryError::EstatePathShape(path.to_path_buf()));
@@ -1434,6 +1573,7 @@ fn open_estate_registry_directory(path: &Path, declared: u32) -> Result<File, Re
     Ok(directory)
 }
 
+#[cfg(unix)]
 fn verify_estate_component(
     directory: &File,
     path: &Path,
@@ -1458,6 +1598,7 @@ fn verify_estate_component(
     Ok(())
 }
 
+#[cfg(unix)]
 const fn accept_component_owner(actual: u32, declared: u32, deployment: &mut Option<u32>) -> bool {
     if actual == 0 || actual == declared {
         return true;
@@ -1470,7 +1611,7 @@ const fn accept_component_owner(actual: u32, declared: u32, deployment: &mut Opt
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod estate_owner_tests {
     use super::accept_component_owner;
 
@@ -1499,15 +1640,36 @@ fn registry_filename(name: &str) -> bool {
     })
 }
 
+/// The one checkout, home or rubric path form of a registry row.
+#[cfg(unix)]
+fn absolute_path(value: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    absolute_normal_path(&path).then_some(path)
+}
+
+/// A registered state root as written. Its form is judged when it is opened.
+#[cfg(unix)]
+fn registered_root(value: &str) -> PathBuf {
+    PathBuf::from(value)
+}
+
+// Keep the closed key grammar of both hosts together.
+#[allow(clippy::too_many_lines)]
 fn parse_entry(bytes: &[u8]) -> Option<RegistryEntry> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut name = None;
     let mut identifier = None;
     let mut checkout = None;
     let mut state_root = None;
+    #[cfg(unix)]
     let mut uid = None;
+    #[cfg(windows)]
+    let mut boundary = None;
     let mut home = None;
+    #[cfg(unix)]
     let mut worker_uids = None;
+    #[cfg(windows)]
+    let mut workers = None;
     let mut allocation_digest = None;
     let mut allocation_copied_at = None;
     let mut orchestrator_rubric = None;
@@ -1525,18 +1687,26 @@ fn parse_entry(bytes: &[u8]) -> Option<RegistryEntry> {
                 identifier = Some(value.to_owned());
             }
             "LOOP_CWD" if checkout.is_none() => {
-                let path = PathBuf::from(value);
-                if !absolute_normal_path(&path) {
-                    return None;
-                }
-                checkout = Some(path);
+                checkout = Some(absolute_path(value)?);
             }
             "LOOP_STATE_ROOT" if state_root.is_none() => {
-                state_root = Some(PathBuf::from(value));
+                state_root = Some(registered_root(value));
             }
+            #[cfg(windows)]
+            "LOOP_BOUNDARY" if boundary.is_none() => {
+                boundary = Some(
+                    [Boundary::Owner, Boundary::Lock, Boundary::EntryService]
+                        .into_iter()
+                        .find(|boundary| boundary.as_str() == value)?,
+                );
+            }
+            #[cfg(windows)]
+            "LOOP_WORKERS" if workers.is_none() => workers = Some(value),
+            #[cfg(unix)]
             "LOOP_UID" if uid.is_none() => {
                 uid = Some(decimal_uid(value)?);
             }
+            #[cfg(unix)]
             "LOOP_WORKER_UIDS" if worker_uids.is_none() => {
                 let (base, count) = value.split_once(':')?;
                 let base = decimal_uid(base).filter(|base| *base >= 1000)?;
@@ -1559,18 +1729,10 @@ fn parse_entry(bytes: &[u8]) -> Option<RegistryEntry> {
                 allocation_copied_at = Some(value.to_owned());
             }
             "LOOP_HOME" if home.is_none() => {
-                let path = PathBuf::from(value);
-                if !absolute_normal_path(&path) {
-                    return None;
-                }
-                home = Some(path);
+                home = Some(absolute_path(value)?);
             }
             "LOOP_ORCHESTRATOR_RUBRIC" if orchestrator_rubric.is_none() => {
-                let path = PathBuf::from(value);
-                if !absolute_normal_path(&path) {
-                    return None;
-                }
-                orchestrator_rubric = Some(path);
+                orchestrator_rubric = Some(absolute_path(value)?);
             }
             _ => return None,
         }
@@ -1578,17 +1740,34 @@ fn parse_entry(bytes: &[u8]) -> Option<RegistryEntry> {
     if allocation_digest.is_some() != allocation_copied_at.is_some() {
         return None;
     }
+    #[cfg(unix)]
     if worker_uids.is_some() && allocation_digest.is_none() {
         return None;
     }
+    #[cfg(windows)]
+    if workers.is_some() && allocation_digest.is_none() {
+        return None;
+    }
+    let name = name?;
+    #[cfg(windows)]
+    let workers = match workers {
+        Some(value) => worker_names(&name, value)?,
+        None => Vec::new(),
+    };
     Some(RegistryEntry {
-        name: name?,
+        name,
         identifier,
         checkout: checkout?,
         state_root,
+        #[cfg(unix)]
         uid,
+        #[cfg(windows)]
+        boundary,
         home,
+        #[cfg(unix)]
         worker_uids,
+        #[cfg(windows)]
+        workers,
         allocation_digest,
         allocation_copied_at,
         orchestrator_rubric,
@@ -1601,6 +1780,7 @@ fn parse_entry(bytes: &[u8]) -> Option<RegistryEntry> {
 /// it alone. A deployment derives per-loop paths from the registered name, and a dot component in
 /// an authorization source's name would traverse out of the tree that names it, so the name is
 /// narrowed here rather than at each site that joins it to a path.
+#[cfg(unix)]
 fn registry_name(value: &str) -> bool {
     registry_value(value) && !matches!(value, "." | "..")
 }
@@ -1609,6 +1789,7 @@ fn registry_name(value: &str) -> bool {
 ///
 /// Signs, radix prefixes, and surrounding space are rejected rather than normalized, because the
 /// value is compared against filesystem ownership that has exactly one spelling.
+#[cfg(unix)]
 fn decimal_uid(value: &str) -> Option<u32> {
     if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1623,6 +1804,7 @@ fn registry_value(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
+#[cfg(unix)]
 fn absolute_normal_path(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -1640,14 +1822,17 @@ fn absolute_normal_path(path: &Path) -> bool {
 /// # Errors
 ///
 /// Rejects non-absolute or dotted paths, missing directories, symlinks, and unsafe ownership/mode.
+#[cfg(unix)]
 pub(crate) fn open_state_root(path: &Path) -> Result<File, RegistryError> {
     open_state_root_with_modes(path, &[0o700])
 }
 
+#[cfg(unix)]
 pub(crate) fn open_state_root_for_review(path: &Path) -> Result<File, RegistryError> {
     open_state_root_with_modes(path, &[0o500, 0o700])
 }
 
+#[cfg(unix)]
 fn open_state_root_with_modes(path: &Path, allowed_modes: &[u32]) -> Result<File, RegistryError> {
     let directory = open_root_directory(path, false)?;
     let effective_uid = effective_uid()?;
@@ -1668,6 +1853,7 @@ fn open_state_root_with_modes(path: &Path, allowed_modes: &[u32]) -> Result<File
 ///
 /// Rejects non-absolute or dotted paths, missing directories, symlinks, foreign ownership, and
 /// group or other write permission.
+#[cfg(unix)]
 pub(crate) fn open_public_root(path: &Path, effective_uid: u32) -> Result<File, RegistryError> {
     let directory = open_root_directory(path, true)?;
     let metadata = directory
@@ -1687,10 +1873,12 @@ pub(crate) fn open_public_root(path: &Path, effective_uid: u32) -> Result<File, 
 }
 
 /// Open a directory with the same symlink-free component walk used for registered roots.
+#[cfg(unix)]
 pub(crate) fn open_directory_no_follow(path: &Path) -> Result<File, RegistryError> {
     open_root_directory(path, false)
 }
 
+#[cfg(unix)]
 fn open_root_directory(path: &Path, traversal_only: bool) -> Result<File, RegistryError> {
     if !absolute_normal_path(path) {
         return Err(RegistryError::StateRoot(
@@ -1707,6 +1895,7 @@ fn open_root_directory(path: &Path, traversal_only: bool) -> Result<File, Regist
     Ok(directory)
 }
 
+#[cfg(unix)]
 fn open_state_root_component(path: &Path, traversal_only: bool) -> Result<File, RegistryError> {
     OpenOptions::new()
         .read(true)
@@ -1727,6 +1916,7 @@ fn open_state_root_component(path: &Path, traversal_only: bool) -> Result<File, 
         })
 }
 
+#[cfg(unix)]
 fn open_registry_directory(path: &Path) -> Result<File, RegistryError> {
     OpenOptions::new()
         .read(true)
@@ -1741,10 +1931,12 @@ fn open_registry_directory(path: &Path) -> Result<File, RegistryError> {
         })
 }
 
+#[cfg(unix)]
 fn verify_directory(directory: &File, effective_uid: u32) -> Result<(), RegistryError> {
     verify_directory_mode(directory, effective_uid, &[DIRECTORY_MODE])
 }
 
+#[cfg(unix)]
 fn verify_directory_mode(
     directory: &File,
     effective_uid: u32,
@@ -1765,6 +1957,7 @@ fn verify_directory_mode(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn read_registry_entry(
     path: &Path,
     display_path: PathBuf,
@@ -1821,7 +2014,7 @@ pub(crate) fn read_registry_entry(
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use nix::fcntl::{RenameFlags, renameat2};
@@ -1975,6 +2168,25 @@ mod tests {
         for text in invalid {
             let (listing, texts) = source(&[("invalid.env", text)]);
             assert_eq!(parse_registry(&listing, &texts).entries(), []);
+        }
+    }
+
+    /// ´test:unit:registry-parser-ignores-entries-that-declare-windows-roles´
+    #[test]
+    fn registry_parser_ignores_entries_that_declare_windows_roles() {
+        let base = "LOOP_NAME=alpha\nLOOP_CWD=/workspace/alpha\n";
+        for (tail, retained) in [
+            ("", 1),
+            ("LOOP_BOUNDARY=owner\n", 0),
+            ("LOOP_WORKERS=build-1\n", 0),
+        ] {
+            let text = format!("{base}{tail}");
+            let (listing, texts) = source(&[("alpha.env", &text)]);
+            assert_eq!(
+                parse_registry(&listing, &texts).entries().len(),
+                retained,
+                "{tail:?}"
+            );
         }
     }
 

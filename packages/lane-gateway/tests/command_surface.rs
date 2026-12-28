@@ -5,6 +5,7 @@
 //! | [`private_gateway_rejects_retired_verdict_commands_before_settings`] |  | — |
 //! | [`private_gateway_version_and_readonly_status_use_installed_identity`] |  | — |
 
+#[cfg(unix)]
 mod support;
 use std::process::Command;
 
@@ -31,6 +32,7 @@ fn private_gateway_rejects_retired_verdict_commands_before_settings() {
 }
 
 /// ´test:integration:private-gateway-version-and-readonly-status-use-installed-identity´
+#[cfg(unix)]
 #[test]
 fn private_gateway_version_and_readonly_status_use_installed_identity() {
     let root = std::env::temp_dir().join(format!("gateway-surface-{}", std::process::id()));

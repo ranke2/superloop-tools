@@ -31,6 +31,10 @@ fn main() -> ExitCode {
             ExitClass::Usage,
         );
     }
+    #[cfg(windows)]
+    if let Err(error) = lane_gateway::admit_host(words[0]) {
+        return emit_failure(&error);
+    }
     let gateway = match Gateway::from_environment() {
         Ok(gateway) => gateway,
         Err(error) => return emit_failure(&error),
@@ -108,6 +112,15 @@ fn emit_failure(error: &GatewayError) -> ExitCode {
             return ExitClass::Failure.exit_code();
         }
         return emit_fixed_failure("serve crash report write failed");
+    }
+    if matches!(
+        error,
+        GatewayError::HostUnsupported { .. } | GatewayError::RequestHostUnsupported(_)
+    ) {
+        return emit_control(
+            &ControlPlaneRecord::diagnostic(COMMAND_NAME, &error.to_string()),
+            ExitClass::Usage,
+        );
     }
     emit_fixed_failure(&error.to_string())
 }

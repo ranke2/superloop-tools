@@ -8,4 +8,10 @@ When crash-report publication fails, `GatewayError::CrashReportWriteFailed` reta
 
 **Table (Unit test matrix)**
 
-No unit tests in this folder.
+|Test|Area|Claim|
+|----|----|-----|
+|(`test:unit:script-and-operands-equal-the-shell-runner`)||—|
+|(`test:unit:quoted-words-equal-the-shell-reading`)||—|
+|(`test:unit:mirror-remote-places-the-lane`)||—|
+|(`test:unit:unusable-settings-and-operands-refuse-by-name`)||—|
+|(`test:unit:client-end-and-delivery-give-status-and-line`)||—|

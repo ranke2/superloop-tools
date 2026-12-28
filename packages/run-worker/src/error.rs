@@ -17,6 +17,12 @@ impl WorkerError {
         }
     }
 
+    /// A property this host does not provide, status two.
+    #[must_use]
+    pub fn host_unsupported(command: &str, property: &str) -> Self {
+        Self::usage(format!("host-unsupported: {command} requires {property}"))
+    }
+
     /// A refusal decided before any privileged call, status four.
     #[must_use]
     pub fn refusal(message: impl Into<String>) -> Self {

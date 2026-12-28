@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::gateway::{Gateway, GatewayError, timestamp_unix_ms};
+use crate::gateway::{Gateway, GatewayError, replace_state_file, timestamp_unix_ms};
 use crate::push::elapsed_millis;
 use crate::serve::{ServeConfig, read_worker_regular, write_proposal_result, write_result};
 use crate::types::{
@@ -14,7 +14,7 @@ use crate::types::{
     PendingProposal, ProposalExpiryReason, ProposalPark, ProposalQueue, ProposalState,
     ProposalVerdict, RESULT_SCHEMA, Registration, RegistrationChange, Request,
     ResultProjectionReplacementReason, ResultVerdict, VerdictDecision, WorkerPathClass,
-    safe_lane_name,
+    WorkerPathDefect, safe_lane_name,
 };
 
 const PROPOSAL_SCHEMA: u32 = 1;
@@ -171,7 +171,7 @@ impl Gateway {
         Ok(result)
     }
 
-    fn publish_terminal_proposal_result(
+    pub(crate) fn publish_terminal_proposal_result(
         &self,
         registration: &Registration,
         result: &OperationResult,
@@ -198,13 +198,18 @@ impl Gateway {
             },
             Ok(None) => (None, None),
             Err(GatewayError::WorkerFile(failure)) => {
+                let held = failure.defect == WorkerPathDefect::Held;
                 self.audit_worker_file_failure(
                     &registration.lane,
                     Some(seq),
                     failure.path_class,
                     failure.defect,
-                    false,
+                    held,
                 )?;
+                // A held projection may carry a newer result, so it is not replaced.
+                if held {
+                    return Ok(());
+                }
                 (None, Some(ResultProjectionReplacementReason::Unreadable))
             }
             Err(error) => return Err(error),
@@ -757,18 +762,44 @@ impl Gateway {
         &self,
         result_size_limit_bytes: usize,
     ) -> Result<(), GatewayError> {
+        for (proposal, error) in self.reconcile_proposals(result_size_limit_bytes)? {
+            let _notice = writeln!(
+                io::stderr().lock(),
+                "lane {}: proposal {} waits for its runner: {error}",
+                proposal.lane,
+                proposal.seq
+            );
+        }
+        Ok(())
+    }
+
+    /// Repair every proposal and return those whose approved runner cannot be settled.
+    ///
+    /// Such a runner lives or cannot be observed, which only Windows reports. It holds up its
+    /// own proposal and no other.
+    pub(crate) fn reconcile_proposals(
+        &self,
+        result_size_limit_bytes: usize,
+    ) -> Result<Vec<(ParkedProposal, GatewayError)>, GatewayError> {
         let now = timestamp_unix_ms()?;
+        let mut unsettled = Vec::new();
         for registration in self.registrations()? {
             let Some(_lock) = self.try_lock_lane(&registration.lane)? else {
                 continue;
             };
             for proposal in self.proposal_bodies(Some(&registration.lane))? {
                 if self.resolution_exists(&proposal.lane, proposal.seq)? {
-                    self.reconcile_terminal_proposal(
+                    match self.reconcile_terminal_proposal(
                         &registration,
                         &proposal,
                         result_size_limit_bytes,
-                    )?;
+                    ) {
+                        Err(
+                            error @ (GatewayError::LaneBusy { .. }
+                            | GatewayError::ProcessUnknown { .. }),
+                        ) => unsettled.push((proposal, error)),
+                        reconciled => reconciled?,
+                    }
                     continue;
                 }
                 let park = self.load_proposal_park(&proposal.lane, proposal.seq)?;
@@ -800,7 +831,7 @@ impl Gateway {
                 }
             }
         }
-        Ok(())
+        Ok(unsettled)
     }
 
     fn proposal_park_audited(&self, park: &ProposalPark) -> Result<bool, GatewayError> {
@@ -1079,7 +1110,7 @@ fn write_new_json(
             return Err(GatewayError::io(operation, source));
         }
     }
-    if let Err(source) = fs::rename(&temporary, path) {
+    if let Err(source) = replace_state_file(&temporary, path) {
         drop(fs::remove_file(&temporary));
         return Err(GatewayError::io(operation, source));
     }

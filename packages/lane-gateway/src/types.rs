@@ -1,8 +1,16 @@
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`mirror_checkout_is_judged_as_a_posix_path`] |  | — |
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use execute_command::posix;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use superloop_cli_common::platform::validate_component;
 
 const REGISTRATION_SCHEMA: u32 = 1;
 const REQUEST_SCHEMA: u32 = 1;
@@ -110,11 +118,13 @@ pub enum ServeProcessState {
 pub enum ServeStopReason {
     /// The configured shutdown flag ended the loop.
     ShutdownFlag,
-    /// SIGTERM was delivered and the loop stopped at its next check.
+    /// SIGTERM was delivered and the loop stopped at its next check. On Windows the stop event
+    /// of the unit was set, or Ctrl+Break was pressed.
     SignalTerminate,
-    /// SIGINT was delivered and the loop stopped at its next check.
+    /// SIGINT, on Windows Ctrl+C, was delivered and the loop stopped at its next check.
     SignalInterrupt,
-    /// SIGHUP was delivered and the loop stopped at its next check.
+    /// SIGHUP was delivered, or on Windows the console closed, and the loop stopped at its next
+    /// check.
     SignalHangup,
     /// The supervised loop returned a gateway error.
     Error,
@@ -229,7 +239,7 @@ pub struct Registration {
     pub base_commit: String,
     /// Opaque Git remote specification for the lane mirror.
     pub mirror_remote: String,
-    /// Absolute checkout path interpreted by the configured runner.
+    /// Absolute POSIX checkout path interpreted by the configured runner.
     pub mirror_checkout: PathBuf,
     /// Complete fixed-argument command roster.
     pub commands: BTreeMap<String, CommandSpec>,
@@ -266,7 +276,7 @@ impl Registration {
                 RegistrationRule::UnsupportedSchema,
             ));
         }
-        if !is_safe_component(&self.lane) {
+        if !safe_lane_name(&self.lane) {
             return Err(RegistrationRefusal::new(RegistrationRule::InvalidLaneName));
         }
         if !self.worktree.is_absolute() {
@@ -302,7 +312,8 @@ impl Registration {
                 RegistrationRule::EmptyMirrorRemote,
             ));
         }
-        if !self.mirror_checkout.is_absolute() {
+        // The checkout is a path of the Linux node, whichever host judges it.
+        if !posix::is_absolute(&self.mirror_checkout.to_string_lossy()) {
             return Err(RegistrationRefusal::new(
                 RegistrationRule::MirrorCheckoutMustBeAbsolute,
             ));
@@ -1757,6 +1768,8 @@ pub enum WorkerPathDefect {
     TooLarge,
     /// The registered worktree was removed.
     MissingWorktree,
+    /// Another program holds the object without sharing it. Only Windows hosts report this.
+    Held,
 }
 
 impl WorkerPathDefect {
@@ -1773,6 +1786,7 @@ impl WorkerPathDefect {
             Self::WriteFailed => "write_failed",
             Self::TooLarge => "too_large",
             Self::MissingWorktree => "missing_worktree",
+            Self::Held => "held",
         }
     }
 }
@@ -1988,6 +2002,42 @@ pub struct CommandBudgetStatus {
     pub wall_millis_consumed: u64,
 }
 
+/// Whether a lane name is a portable component and names its own state files here.
+///
+/// Windows resolves names such as `nul` to a device, where a lane lock would exclude nobody.
 pub fn safe_lane_name(value: &str) -> bool {
-    is_safe_component(value)
+    is_safe_component(value) && !(cfg!(windows) && validate_component(value.as_ref()).is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checkout lies on the Linux node: `/srv/x` is absolute there and `C:\x` is not,
+    /// whichever host reads the registration.
+    ///
+    /// ´test:unit:mirror-checkout-is-judged-as-a-posix-path´
+    #[test]
+    fn mirror_checkout_is_judged_as_a_posix_path() {
+        for (checkout, rule) in [
+            ("/srv/x", RegistrationRule::EmptyCommandRoster),
+            ("C:\\x", RegistrationRule::MirrorCheckoutMustBeAbsolute),
+            ("srv/x", RegistrationRule::MirrorCheckoutMustBeAbsolute),
+        ] {
+            let registration = Registration {
+                schema: REGISTRATION_SCHEMA,
+                lane: String::from("lane"),
+                worktree: std::env::temp_dir(),
+                packages: vec![String::from("package")],
+                base_commit: "a".repeat(40),
+                mirror_remote: String::from("node:/srv/lane.git"),
+                mirror_checkout: checkout.into(),
+                commands: BTreeMap::new(),
+                budgets: BudgetPolicy::default(),
+                proposal_timeout_seconds: 1,
+            };
+            let refusal = registration.validate().expect_err("empty roster refuses");
+            assert_eq!(refusal.rule, rule, "{checkout}");
+        }
+    }
 }

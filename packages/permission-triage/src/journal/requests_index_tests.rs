@@ -11,7 +11,7 @@ fn legacy_index_merge_matches_linear_shuffled_journals() {
             std::fs::remove_dir_all(&self.0).expect("own fixture cleanup");
         }
     }
-    let root = std::env::temp_dir().join(format!(
+    let root = super::super::owner::fixture_base().join(format!(
         "legacy-index-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

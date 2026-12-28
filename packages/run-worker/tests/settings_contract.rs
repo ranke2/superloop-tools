@@ -1,4 +1,5 @@
 //! Retired settings through the separately installed host worker reader.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

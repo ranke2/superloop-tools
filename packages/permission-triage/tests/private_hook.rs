@@ -1,3 +1,6 @@
+// Linux fixtures; windows_refusals.rs covers the refusals on Windows.
+#![cfg(target_os = "linux")]
+
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 

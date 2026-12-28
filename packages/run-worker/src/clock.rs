@@ -95,3 +95,45 @@ pub fn utc_stamp(epoch: u64) -> String {
         second_of_day % SECONDS_PER_MINUTE
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rendered instant reads back as its own epoch second, across leap days and year ends.
+    ///
+    /// ´claim:runworker:a-rendered-instant-reads-back-as-its-epoch-second´
+    /// ´test:unit:rendered-stamps-read-back-as-their-epoch´
+    #[test]
+    fn rendered_stamps_read_back_as_their_epoch() {
+        for (epoch, stamp) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_700_000_000, "2023-11-14T22:13:20Z"),
+            (1_704_067_199, "2023-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(utc_stamp(epoch), stamp);
+            assert_eq!(epoch_from_stamp(stamp), Some(epoch));
+        }
+    }
+
+    /// Text this module would not render is no instant.
+    ///
+    /// ´claim:runworker:a-stamp-that-is-never-rendered-is-no-instant´
+    /// ´test:unit:stamps-this-module-never-renders-are-refused´
+    #[test]
+    fn stamps_this_module_never_renders_are_refused() {
+        for stamp in [
+            "",
+            "noon",
+            "1900-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "2023-11-14T22:13:20",
+            "2023-11-15T00:13:20+02:00",
+            "2026-02-29T00:00:00Z",
+            "2026-01-01T00:00:60Z",
+        ] {
+            assert_eq!(epoch_from_stamp(stamp), None, "{stamp}");
+        }
+    }
+}

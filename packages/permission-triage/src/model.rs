@@ -3,15 +3,25 @@
 //! Deadline-bounded one-shot classifier process.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::fs;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::{self, Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -19,15 +29,29 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::journal::establish_root;
+#[cfg(unix)]
 use crate::proc;
+use crate::role::HeldDirectory;
 use crate::rubric::{Prompt, SYSTEM_INSTRUCTION};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::unit_name;
 
 /// Default nested classifier model.
 pub const DEFAULT_MODEL: &str = "claude-opus-5";
 
 /// Default and maximum classifier deadline.
+#[cfg(unix)]
 pub const MAX_MODEL_DEADLINE_MS: u64 = 55_000;
+
+/// Default and maximum classifier deadline. A dropped unit can wait ten more seconds for its
+/// processes to end, and the hook must still journal its verdict before its caller gives up.
+#[cfg(windows)]
+pub const MAX_MODEL_DEADLINE_MS: u64 = 45_000;
 
 /// Maximum accepted standard output from the classifier CLI.
 pub const MAX_STDOUT_BYTES: usize = 64 * 1024;
@@ -43,11 +67,14 @@ const SETTINGS_OVERRIDE: &str = r#"{"disableAllHooks":true}"#;
 const SETTINGS_ISOLATION_VERIFIED: bool = true;
 const STATE_ROOT_VARIABLE: &str = "PERMISSION_TRIAGE_STATE_ROOT";
 const CLASSIFIER_CWD_NAME: &str = "classifier-cwd";
+#[cfg(unix)]
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const NESTING_GUARD: &str = "PERMISSION_TRIAGE_NESTED";
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+#[cfg(unix)]
 const TERMINATION_GRACE: Duration = Duration::from_millis(20);
 const CLEANUP_GRACE: Duration = Duration::from_millis(100);
+#[cfg(unix)]
 // The standard library can create a process group but cannot signal one. Absolute helpers avoid
 // PATH lookup; the runner is limited to Unix hosts providing one of these standard locations.
 const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
@@ -190,19 +217,19 @@ struct ModelRunner {
     model: OsString,
     isolation: Isolation,
     state_root: Option<PathBuf>,
-    state_root_handle: Option<File>,
+    state_root_handle: Option<HeldDirectory>,
     deadline: Duration,
     #[cfg(test)]
     fixture_environment: Vec<(OsString, OsString)>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fixture_kill_program: Option<OsString>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fixture_self_stat: Option<Vec<u8>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fixture_clock: Option<Arc<PollClock>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fixture_start_marker: Option<PathBuf>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fixture_reap_before_cleanup: bool,
 }
 
@@ -211,7 +238,7 @@ struct ModelRunner {
 /// Before the first completion poll, observe the child exiting and both helpers finishing,
 /// then arm an expired clock. A completion check before a deadline check must return the
 /// child's result without querying that clock, regardless of when the child was scheduled.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Debug)]
 pub(crate) struct PollClock {
     settle: Duration,
@@ -219,9 +246,9 @@ pub(crate) struct PollClock {
     reported_expiry: AtomicBool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl PollClock {
-    pub(crate) fn new(settle: Duration) -> Self {
+    pub(crate) const fn new(settle: Duration) -> Self {
         Self {
             settle,
             staged: AtomicBool::new(false),
@@ -279,15 +306,15 @@ impl ModelRunner {
             deadline: Duration::from_millis(deadline_ms),
             #[cfg(test)]
             fixture_environment: Vec::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fixture_kill_program: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fixture_self_stat: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fixture_clock: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fixture_start_marker: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fixture_reap_before_cleanup: false,
         })
     }
@@ -321,6 +348,7 @@ impl ModelRunner {
         arguments
     }
 
+    #[cfg(unix)]
     fn run(&self, prompt: &Prompt) -> Result<ModelResult, ModelError> {
         let total = self.deadline.saturating_add(CLEANUP_GRACE);
         let cleanup_limit = execute_command::triage::budget(total, total, CLEANUP_GRACE)
@@ -349,10 +377,10 @@ impl ModelRunner {
         let reader = spawn_stdout_reader(stdout, Arc::clone(&exceeded));
         let writer = spawn_stdin_writer(stdin, framed_prompt);
 
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let started = self.await_fixture_start(&mut child, kill_program, started)?;
 
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(clock) = &self.fixture_clock {
             // The settle window opens once the child and helpers exist; the run deadline keeps its origin at started.
             let staging_started = Instant::now();
@@ -387,7 +415,7 @@ impl ModelRunner {
 
         // Drive the finite producer's exit between observing its ceiling and cleanup.
         // The seam waits on completion, not elapsed time, and never changes a deadline.
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let completion = if self.fixture_reap_before_cleanup {
             reap_child(&mut child, started, cleanup_limit)?;
             exit_status = child.try_wait().map_err(ModelError::Wait)?;
@@ -417,7 +445,7 @@ impl ModelRunner {
         finish_model_result(completion, termination, writer_result, captured_result)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn await_fixture_start(
         &self,
         child: &mut Child,
@@ -461,6 +489,7 @@ impl ModelRunner {
         )
     }
 
+    #[cfg(unix)]
     fn command(&self, classifier_cwd: &Path) -> Result<Command, ModelError> {
         let mut command = Command::new(&self.cli);
         let nesting_guard = self.nesting_guard_token()?;
@@ -475,7 +504,7 @@ impl ModelRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         {
             for (name, value) in &self.fixture_environment {
                 command.env(name, value);
@@ -484,6 +513,7 @@ impl ModelRunner {
         Ok(command)
     }
 
+    #[cfg(unix)]
     fn classifier_cwd(&self) -> Result<PathBuf, ModelError> {
         let state_root = self.state_root.as_deref().ok_or_else(|| {
             ModelError::StateRoot(io::Error::new(
@@ -509,13 +539,14 @@ impl ModelRunner {
         Ok(classifier_cwd)
     }
 
+    #[cfg(unix)]
     /// Mint the classifier child's nesting proof from this process's own identity.
     fn nesting_guard_token(&self) -> Result<String, ModelError> {
         let stat = self_stat(self).map_err(|_unreadable| ModelError::NestingTokenMint)?;
         mint_nesting_token(&stat, process::id()).ok_or(ModelError::NestingTokenMint)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn fixture(
         cli: &std::ffi::OsStr,
         deadline: Duration,
@@ -545,6 +576,7 @@ impl ModelRunner {
     }
 }
 
+#[cfg(unix)]
 fn establish_classifier_cwd(path: &Path, owner: u32) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(metadata) => verify_classifier_cwd(path, &metadata, owner),
@@ -567,6 +599,7 @@ fn establish_classifier_cwd(path: &Path, owner: u32) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn verify_classifier_cwd(path: &Path, metadata: &fs::Metadata, owner: u32) -> io::Result<()> {
     if !metadata.is_dir() {
         return Err(io::Error::other(
@@ -592,18 +625,19 @@ fn verify_classifier_cwd(path: &Path, metadata: &fs::Metadata, owner: u32) -> io
     Ok(())
 }
 
+#[cfg(unix)]
 /// Format one `PID:STARTTIME` proof from a supplied `stat` buffer and process identifier.
 fn mint_nesting_token(stat: &[u8], pid: u32) -> Option<String> {
     Some(format!("{pid}:{}", proc::start_time(stat)?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn mint_nesting_token_for_test(stat: &[u8], pid: u32) -> Option<String> {
     mint_nesting_token(stat, pid)
 }
 
 /// Elapsed time as the completion poll sees it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn observed_elapsed(runner: &ModelRunner, started: Instant) -> Duration {
     let actual = started.elapsed();
     runner
@@ -612,12 +646,12 @@ fn observed_elapsed(runner: &ModelRunner, started: Instant) -> Duration {
         .map_or(actual, |clock| clock.observe())
 }
 
-#[cfg(not(test))]
+#[cfg(not(all(test, unix)))]
 fn observed_elapsed(_runner: &ModelRunner, started: Instant) -> Duration {
     started.elapsed()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn self_stat(runner: &ModelRunner) -> io::Result<Vec<u8>> {
     runner
         .fixture_self_stat
@@ -625,17 +659,17 @@ fn self_stat(runner: &ModelRunner) -> io::Result<Vec<u8>> {
         .map_or_else(|| fs::read("/proc/self/stat"), Ok)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 fn self_stat(_runner: &ModelRunner) -> io::Result<Vec<u8>> {
     fs::read("/proc/self/stat")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn configured_kill_program(runner: &ModelRunner) -> Option<&OsStr> {
     runner.fixture_kill_program.as_deref()
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 const fn configured_kill_program(_runner: &ModelRunner) -> Option<&OsStr> {
     None
 }
@@ -696,15 +730,18 @@ pub fn run_model(prompt: &Prompt) -> Result<ModelResult, ModelError> {
 /// Use the caller root selected by the hook's registry snapshot; `None` retains the estate default.
 pub(crate) fn run_model_at_root(
     prompt: &Prompt,
-    state_root: Option<File>,
+    state_root: Option<HeldDirectory>,
 ) -> Result<ModelResult, ModelError> {
     let mut runner = ModelRunner::from_environment()?;
     if let Some(directory) = state_root {
-        runner.state_root = Some(
-            PathBuf::from("/proc/self/fd")
-                .join(directory.as_raw_fd().to_string())
-                .join("."),
-        );
+        #[cfg(unix)]
+        {
+            runner.state_root = Some(
+                PathBuf::from("/proc/self/fd")
+                    .join(directory.as_raw_fd().to_string())
+                    .join("."),
+            );
+        }
         runner.state_root_handle = Some(directory);
     }
     runner.run(prompt)
@@ -717,7 +754,10 @@ enum Completion {
     WaitFailure(io::Error),
 }
 
-fn spawn_stdin_writer(mut stdin: ChildStdin, prompt: Vec<u8>) -> JoinHandle<io::Result<()>> {
+fn spawn_stdin_writer(
+    mut stdin: impl Write + Send + 'static,
+    prompt: Vec<u8>,
+) -> JoinHandle<io::Result<()>> {
     thread::spawn(move || stdin.write_all(&prompt))
 }
 
@@ -799,13 +839,13 @@ struct CapturedStdout {
 }
 
 fn spawn_stdout_reader(
-    stdout: ChildStdout,
+    stdout: impl Read + Send + 'static,
     exceeded: Arc<AtomicBool>,
 ) -> JoinHandle<io::Result<CapturedStdout>> {
     thread::spawn(move || capture_stdout(stdout, &exceeded))
 }
 
-fn capture_stdout(mut stdout: ChildStdout, exceeded: &AtomicBool) -> io::Result<CapturedStdout> {
+fn capture_stdout(mut stdout: impl Read, exceeded: &AtomicBool) -> io::Result<CapturedStdout> {
     let mut bytes = Vec::with_capacity(MAX_STDOUT_BYTES + 1);
     let mut buffer = [0_u8; 8192];
     loop {
@@ -854,6 +894,7 @@ fn wait_for_helper<T>(
     Ok(())
 }
 
+#[cfg(unix)]
 fn terminate_process_group(
     child: &mut Child,
     already_reaped: bool,
@@ -904,7 +945,7 @@ fn terminate_process_group(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn terminate_fixture_after_cleanup_deadline(
     child: &mut Child,
     kill_program: &OsStr,
@@ -918,6 +959,7 @@ pub(crate) fn terminate_fixture_after_cleanup_deadline(
     )
 }
 
+#[cfg(unix)]
 fn reap_child(
     child: &mut Child,
     started: Instant,
@@ -938,12 +980,14 @@ fn reap_child(
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum GroupSignal {
     Delivered,
     AlreadyExited,
 }
 
+#[cfg(unix)]
 fn signal_process_group(
     program: Option<&OsStr>,
     process_group: &str,
@@ -965,6 +1009,7 @@ fn signal_process_group(
     Err(missing)
 }
 
+#[cfg(unix)]
 fn signal_process_group_with(
     program: &OsStr,
     process_group: &str,
@@ -997,7 +1042,7 @@ fn signal_process_group_with(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) const fn fixed_kill_programs_for_test() -> [&'static str; 2] {
     KILL_PROGRAMS
 }
@@ -1040,7 +1085,7 @@ fn validate_classification(value: &Value) -> Result<ModelResult, ModelError> {
         .map_err(|reason| ModelError::SchemaMismatch(reason.to_owned()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1050,7 +1095,7 @@ pub(crate) fn run_fixture_model(
     ModelRunner::fixture(cli, deadline, environment, None, None, None).run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model_after_marker(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1063,7 +1108,7 @@ pub(crate) fn run_fixture_model_after_marker(
     runner.run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model_after_output_exit(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1075,7 +1120,7 @@ pub(crate) fn run_fixture_model_after_output_exit(
     runner.run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model_with_self_stat(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1086,7 +1131,7 @@ pub(crate) fn run_fixture_model_with_self_stat(
     ModelRunner::fixture(cli, deadline, environment, None, Some(self_stat), None).run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model_with_kill_program_after_marker(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1101,7 +1146,7 @@ pub(crate) fn run_fixture_model_with_kill_program_after_marker(
     runner.run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_fixture_model_with_clock(
     cli: &std::ffi::OsStr,
     prompt: &Prompt,
@@ -1112,7 +1157,7 @@ pub(crate) fn run_fixture_model_with_clock(
     ModelRunner::fixture(cli, deadline, environment, None, None, Some(clock)).run(prompt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct TestConfiguration {
     pub cli: OsString,
     pub model: OsString,
@@ -1121,7 +1166,7 @@ pub(crate) struct TestConfiguration {
     pub arguments: Vec<OsString>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn configuration_from_test_environment(
     environment: &[(&str, &str)],
 ) -> Result<TestConfiguration, ModelError> {
@@ -1143,7 +1188,7 @@ pub(crate) fn configuration_from_test_environment(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn settings_arguments_for_test(model: &str) -> Vec<OsString> {
     ModelRunner {
         cli: OsString::from(DEFAULT_CLI),
@@ -1157,13 +1202,13 @@ pub(crate) fn settings_arguments_for_test(model: &str) -> Vec<OsString> {
         fixture_self_stat: None,
         fixture_clock: None,
         fixture_start_marker: None,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         fixture_reap_before_cleanup: false,
     }
     .arguments()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_model_from_test_environment(
     environment: &[(&str, &str)],
     prompt: &Prompt,

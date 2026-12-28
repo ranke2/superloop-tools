@@ -9,6 +9,9 @@
 //! | [`serve_terminated_by_sighup_records_a_stopped_heartbeat`] |  | — |
 //! | [`serve_terminated_by_sigint_records_a_stopped_heartbeat`] |  | — |
 
+// Unix signals and processes; windows_refusal.rs covers the refusal on Windows.
+#![cfg(unix)]
+
 use std::fs;
 mod support;
 use std::path::{Path, PathBuf};
