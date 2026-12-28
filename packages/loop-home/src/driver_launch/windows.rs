@@ -156,12 +156,12 @@ pub(super) fn check_driver_program(driver_bin: &Path) -> Result<(), LoopError> {
 /// The exact access rule of a loop's declared runs root.
 ///
 /// It stands for mode 0711. With the boundary `owner` the entered loop is the owner, so
-/// the owner-only rule remains. With `entry-service` the loop's group marker traverses.
+/// the owner-only rule remains. With `entry-service` the loop's group marker would traverse.
 /// With `lock` the runs would lie in the closed area, out of reach of the owner's launch.
 ///
 /// # Errors
-/// Refuses with `identity-strength-insufficient` while no entry service issues the
-/// marker; there is no fallback to the rule of the boundary `owner`.
+/// Refuses `entry-service` with `identity-strength-insufficient`, because the entry
+/// service is not offered; there is no fallback to the rule of the boundary `owner`.
 pub fn runs_root_rule(record: &LoopRecord) -> Result<AccessPolicy, LoopError> {
     rule_with(record, require_entry_service)
 }

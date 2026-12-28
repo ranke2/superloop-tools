@@ -2,10 +2,12 @@
 //!
 //! The registry row's boundary decides the way, and no way replaces another one.
 //! With `owner` this process prepares the loop's roots and starts the command itself.
-//! With `lock` and `entry-service` the loop's folders lie in a private area that only
-//! an entry reaches, so this program starts itself again through `superloop-entry.exe`
-//! with exactly that strength; the entered half prepares the area, resolves the
-//! command and starts it. The entry program is called by path and is no dependency.
+//! With `lock` the loop's folders lie in a private area, so this program starts itself
+//! again through the `superloop-entry.exe` beside it with exactly that strength; the
+//! entered half prepares the area, resolves the command and starts it. The entry program
+//! is called by path and is no dependency.
+//! With `entry-service` every entry refuses before a program is looked for, because the
+//! entry service is not offered. No command reaches the branches behind that refusal.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -13,12 +15,11 @@ use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
 use superloop_cli_common::platform::access::{AccessPolicy, create_new_with};
 use superloop_cli_common::platform::detail;
 use superloop_cli_common::platform::dir::{Access, Dir};
 use superloop_cli_common::platform::identity::Principal;
-use superloop_cli_common::platform::process::{program_files_directory, random_bytes};
+use superloop_cli_common::platform::process::random_bytes;
 use superloop_cli_common::platform::trusted::hold_trusted;
 
 use super::publish_error;
@@ -40,9 +41,7 @@ use crate::verify::{
     Probe, Roots, Separation, VerifyReport, inspect_runs_root, lies_in, registry_drift,
 };
 use crate::workers_settings::{read_execution_settings, read_runs_root};
-use crate::{
-    CommandDescriptors, CommandOutput, CommandSpec, LoopError, LoopRecord, ProcessRunner, Runner,
-};
+use crate::{CommandDescriptors, CommandOutput, CommandSpec, LoopError, LoopRecord, Runner};
 
 /// Private word of the half that runs inside an area.
 pub(super) const ENTERED: &str = "_enter-area";
@@ -52,8 +51,6 @@ pub(super) const PROBE: &str = "_verify-probe";
 const LOCK_NOTE: &str = "superloop: boundary=lock: during an entry the owner's other programs can read this loop's area, key files included; an entry that is broken off leaves it open until the next entry or superloop-entry sweep";
 /// File name of the entry program.
 const PROGRAM: &str = "superloop-entry.exe";
-/// The question to the entry program in the words of a refusal.
-const STATUS: &str = "superloop-entry status";
 
 /// What the half inside an area was told by the half that started it.
 pub(super) struct Entered {
@@ -202,7 +199,7 @@ impl Entry<'_> {
         }
         // Held until the program has started again through it.
         let (program, _held_program) = entry_program(label, boundary)?;
-        // The entry program starts the entered half in a console group of its own.
+        // This way is not opened for a terminal, whose foreground the entered half would need.
         if !matches!(self.step, Step::Provision) && io::stdin().is_terminal() {
             return Err(LoopError::host_unsupported(label, "foreground-console"));
         }
@@ -795,21 +792,21 @@ fn stated_area<R: Runner>(
 
 /// The home of a loop: the folder that holds `private`, `mail` and `runs`.
 ///
-/// `LoopRecord::home` always names the place in the owner's profile. With `entry-service`
-/// the home is the loop's area, which the installed entry program alone knows, so
-/// `runner` asks that program. The answer is a computed place: it shows neither that the
-/// area exists nor that this process reaches it.
+/// `LoopRecord::home` always names the place in the owner's profile, which is the home
+/// with `owner` and `lock` only. The runner starts nothing: no boundary needs a program
+/// for the answer.
 ///
 /// # Errors
-/// With `entry-service` a missing or replaceable entry program, its refusal, and an
-/// answer in the owner's profile. No failure yields the place in the profile.
-pub fn private_home(row: &LoopRecord, runner: &mut impl Runner) -> Result<PathBuf, LoopError> {
-    const LABEL: &str = "private-home";
-    if row.boundary != Boundary::EntryService {
-        return Ok(row.home.clone());
+/// Always refuses `entry-service`, because the entry service is not offered. The place in
+/// the profile is never the answer for such a loop.
+pub fn private_home(row: &LoopRecord, _runner: &mut impl Runner) -> Result<PathBuf, LoopError> {
+    if row.boundary == Boundary::EntryService {
+        return Err(LoopError::host_unsupported(
+            "private-home",
+            "the entry service",
+        ));
     }
-    let (program, _held) = installed_program(LABEL, "the entry service")?;
-    stated_area(row, LABEL, &program, runner)
+    Ok(row.home.clone())
 }
 
 /// The paths that `area check` printed, one on each line in quoted form.
@@ -989,79 +986,40 @@ fn host_principals() -> Result<Vec<Principal>, LoopError> {
     Ok(host)
 }
 
-/// The entry program of a boundary: the installed one for `entry-service`, and the
-/// one beside this program for `lock`.
+/// The entry program beside this program, for the boundary `lock`.
+///
+/// `entry-service` always refuses, before any program is looked for. A service that an
+/// earlier build set up changes nothing.
 fn entry_program(label: &str, boundary: Boundary) -> Result<(String, fs::File), LoopError> {
     if boundary == Boundary::EntryService {
-        return installed_program(label, "the entry service");
+        return Err(LoopError::host_unsupported(label, "the entry service"));
     }
     let folder = Path::new(&executable()?).parent().map(Path::to_owned);
-    checked_program(
-        folder,
-        &trusted()?,
-        label,
-        "the entry program beside superloop",
-    )
+    checked_program(folder, &trusted()?, label)
 }
 
-/// The installed entry program.
+/// Refuse whatever relies on entered processes, because the entry service is not offered.
 ///
-/// The host names the program folder, and the caller's environment has no part in it. The
-/// rule decides as well: nobody but the host's own identities may be able to replace the
-/// installed program.
-fn installed_program(label: &str, property: &str) -> Result<(String, fs::File), LoopError> {
-    let programs = program_files_directory().map_err(|error| {
-        LoopError::refusal(format!("program-folder-refused: {}", detail(&error)))
-    })?;
-    let folder = Some(programs.join("superloop-entry"));
-    checked_program(folder, &host_principals()?, label, property)
-}
-
-/// Require an entry service that answers on a checked Windows build.
-///
-/// A loop's mark can have a name although nothing issues it, so whoever relies on
-/// entered processes asks here first. The answer shows that the service responds to this
-/// user. It does not show that an entry succeeds.
+/// No program is looked for or started, so a service that an earlier build set up changes
+/// nothing. A loop's mark can have a name although nothing issues it, so whoever relies on
+/// entered processes asks here first.
 ///
 /// # Errors
-/// Refuses with `identity-strength-insufficient` unless the installed entry program,
-/// held and replaceable by the host's identities only, reports `"service": true` and
-/// `"host_checked": true`. A missing field counts as false.
+/// Always refuses with `identity-strength-insufficient`.
 pub fn require_entry_service(command: &str) -> Result<(), LoopError> {
-    installed_program(STATUS, "the installed entry program")
-        .and_then(|(program, _held)| service_answers(&program, &mut ProcessRunner))
-        .map_err(|reason| {
-            LoopError::refusal(format!(
-                "identity-strength-insufficient: {command} requires the entry service: {}",
-                reason.message()
-            ))
-        })
-}
-
-/// Ask a checked entry program whether the service answers and the host is checked.
-fn service_answers<R: Runner>(program: &str, runner: &mut R) -> Result<(), LoopError> {
-    let words = [program, "status", "--json"].map(str::to_owned);
-    let report: Value = serde_json::from_str(&answer(runner, STATUS, words.to_vec())?)
-        .map_err(|_| LoopError::runtime(format!("{STATUS}: the answer is no JSON")))?;
-    for field in ["service", "host_checked"] {
-        if report[field] != true {
-            return Err(LoopError::refusal(format!(
-                "{STATUS} does not report {field}"
-            )));
-        }
-    }
-    Ok(())
+    Err(LoopError::refusal(format!(
+        "identity-strength-insufficient: {command} requires the entry service: this service is not offered"
+    )))
 }
 
 fn checked_program(
     folder: Option<PathBuf>,
     trusted: &[Principal],
     label: &str,
-    property: &str,
 ) -> Result<(String, fs::File), LoopError> {
     let folder = folder
         .filter(|folder| folder.join(PROGRAM).is_file())
-        .ok_or_else(|| LoopError::host_unsupported(label, property))?;
+        .ok_or_else(|| LoopError::host_unsupported(label, "the entry program beside superloop"))?;
     let held = hold_trusted_file(&folder, OsStr::new(PROGRAM), trusted)
         .map_err(|refused| LoopError::refusal(format!("program-folder-refused: {refused}")))?;
     Ok((text(folder.join(PROGRAM))?, held))
@@ -1169,8 +1127,8 @@ mod tests {
 
     use super::{
         ENTERED, Entered, Entry, PROBE, PROGRAM, Step, area_folders, checked_program,
-        host_principals, inspect_area, is_folder, prepare_area, private_home, service_answers,
-        stated_area,
+        host_principals, inspect_area, is_folder, prepare_area, private_home,
+        require_entry_service, stated_area,
     };
     use crate::allocations::tests::junction;
     use crate::driver_launch::tests::{Profile, alpha, private};
@@ -1379,31 +1337,30 @@ mod tests {
         assert_eq!(script.seen.len(), 1);
     }
 
-    /// The owner can replace a program below the own profile, so it never passes as
-    /// the installed one, whatever the environment names.
+    /// The owner can replace a program below the own profile, so it passes only where the
+    /// owner is trusted.
     ///
-    /// ´claim:loophome:an-owner-replaceable-windows-entry-program-is-never-the-installed-one´
-    /// ´test:unit:windows-installed-entry-program-belongs-to-the-host´
+    /// ´claim:loophome:the-windows-entry-program-beside-superloop-is-replaceable-by-trusted-identities-only´
+    /// ´test:unit:windows-entry-program-beside-superloop-is-trusted´
     #[test]
-    fn windows_installed_entry_program_belongs_to_the_host() {
+    fn windows_entry_program_beside_superloop_is_trusted() {
         let profile = Profile::new("entry-program");
         let folder = Some(profile.0.clone());
         let host = host_principals().expect("host");
         let owner = trusted().expect("owner");
-        let absent = checked_program(folder.clone(), &owner, "enter", "the entry service")
-            .expect_err("absent program");
+        let absent = checked_program(folder.clone(), &owner, "enter").expect_err("absent program");
         assert_eq!(
             absent.message(),
-            "host-unsupported: enter requires the entry service"
+            "host-unsupported: enter requires the entry program beside superloop"
         );
         profile.file(PROGRAM, &private(), "");
-        checked_program(folder.clone(), &owner, "enter", "x").expect("own program");
-        let refusal = checked_program(folder, &host, "enter", "x").expect_err("replaceable");
+        checked_program(folder.clone(), &owner, "enter").expect("own program");
+        let refusal = checked_program(folder, &host, "enter").expect_err("replaceable");
         assert_eq!(refusal.status(), 2);
         assert!(refusal.message().starts_with("program-folder-refused: "));
     }
 
-    /// The answers stand in for the installed program, so none of this machine is asked.
+    /// The answers stand in for an entry program, so none of this machine is asked.
     ///
     /// ´claim:loophome:a-windows-service-loop-home-is-its-area-and-never-a-folder-of-the-profile´
     /// ´test:unit:windows-service-home-never-lies-in-the-profile´
@@ -1557,57 +1514,42 @@ mod tests {
         assert_eq!(failure.message(), "verify probe omitted area_deviations");
     }
 
-    /// Gives one fixed end to the question for the service.
-    struct Answer(Result<(i32, &'static str), &'static str>);
-
-    impl Runner for Answer {
-        fn run(&mut self, request: &CommandSpec) -> Result<CommandOutput, RunError> {
-            assert_eq!(request.argv, ["entry", "status", "--json"]);
-            assert_eq!(request.io, IoMode::Capture);
-            let (status, stdout) = self.0.map_err(|detail| RunError {
-                wall: Duration::ZERO,
-                detail: detail.to_owned(),
-            })?;
-            Ok(CommandOutput {
-                status,
-                stdout: stdout.as_bytes().to_vec(),
-                stderr: Vec::new(),
-                wall: Duration::ZERO,
-            })
-        }
-    }
-
-    /// The program that this stands for has passed the folder check, which has a test of
-    /// its own.
+    /// The runner would answer every question with an area, and nobody asks it.
     ///
-    /// ´claim:loophome:windows-service-question-passes-only-an-answering-service-on-a-checked-host´
-    /// ´test:unit:windows-service-question-needs-both-answers´
+    /// ´claim:loophome:the-windows-service-boundary-refuses-every-entry-without-starting-a-program´
+    /// ´test:unit:windows-service-boundary-starts-no-program´
     #[test]
-    fn windows_service_question_needs_both_answers() {
-        let ask = |answer| service_answers("entry", &mut Answer(answer));
-        let both = "{\"service\":true,\"host_checked\":true,\"lock\":false}\r\n";
-        ask(Ok((0, both))).expect("both answers");
-        for answer in [
-            Ok((0, "{\"service\":true,\"host_checked\":false}")),
-            Ok((0, "{\"service\":false,\"host_checked\":true}")),
-            Ok((0, "{\"service\":false,\"host_checked\":false}")),
-            Ok((0, "{\"service\":true}")),
-            Ok((0, "{\"host_checked\":true}")),
-            Ok((0, "{\"service\":\"true\",\"host_checked\":\"true\"}")),
-            Ok((0, "{\"service\":1,\"host_checked\":1}")),
-            Ok((0, "[true,true]")),
-            Ok((0, "service host_checked")),
-            Ok((0, "")),
-            Ok((1, both)),
-            Ok((2, both)),
-            Err("no answer"),
+    fn windows_service_boundary_starts_no_program() {
+        let record = alpha(Boundary::EntryService);
+        let mut script = Script::new(Path::new(r"D:\areas\alpha"), ("0 0", 0));
+        let home = private_home(&record, &mut script).expect_err("no home");
+        let message = "host-unsupported: private-home requires the entry service";
+        assert_eq!((home.status(), home.message()), (2, message));
+
+        for (step, message) in [
+            (
+                Step::Enter(&[]),
+                "host-unsupported: enter requires the entry service",
+            ),
+            (
+                Step::Provision,
+                "host-unsupported: provision requires the entry service",
+            ),
         ] {
-            assert!(ask(answer).is_err(), "{answer:?}");
+            let mut error = Vec::new();
+            let refusal = entry(step, &record)
+                .run(&mut script, &mut error)
+                .expect_err(message);
+            assert_eq!((refusal.status(), refusal.message()), (2, message));
+            assert_eq!(error, [] as [u8; 0]);
         }
-        let unchecked = ask(Ok((0, "{\"service\":true}"))).expect_err("unchecked host");
+        assert!(script.seen.is_empty(), "{:?}", script.seen);
+
+        let refusal = require_entry_service("install-door").expect_err("no service");
+        assert_eq!(refusal.status(), 2);
         assert_eq!(
-            unchecked.message(),
-            "superloop-entry status does not report host_checked"
+            refusal.message(),
+            "identity-strength-insufficient: install-door requires the entry service: this service is not offered"
         );
     }
 

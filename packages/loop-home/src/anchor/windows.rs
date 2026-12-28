@@ -69,7 +69,7 @@ impl Record {
 pub enum Owner {
     /// The user of the calling process.
     Host,
-    /// The declared loop's own identity, which only the entry service issues. Every
+    /// The declared loop's own identity, which only an entry service would issue. Every
     /// use refuses with `identity-strength-insufficient`.
     Loop,
     /// A file that `SYSTEM` or the administrators own; never a directory.

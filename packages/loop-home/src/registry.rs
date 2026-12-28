@@ -78,10 +78,12 @@ impl WorkerBlock {
 pub enum Boundary {
     /// The owner's ordinary token: nothing separates the loops from each other.
     Owner,
-    /// The owner's ordinary token, and an area that is closed while nobody has entered.
+    /// The owner's ordinary token, and an area that is closed while nobody has entered and the
+    /// last entry ended by itself.
     /// During an entry the owner's other programs can read it.
     Lock,
-    /// A token with the loop's group marker, issued by the entry service.
+    /// A token with the loop's group marker, which an entry service would issue. That
+    /// service is not offered, so every entry refuses.
     EntryService,
 }
 

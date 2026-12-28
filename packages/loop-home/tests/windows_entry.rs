@@ -1,5 +1,5 @@
-//! `enter`, `provision`, `run-bridge` and both driver starts on Windows, without an
-//! installed entry service.
+//! `enter`, `provision`, `run-bridge` and both driver starts on Windows, where the entry
+//! service is not offered.
 //!
 //! Every case runs in a child process whose profile folder is a fixture and whose
 //! standard input is no terminal, because the entry reads both from its process.
@@ -17,10 +17,9 @@ use serde_json::{Value, json};
 use superloop_cli_common::platform::access::{AccessPolicy, create_dir_with, create_new_with};
 use superloop_cli_common::platform::dir::Dir;
 use superloop_cli_common::platform::identity::Principal;
-use superloop_cli_common::platform::process::program_files_directory;
 
 const FIXTURE: &str = "LOOP_HOME_ENTRY_FIXTURE";
-/// Place of the installed entry program below the program folder.
+/// Place of an entry program that an earlier build set up, below the program folder.
 const INSTALLED: &str = "superloop-entry/superloop-entry.exe";
 const REGISTRY: &str = r#"namespace = "org.superloop-tools.loophome.registry"
 version = [1, 0, 0]
@@ -39,18 +38,11 @@ impl Drop for Profile {
     }
 }
 
-/// Whether this machine has the installed entry program. No environment hides it, so a case
-/// that rests on its absence leaves that part out here and never enters a real loop.
-fn installed() -> bool {
-    let programs = program_files_directory().expect("program folder");
-    programs.join(INSTALLED).exists()
-}
-
 /// Whether this process is the child of a case. Otherwise run the case as a child.
 ///
-/// The child's environment names a program folder with a decoy of the entry program. Whoever
-/// followed it would refuse the decoy as `program-folder-refused`, because the owner can
-/// replace it.
+/// The child's environment names a program folder with a decoy of an entry program that an
+/// earlier build set up. Whoever followed it would refuse the decoy as
+/// `program-folder-refused`, because the owner can replace it.
 fn in_fixture(test: &str) -> bool {
     if std::env::var_os(FIXTURE).is_some() {
         return true;
@@ -250,7 +242,8 @@ fn windows_owner_provision_repeats_without_change() {
     assert!(error.ends_with(" created=0 corrected=0\n"), "{error}");
 }
 
-/// Without its program neither boundary falls back to a weaker one.
+/// Neither boundary falls back to a weaker one: `lock` without its program and
+/// `entry-service` in every case.
 ///
 /// ´claim:loophome:a-refused-windows-entry-starts-and-creates-nothing´
 /// ´test:integration:windows-refused-entries-start-and-create-nothing´
@@ -299,9 +292,6 @@ fn windows_refused_entries_start_and_create_nothing() {
             "unmeasured-combination: run-bridge ssh requires a client confined to the loop's keys\n",
         ),
     ] {
-        if arguments.contains(&"beta") && installed() {
-            continue;
-        }
         assert_eq!(
             superloop(argv0, &arguments),
             (2, String::new(), message.to_owned()),
@@ -421,35 +411,30 @@ fn windows_verify_reports_an_owner_loop_and_changes_nothing() {
     assert!(error.starts_with("runs_root for loop alpha "), "{error}");
 }
 
-/// The host names the program folder, so the decoy in the environment's one is never asked.
+/// The answer names no program folder, so nothing looked at the decoy.
 ///
-/// ´claim:loophome:the-windows-service-question-refuses-without-an-installed-entry-program´
-/// ´test:integration:windows-service-question-refuses-an-absent-program´
+/// ´claim:loophome:the-windows-service-question-refuses-every-command´
+/// ´test:integration:windows-service-question-refuses-every-command´
 #[test]
-fn windows_service_question_refuses_an_absent_program() {
-    if !in_fixture("windows_service_question_refuses_an_absent_program") {
+fn windows_service_question_refuses_every_command() {
+    if !in_fixture("windows_service_question_refuses_every_command") {
         return;
     }
-    let answer = require_entry_service("install-door");
-    if installed() {
-        assert!(!format!("{answer:?}").contains("program-folder-refused"));
-        return;
-    }
-    let refusal = answer.expect_err("no installed program");
+    let refusal = require_entry_service("install-door").expect_err("no service is offered");
     assert_eq!(refusal.status(), 2);
     assert_eq!(
         refusal.message(),
-        "identity-strength-insufficient: install-door requires the entry service: host-unsupported: superloop-entry status requires the installed entry program"
+        "identity-strength-insufficient: install-door requires the entry service: this service is not offered"
     );
 }
 
 /// The profile holds a letter under the service loop's name, which is not its mail.
 ///
-/// ´claim:loophome:a-windows-service-loop-without-its-entry-program-has-no-home-and-stops-no-other-loop´
-/// ´test:integration:windows-service-home-refuses-an-absent-program´
+/// ´claim:loophome:a-windows-service-loop-has-no-home-and-stops-no-other-loop´
+/// ´test:integration:windows-service-home-refuses-and-stops-no-other-loop´
 #[test]
-fn windows_service_home_refuses_an_absent_program() {
-    if !in_fixture("windows_service_home_refuses_an_absent_program") {
+fn windows_service_home_refuses_and_stops_no_other_loop() {
+    if !in_fixture("windows_service_home_refuses_and_stops_no_other_loop") {
         return;
     }
     let registry = load_registry(&profile().join("registry.toml")).expect("registry");
@@ -459,13 +444,11 @@ fn windows_service_home_refuses_an_absent_program() {
     };
     let inbox = service.home.join("mail/inbox");
     std::fs::create_dir_all(inbox.join("letter")).expect("letter in the profile");
-    if !installed() {
-        let message = "host-unsupported: private-home requires the entry service";
-        let refusal = private_home(service, &mut ProcessRunner).expect_err("no installed program");
-        assert_eq!((refusal.status(), refusal.message()), (2, message));
-        let listed = entry_listing::run(&profile(), &service.name, &inbox);
-        assert_eq!(listed.expect_err("no installed program"), message);
-    }
+    let message = "host-unsupported: private-home requires the entry service";
+    let refusal = private_home(service, &mut ProcessRunner).expect_err("no home");
+    assert_eq!((refusal.status(), refusal.message()), (2, message));
+    let listed = entry_listing::run(&profile(), &service.name, &inbox);
+    assert_eq!(listed.expect_err("no home"), message);
     for row in [owner, lock] {
         assert_eq!(
             private_home(row, &mut ProcessRunner).as_ref(),
@@ -560,15 +543,13 @@ fn windows_entered_half_keeps_the_loop_inside_its_area() {
         error,
         "entry-boundary-changed: loop gamma was entered with entry-service, its registry row names lock\n"
     );
-    if !installed() {
-        let words = ["enter", "beta", "--", "cmd"];
-        let (status, _, error) = half_in(&foreign, "entry-service", &words);
-        assert_eq!(status, 2);
-        assert_eq!(
-            error,
-            "host-unsupported: enter requires the entry service\n"
-        );
-    }
+    let words = ["enter", "beta", "--", "cmd"];
+    let (status, _, error) = half_in(&foreign, "entry-service", &words);
+    assert_eq!(status, 2);
+    assert_eq!(
+        error,
+        "host-unsupported: enter requires the entry service\n"
+    );
     for folder in [&foreign, &area] {
         let mut content = std::fs::read_dir(folder).expect("folder");
         assert!(content.next().is_none(), "{}", folder.display());
@@ -746,12 +727,9 @@ fn windows_driver_launch_enters_with_the_held_run() {
         (
             "beta",
             run_dir.clone(),
-            "identity-strength-insufficient: loop beta declares entry-service; driver-launch requires the entry service: host-unsupported: superloop-entry status requires the installed entry program",
+            "identity-strength-insufficient: loop beta declares entry-service; driver-launch requires the entry service: this service is not offered",
         ),
     ] {
-        if name == "beta" && installed() {
-            continue;
-        }
         let (status, _, error) = launch(name, &run_dir, "echo.>started");
         assert_eq!(status, 2, "{error}");
         assert!(

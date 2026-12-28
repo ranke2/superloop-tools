@@ -98,13 +98,13 @@ impl Runner for Within {
 
 /// Inspect inbox presence through the program's own word under the public loop entry.
 ///
-/// `inbox` names the folder below the home of the registry row. With `entry-service` the
-/// same folder of the loop's area is listed, and the one in the profile never.
+/// `inbox` names the folder below the home of the registry row. For a loop with
+/// `entry-service` a folder left there is never listed.
 ///
 /// # Errors
 /// Returns a named failure when the registry does not hold the loop, for a loop with
-/// the boundary `lock`, for one with `entry-service` whose area no installed entry program
-/// names, and when the entry cannot run or complete its listing.
+/// the boundary `lock`, for one with `entry-service`, whose home [`private_home`] always
+/// refuses, and when the entry cannot run or complete its listing.
 pub fn run(home: &Path, loop_name: &str, inbox: &Path) -> Result<Output, String> {
     let mut within = Within(Instant::now());
     let registry = registry_path(env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
