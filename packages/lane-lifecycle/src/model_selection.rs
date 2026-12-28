@@ -3,15 +3,13 @@
 use super::{
     Backend, Config, EVENT_START_FILE, LaneResult, MAX_RUN_REPORT_BYTES, Verdict, annotate_refusal,
     annotate_session_load_reserved, atomic_write, backend_settings_record, current_step_name,
-    diagnostic_line, execution_settings, report_bytes, report_lane, session_load_state,
-    session_load_suffix, step_events, valid_token,
+    diagnostic_line, execution_settings, open_regular_leaf, report_bytes, report_lane,
+    session_load_state, session_load_suffix, step_events, valid_token,
 };
-use nix::libc;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 /// Source of a step's selected model.
@@ -40,11 +38,7 @@ pub struct ModelSelection {
 
 impl ModelSelection {
     pub fn read(run_dir: &Path) -> io::Result<Option<Self>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(run_dir.join(MODEL_SELECTION_FILE))
-        {
+        let file = match open_regular_leaf(&run_dir.join(MODEL_SELECTION_FILE)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -782,7 +776,7 @@ pub fn model_observation_notice(backend: &dyn Backend, run_dir: &Path, model: &M
 #[cfg(test)]
 mod tests {
     use crate::parse_arguments;
-    use crate::tests::FreshRunFixture;
+    use crate::tests::{FreshRunFixture, outlasting_holds};
     use std::ffi::OsString;
     use std::fs;
 
@@ -830,7 +824,7 @@ mod tests {
         assert_eq!(restored.model, "model-v1");
         assert_eq!(restored.changed_step, None);
         assert_eq!(restored.changed_from, None);
-        record.write(&fixture.0).expect("publish record");
+        outlasting_holds(|| record.write(&fixture.0)).expect("publish record");
         assert_eq!(
             super::ModelSelection::read(&fixture.0).expect("read record"),
             Some(record)
@@ -852,6 +846,7 @@ mod tests {
     /// Panics if a failed replacement changes the prior record or loses its refusal class.
     /// ´claim:lifecycle:failed-driver-model-replacement-keeps-record´
     /// ´test:unit:failed-driver-model-replacement-keeps-record´
+    #[cfg(unix)]
     #[test]
     fn failed_driver_model_replacement_keeps_record() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -885,6 +880,48 @@ mod tests {
             fs::read(fixture.0.join(super::MODEL_SELECTION_FILE)).expect("retained record"),
             prior
         );
+    }
+
+    /// A holder that excludes deletion makes the replacement fail here.
+    /// # Panics
+    /// Panics if a failed replacement changes the prior record or loses its refusal class.
+    /// ´claim:lifecycle:a-held-windows-model-record-is-kept-and-refused-by-class´
+    /// ´test:unit:a-held-windows-model-record-is-kept-and-refused-by-class´
+    #[cfg(windows)]
+    #[test]
+    fn a_held_windows_model_record_is_kept_and_refused_by_class() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let fixture = FreshRunFixture::new("model-write-refusal");
+        let mut config = parse_arguments(&["-t60", "-mfirst", "prompt"].map(OsString::from))
+            .expect("fresh config");
+        super::select_driver_model(
+            &mut config,
+            &fixture.0,
+            Some(super::Selector::Literal("first")),
+        )
+        .expect("first selection");
+        let path = fixture.0.join(super::MODEL_SELECTION_FILE);
+        let prior = fs::read(&path).expect("prior record");
+        config.session = Some("session".into());
+        // Reading and writing stay shared; deletion does not.
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("excluding holder");
+        let (class, detail) = crate::within_hold_limit(std::time::Duration::ZERO, || {
+            super::select_driver_model(
+                &mut config,
+                &fixture.0,
+                Some(super::Selector::Change("second")),
+            )
+        })
+        .expect_err("replacement refuses");
+        drop(holder);
+        assert_eq!(class, "settings-evidence");
+        assert!(detail.contains("cannot write") && !detail.contains("change:"));
+        assert_eq!(fs::read(&path).expect("retained record"), prior);
     }
 
     /// # Panics

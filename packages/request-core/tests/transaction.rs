@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 

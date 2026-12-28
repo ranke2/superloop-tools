@@ -5,28 +5,48 @@ mod dead_pid;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::process::{Command, ExitStatus};
+#[cfg(unix)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(unix, debug_assertions))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
+#[cfg(unix)]
 use nix::libc;
+#[cfg(unix)]
 use nix::sys::signal::{SigSet, Signal};
+#[cfg(windows)]
+use superloop_cli_common::platform::{NameRefusal, validate_component};
 
 pub mod execution_settings;
 mod model_selection;
 pub use model_selection::{ModelSource, ResolvedSeries};
 mod observation;
+#[cfg(windows)]
+mod windows;
 use model_selection::{
     ModelReport, ModelSelection, annotate_model_and_session, annotate_run_model,
     model_observation_notice, model_record_notice, model_refusal, recover_client_model,
@@ -34,6 +54,24 @@ use model_selection::{
     with_run_model,
 };
 pub use observation::{escape_name as escape_mailbox_name, parse_utc_instant};
+#[cfg(windows)]
+use windows::step::{
+    AwakeInstant, StepChild, await_group_stop, boottime_seconds, forwarded_signal,
+    install_termination_watch, parent_lost, parent_witness, request_group_stop, spawn_step_child,
+    stop_child,
+};
+#[cfg(windows)]
+pub use windows::storage::validated_event_boundaries_at;
+#[cfg(windows)]
+use windows::storage::{open_regular_leaf, opened_file_record, sync_directory, within_hold_limit};
+
+/// The child of one step.
+#[cfg(unix)]
+type StepChild = Child;
+
+/// Start of an awake-time interval: the monotonic clock stops while the host sleeps.
+#[cfg(unix)]
+type AwakeInstant = Instant;
 
 /// Ratified no-growth window for a step that is already over budget.
 /// An approved or registered gateway run in flight is progress under this window.
@@ -41,6 +79,22 @@ pub const STALL_WINDOW_SECONDS: u64 = 120;
 
 /// Ratified absolute runaway multiple.
 pub const RUNAWAY_MULTIPLIER: u64 = 4;
+
+/// How long each replacement of a driver waits for the end of a hold on the old file.
+/// Windows 11 build 26300 held a freshly published file for almost twenty-two minutes in
+/// the longest case met. A stop request ends the wait.
+const DRIVER_HOLD_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// The same wait for a record whose loss changes no result. Evidence that a step requires
+/// before its child starts has the long wait instead, at the cost of the running budget.
+const BRIEF_HOLD_LIMIT: Duration = Duration::from_secs(10);
+
+/// Do some work of this thread in which each replacement waits at most `limit` for the
+/// end of a hold. A rename on this host waits for no holder, so the limit has no effect.
+#[cfg(unix)]
+fn within_hold_limit<T>(_limit: Duration, work: impl FnOnce() -> T) -> T {
+    work()
+}
 
 /// A boxed attempt stopped at its planned wall, independently of budget notices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,16 +250,24 @@ fn monitor_file(run_dir: &Path) -> PathBuf {
 }
 
 /// Signals that ask the driver to stop, with the word the evidence records.
+#[cfg(unix)]
 const FORWARDED_SIGNALS: [(Signal, &str); 2] =
     [(Signal::SIGTERM, "SIGTERM"), (Signal::SIGINT, "SIGINT")];
 
+#[cfg(unix)]
 static FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
 static SIGNAL_WATCH: OnceLock<bool> = OnceLock::new();
 
 /// Backend-specific construction and event interpretation for one lane CLI.
 #[allow(clippy::result_unit_err)]
 pub trait Backend {
     /// Settle backend-owned step resources while the driver lock is held.
+    ///
+    /// On Windows every process seen in an isolated step has ended by then, and the child
+    /// of another one. A step whose end
+    /// stays unconfirmed is not released and keeps its lock. The missing call is the only
+    /// notice: without it, a `Drop` of the backend must not free these resources either.
     fn step_released(&self, _run_dir: &Path) {}
 
     /// Isolate the child and its descendants in a private process group.
@@ -875,7 +937,8 @@ pub struct UsageError {
     budget: u64,
     resume_refusal: Option<ResumeRefusal>,
     runs_root_refusal: Option<RootRefusal>,
-    step_letter_refusal: Option<String>,
+    /// Diagnostic class and detail of a refused argument.
+    argument_refusal: Option<(&'static str, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -895,8 +958,8 @@ impl UsageError {
     /// Classed fresh-root or resume-boundary evidence.
     #[must_use]
     pub fn refusal_diagnostic(&self, backend_name: &str) -> Option<Vec<u8>> {
-        if let Some(detail) = &self.step_letter_refusal {
-            return Some(diagnostic_line(backend_name, "step-letter", detail));
+        if let Some((class, detail)) = &self.argument_refusal {
+            return Some(diagnostic_line(backend_name, class, detail));
         }
         if let Some(refusal) = self.runs_root_refusal {
             let (kind, detail) = match refusal {
@@ -946,6 +1009,9 @@ enum ResumeRefusal {
     MissingEvents(PathBuf),
     UnreadableEvents(PathBuf),
     ThreadMismatch(PathBuf),
+    /// The property this host lacks; nothing in the run directory was read.
+    #[cfg(windows)]
+    HostUnsupported(&'static str),
 }
 
 impl ResumeRefusal {
@@ -1016,6 +1082,11 @@ impl ResumeRefusal {
                 &mut diagnostic,
                 "{backend_name}: resume_thread_mismatch: first thread id does not match resume session: {}",
                 path.display()
+            ),
+            #[cfg(windows)]
+            Self::HostUnsupported(property) => writeln!(
+                &mut diagnostic,
+                "{backend_name}: host-unsupported: {backend_name} requires {property}"
             ),
         }
         .expect("writing to a String cannot fail");
@@ -1334,13 +1405,13 @@ where
 {
     let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
     let budget_hint = budget_hint(&arguments);
-    let mut step_letter_refusal = None;
+    let mut argument_refusal = None;
     let config =
-        parse_arguments_with_refusal(&arguments, &mut step_letter_refusal).ok_or(UsageError {
+        parse_arguments_with_refusal(&arguments, &mut argument_refusal).ok_or(UsageError {
             budget: budget_hint,
             resume_refusal: None,
             runs_root_refusal: None,
-            step_letter_refusal,
+            argument_refusal,
         })?;
     if let Err(refusal) = validate_run_selection(
         &config,
@@ -1351,7 +1422,7 @@ where
             budget: config.budget,
             resume_refusal: None,
             runs_root_refusal: Some(refusal),
-            step_letter_refusal: None,
+            argument_refusal: None,
         });
     }
     Ok(config)
@@ -1364,14 +1435,28 @@ where
 /// Returns a classed usage error when the durable resume boundary is invalid.
 pub fn validate_resume(backend: &dyn Backend, config: &mut Config) -> Result<(), UsageError> {
     if let (Some(session), Some(run_dir)) = (&config.session, &config.resume_dir) {
-        match valid_resume_boundary(backend, run_dir, session, &config.name) {
+        #[cfg(windows)]
+        if let Some(property) = windows::refusal(run_dir) {
+            return Err(UsageError {
+                budget: config.budget,
+                resume_refusal: Some(ResumeRefusal::HostUnsupported(property)),
+                runs_root_refusal: None,
+                argument_refusal: None,
+            });
+        }
+        // The recovery judges a dead lock once and holds no lock of its own, so it does not
+        // wait for a holder: another resume could take the directory over meanwhile.
+        let boundary = within_hold_limit(Duration::ZERO, || {
+            valid_resume_boundary(backend, run_dir, session, &config.name)
+        });
+        match boundary {
             Ok(recovery) => config.crash_recovery = recovery,
             Err(resume_refusal) => {
                 return Err(UsageError {
                     budget: config.budget,
                     resume_refusal: Some(resume_refusal),
                     runs_root_refusal: None,
-                    step_letter_refusal: None,
+                    argument_refusal: None,
                 });
             }
         }
@@ -1384,11 +1469,31 @@ fn parse_arguments(arguments: &[OsString]) -> Option<Config> {
     parse_arguments_with_refusal(arguments, &mut None)
 }
 
-fn read_step_letter(path: &Path) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
+/// Open a file for reading without following a link in its last component.
+/// `O_NONBLOCK` keeps a FIFO from waiting for a writer.
+#[cfg(unix)]
+fn open_regular_leaf(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Host text from the bytes of an argument or record; Unix text is any bytes.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the Windows sibling refuses bytes that are not UTF-8
+fn os_text_from_bytes(bytes: &[u8]) -> Option<OsString> {
+    Some(OsString::from_vec(bytes.to_vec()))
+}
+
+/// Host text from the bytes of an argument or record; other than UTF-8 is refused.
+#[cfg(windows)]
+fn os_text_from_bytes(bytes: &[u8]) -> Option<OsString> {
+    std::str::from_utf8(bytes).ok().map(OsString::from)
+}
+
+fn read_step_letter(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_regular_leaf(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > 1_048_576 {
         return Err(io::Error::new(
@@ -1410,7 +1515,7 @@ fn read_step_letter(path: &Path) -> io::Result<Vec<u8>> {
 #[allow(clippy::too_many_lines)]
 fn parse_arguments_with_refusal(
     arguments: &[OsString],
-    step_letter_refusal: &mut Option<String>,
+    argument_refusal: &mut Option<(&'static str, String)>,
 ) -> Option<Config> {
     let mut budget = None;
     let mut workdir = std::env::current_dir().ok()?;
@@ -1428,8 +1533,14 @@ fn parse_arguments_with_refusal(
     let mut step_digest = None;
     let mut position = 0;
 
+    // The run records keep arguments as UTF-8, which an unpaired surrogate is not.
+    #[cfg(windows)]
+    if arguments.iter().any(|argument| argument.to_str().is_none()) {
+        *argument_refusal = Some(("name-not-representable", "argument is not Unicode".into()));
+        return None;
+    }
     while position < arguments.len() {
-        let bytes = arguments[position].as_os_str().as_bytes();
+        let bytes = arguments[position].as_encoded_bytes();
         if bytes == b"--" {
             position += 1;
             break;
@@ -1460,7 +1571,10 @@ fn parse_arguments_with_refusal(
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             {
-                *step_letter_refusal = Some("invalid or repeated step evidence digest".into());
+                *argument_refusal = Some((
+                    "step-letter",
+                    "invalid or repeated step evidence digest".into(),
+                ));
                 return None;
             }
             step_digest = Some(digest.to_owned());
@@ -1470,21 +1584,24 @@ fn parse_arguments_with_refusal(
         if bytes == b"--step-letter" {
             position += 1;
             let Some(path) = arguments.get(position) else {
-                *step_letter_refusal = Some("--step-letter requires a path".into());
+                *argument_refusal = Some(("step-letter", "--step-letter requires a path".into()));
                 return None;
             };
             if step_letter.is_some() {
-                *step_letter_refusal = Some(format!(
-                    "--step-letter {}: repeated option",
-                    Path::new(path).display()
+                *argument_refusal = Some((
+                    "step-letter",
+                    format!(
+                        "--step-letter {}: repeated option",
+                        Path::new(path).display()
+                    ),
                 ));
                 return None;
             }
             let body = read_step_letter(Path::new(path))
                 .map_err(|error| {
-                    *step_letter_refusal = Some(format!(
-                        "--step-letter {}: {error}",
-                        Path::new(path).display()
+                    *argument_refusal = Some((
+                        "step-letter",
+                        format!("--step-letter {}: {error}", Path::new(path).display()),
                     ));
                 })
                 .ok()?;
@@ -1513,7 +1630,7 @@ fn parse_arguments_with_refusal(
                 return None;
             }
             let value = if option_position < bytes.len() {
-                let value = OsStr::from_bytes(&bytes[option_position..]).to_owned();
+                let value = os_text_from_bytes(&bytes[option_position..])?;
                 option_position = bytes.len();
                 value
             } else {
@@ -1556,6 +1673,14 @@ fn parse_arguments_with_refusal(
         Prompt::Argument(positional[0].clone())
     };
     let budget = budget?;
+    #[cfg(windows)]
+    if names_device(&name) {
+        *argument_refusal = Some((
+            "name-not-representable",
+            format!("step name {name} is a device name"),
+        ));
+        return None;
+    }
     if !workdir.is_dir()
         || !valid_sandbox(&sandbox)
         || !valid_token(&name)
@@ -1567,6 +1692,14 @@ fn parse_arguments_with_refusal(
     }
     if session.is_some() {
         let directory = resume_dir.as_ref()?;
+        #[cfg(windows)]
+        if let Some(property) = windows::storage::report_refusal(directory) {
+            *argument_refusal = Some((
+                "host-unsupported",
+                format!("lane-lifecycle requires {property}"),
+            ));
+            return None;
+        }
         if !directory.is_dir() || !valid_report_path(directory) {
             return None;
         }
@@ -1585,8 +1718,10 @@ fn parse_arguments_with_refusal(
                 })
                 .ne(expected.bytes())
         }) {
-            *step_letter_refusal =
-                Some("step evidence differs from its verified mail delivery".into());
+            *argument_refusal = Some((
+                "step-letter",
+                "step evidence differs from its verified mail delivery".into(),
+            ));
             return None;
         }
     }
@@ -1618,7 +1753,7 @@ fn valid_runs_root(root: &OsStr) -> bool {
         && Path::new(root).is_absolute()
         && !root
             .as_encoded_bytes()
-            .split(|byte| *byte == b'/')
+            .split(|byte| std::path::is_separator(char::from(*byte)))
             .any(|part| part == b"." || part == b"..")
 }
 
@@ -1677,7 +1812,7 @@ fn parse_gateway_lane(value: &OsStr) -> Option<String> {
 fn budget_hint(arguments: &[OsString]) -> u64 {
     let mut position = 0;
     while position < arguments.len() {
-        let bytes = arguments[position].as_os_str().as_bytes();
+        let bytes = arguments[position].as_encoded_bytes();
         if bytes == b"--" || bytes == b"-" || !bytes.starts_with(b"-") {
             break;
         }
@@ -1710,15 +1845,15 @@ fn budget_hint(arguments: &[OsString]) -> u64 {
                 return 0;
             }
             let value = if option_position < bytes.len() {
-                let value = OsStr::from_bytes(&bytes[option_position..]);
+                let value = os_text_from_bytes(&bytes[option_position..]);
                 option_position = bytes.len();
-                Some(value)
+                value
             } else {
                 position += 1;
-                arguments.get(position).map(OsString::as_os_str)
+                arguments.get(position).cloned()
             };
             if option == b't' {
-                return value.and_then(parse_positive_u64).unwrap_or(0);
+                return value.as_deref().and_then(parse_positive_u64).unwrap_or(0);
             }
         }
         position += 1;
@@ -1739,6 +1874,19 @@ fn valid_token(value: &str) -> bool {
         .next()
         .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && !names_device(value)
+}
+
+/// Unix gives no step name a device meaning.
+#[cfg(unix)]
+const fn names_device(_value: &str) -> bool {
+    false
+}
+
+/// Windows resolves these names to devices, so `steps/NAME` could not be a directory.
+#[cfg(windows)]
+fn names_device(value: &str) -> bool {
+    validate_component(OsStr::new(value)) == Err(NameRefusal::Device)
 }
 
 fn valid_report_path(path: &Path) -> bool {
@@ -1804,6 +1952,12 @@ fn check_resume_boundary(
     Ok(())
 }
 
+/// Settle the step behind a lock whose recorded processes are dead.
+///
+/// The lock names the driver and its child and no further descendant. On Windows the
+/// descendants of an isolated step end with the driver's unit, but no one confirms it
+/// after the driver's death: one can outlast both by a moment and still hold the step's
+/// files. Those of another step run on, as under Unix.
 fn recover_dead_lock(
     backend: &dyn Backend,
     run_dir: &Path,
@@ -2145,8 +2299,8 @@ fn record_step_policy(config: &Config, run_dir: &Path, host_model: bool) -> io::
     evidence["step_policy"] = serde_json::json!({
         "name": config.name(),
         "pure": config.pure(),
-        "sandbox": config.sandbox().as_bytes(),
-        "workdir": config.workdir().as_os_str().as_bytes(),
+        "sandbox": config.sandbox().as_encoded_bytes(),
+        "workdir": config.workdir().as_os_str().as_encoded_bytes(),
     });
     if host_model {
         let selection = ModelSelection::read(run_dir)?;
@@ -2170,11 +2324,7 @@ fn record_step_policy(config: &Config, run_dir: &Path, host_model: bool) -> io::
 }
 
 fn backend_settings_record(path: &Path) -> io::Result<serde_json::Value> {
-    let evidence: serde_json::Value = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)
-    {
+    let evidence: serde_json::Value = match open_regular_leaf(path) {
         Ok(file) => {
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
@@ -2241,11 +2391,11 @@ fn charter_observation_at(
         return record;
     };
     record["source_path"] = source.to_string_lossy().into_owned().into();
-    record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_bytes());
+    record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_encoded_bytes());
     let link_target = fs::read_link(source).ok();
     if let Some(target) = &link_target {
         record["link_target"] = target.to_string_lossy().into_owned().into();
-        record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_bytes());
+        record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_encoded_bytes());
     }
     let opened_path = match link_target {
         Some(target) if target.is_absolute() => target,
@@ -2257,11 +2407,7 @@ fn charter_observation_at(
     };
     // req:output:charter-observation-never-refuses-launch: a FIFO must not
     // wait for a writer, and a second symlink is evidence rather than a read.
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(&opened_path)
-    {
+    let file = match open_regular_leaf(&opened_path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             record["state"] = "absent_source".into();
@@ -2286,16 +2432,11 @@ fn charter_observation_at(
     };
     if !metadata.is_file() {
         record["state"] = "non_regular".into();
-        record["file_type"] = if metadata.file_type().is_fifo() {
-            "fifo"
-        } else {
-            "other"
-        }
-        .into();
+        record["file_type"] = special_file_type(&metadata).into();
         return record;
     }
     let mut bytes = Vec::new();
-    if let Err(error) = file.take(1_048_577).read_to_end(&mut bytes) {
+    if let Err(error) = (&file).take(1_048_577).read_to_end(&mut bytes) {
         record["state"] = "observation_error".into();
         record["error_kind"] = format!("{:?}", error.kind()).into();
         record["error_stage"] = "read".into();
@@ -2308,15 +2449,37 @@ fn charter_observation_at(
         return record;
     }
     record["state"] = "observed".into();
-    record["opened_file"] = serde_json::json!({
+    record["opened_file"] = opened_file_record(&file, &metadata);
+    record["sha256_prefix"] = charter_handle(&bytes).into();
+    record["byte_length"] = bytes.len().into();
+    record
+}
+
+/// Identity, access and times of the opened file from its descriptor's metadata.
+#[cfg(unix)]
+fn opened_file_record(_file: &File, metadata: &fs::Metadata) -> serde_json::Value {
+    serde_json::json!({
         "dev": metadata.dev(), "ino": metadata.ino(), "uid": metadata.uid(),
         "gid": metadata.gid(), "mode": metadata.mode(), "mtime": metadata.mtime(),
         "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
         "ctime_nsec": metadata.ctime_nsec(),
-    });
-    record["sha256_prefix"] = charter_handle(&bytes).into();
-    record["byte_length"] = bytes.len().into();
-    record
+    })
+}
+
+/// Name a file that is not regular by its mode bits.
+#[cfg(unix)]
+fn special_file_type(metadata: &fs::Metadata) -> &'static str {
+    if metadata.file_type().is_fifo() {
+        "fifo"
+    } else {
+        "other"
+    }
+}
+
+/// Windows metadata distinguishes no FIFO, so none is claimed.
+#[cfg(windows)]
+const fn special_file_type(_metadata: &fs::Metadata) -> &'static str {
+    "other"
 }
 
 fn charter_handle(bytes: &[u8]) -> String {
@@ -2422,7 +2585,8 @@ fn recorded_step_policy(run_dir: &Path, name: &str) -> io::Result<Config> {
                     .ok_or_else(|| io::Error::other("step policy byte invalid"))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(OsString::from_vec(bytes))
+        os_text_from_bytes(&bytes)
+            .ok_or_else(|| io::Error::other("step policy bytes are not host text"))
     };
     if record["name"].as_str() != Some(name) {
         return Err(io::Error::other("step policy name differs"));
@@ -2541,6 +2705,7 @@ fn confirm_abandoned(path: &Path, bytes: &[u8]) -> Result<u32, ResumeRefusal> {
     Ok(driver.pid)
 }
 
+/// Read the holder's state from the host and refuse unless it is dead.
 fn refuse_unless_dead(
     path: &Path,
     holder: superloop_cli_common::bound_roots::LockPid,
@@ -2585,7 +2750,7 @@ fn refuse_unless_dead_observed(
 pub fn read_prompt(config: &Config) -> io::Result<Vec<u8>> {
     match &config.prompt {
         Prompt::Argument(argument) => {
-            let mut bytes = argument.as_os_str().as_bytes().to_vec();
+            let mut bytes = argument.as_encoded_bytes().to_vec();
             bytes.push(b'\n');
             Ok(bytes)
         }
@@ -2597,9 +2762,34 @@ pub fn read_prompt(config: &Config) -> io::Result<Vec<u8>> {
     }
 }
 
+/// The property this host lacks for the directory a step would run in.
+#[cfg(windows)]
+fn host_refusal(config: &Config) -> Option<&'static str> {
+    let root = config
+        .resume_dir
+        .clone()
+        .or_else(|| std::env::var_os("LANE_RUN_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("LANE_RUNS_ROOT").map(PathBuf::from))
+        .unwrap_or_default();
+    windows::refusal(&root)
+}
+
 /// Execute one fresh or resume step and settle its terminal marker.
+///
+/// On Windows a step whose storage or process properties the host lacks is
+/// refused with status 2 before anything is read or allocated.
 #[must_use]
 pub fn execute(backend: &dyn Backend, config: &Config, prompt: &[u8]) -> LaneResult {
+    #[cfg(windows)]
+    if let Some(property) = host_refusal(config) {
+        let mut refusal = fallback_report(2, config.budget, config.name(), refused_dir(config), 0);
+        refusal.stderr_diagnostic = Some(diagnostic_line(
+            backend.name(),
+            "host-unsupported",
+            &format!("{} requires {property}", backend.name()),
+        ));
+        return refusal;
+    }
     let Ok(mut clock) = Clock::from_environment() else {
         return fallback_result(
             1,
@@ -2610,7 +2800,9 @@ pub fn execute(backend: &dyn Backend, config: &Config, prompt: &[u8]) -> LaneRes
             0,
         );
     };
-    execute_with_clock(backend, config, prompt, &mut clock)
+    within_hold_limit(DRIVER_HOLD_LIMIT, || {
+        execute_with_clock(backend, config, prompt, &mut clock)
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2620,7 +2812,7 @@ fn execute_with_clock(
     prompt: &[u8],
     clock: &mut Clock,
 ) -> LaneResult {
-    let initial_parent = nix::unistd::getppid();
+    let initial_parent = parent_witness();
     let source = backend.model_source();
     let selector = match validate_model_selector(config, source, backend) {
         Ok(selector) => selector,
@@ -3016,10 +3208,7 @@ fn execute_with_clock(
                 &mut capacity_log,
                 "attempt={attempts} result=model-at-capacity retry_in={delay}s"
             );
-            let _ignored = atomic_write(
-                &run_dir.join(CAPACITY_ATTEMPTS_FILE),
-                capacity_log.as_bytes(),
-            );
+            record_capacity(&run_dir, &capacity_log);
             let _ignored = writeln!(
                 io::stderr().lock(),
                 "{}: model at capacity; attempt {attempts}/{CAPACITY_MAX_ATTEMPTS}; retry in {delay}s",
@@ -3034,10 +3223,7 @@ fn execute_with_clock(
             };
             capacity_waits.push(waited);
             let _ignored = writeln!(&mut capacity_log, "attempt={attempts} waited={waited}s");
-            let _ignored = atomic_write(
-                &run_dir.join(CAPACITY_ATTEMPTS_FILE),
-                capacity_log.as_bytes(),
-            );
+            record_capacity(&run_dir, &capacity_log);
             if let Err(error) = clock.fixture_boundary("capacity-wait-recorded") {
                 child_result = Err(error);
                 break;
@@ -3115,10 +3301,7 @@ fn execute_with_clock(
             "capacity_attempts={attempts} capacity_waits={}s",
             capacity_wait_list(&capacity_waits)
         );
-        let _ignored = atomic_write(
-            &run_dir.join(CAPACITY_ATTEMPTS_FILE),
-            capacity_log.as_bytes(),
-        );
+        record_capacity(&run_dir, &capacity_log);
         let _ignored = writeln!(
             io::stderr().lock(),
             "{}: capacity retry attempt {attempts}/{CAPACITY_MAX_ATTEMPTS}: {result}",
@@ -3231,7 +3414,9 @@ fn execute_with_clock(
         .as_ref()
         .and_then(|events| backend.rate_limit_state(events))
     {
-        let _ignored = record_pool_state(backend, &state, &run_text, pool_order_ms);
+        let _ignored = within_hold_limit(BRIEF_HOLD_LIMIT, || {
+            record_pool_state(backend, &state, &run_text, pool_order_ms)
+        });
     }
     let incomplete_client = match &child_result {
         Ok(ChildResult::Natural(exit))
@@ -3265,16 +3450,16 @@ fn execute_with_clock(
     };
     let natural_signal = match &child_result {
         Ok(ChildResult::Natural(exit))
-            if exit.signal().is_some() && incomplete_client.is_none() =>
+            if exit_signal(*exit).is_some() && incomplete_client.is_none() =>
         {
             Some(format!(
                 "child-signal-{}",
-                exit.signal().unwrap_or_default()
+                exit_signal(*exit).unwrap_or_default()
             ))
         }
         _ => None,
     };
-    let parent_lost = initial_parent != nix::unistd::getppid();
+    let parent_lost = parent_lost(initial_parent);
     let (status, verdict, diagnostic, mut stderr_diagnostic) = match child_result {
         Ok(ChildResult::Natural(exit)) if exit.success() && wall > effective.budget => {
             (0, Verdict::OverBudget, None, None)
@@ -3287,7 +3472,7 @@ fn execute_with_clock(
         Ok(ChildResult::Natural(_) | ChildResult::Terminal(_)) => {
             let interrupted = parent_lost
                 || incomplete_client.is_some_and(|exit| {
-                    matches!(exit.signal(), Some(libc::SIGTERM | libc::SIGKILL))
+                    matches!(exit_signal(exit), Some(15 | 9))
                         || matches!(exit.code(), Some(137 | 143))
                 })
                 || matches!(
@@ -3425,7 +3610,9 @@ fn execute_with_clock(
     if publication.is_ok() {
         let _ignored = lock.record_finished(&run_dir);
     }
-    backend.step_released(&run_dir);
+    if !lock.end_unconfirmed.get() {
+        backend.step_released(&run_dir);
+    }
     drop(lock);
     if publication.is_err() {
         let failed_report = compose_report(1, Verdict::Failed);
@@ -3442,6 +3629,30 @@ fn execute_with_clock(
         diagnostic,
         stderr_diagnostic,
     }
+}
+
+/// The parent this driver started under; the kernel reparents it on loss.
+#[cfg(unix)]
+fn parent_witness() -> nix::unistd::Pid {
+    nix::unistd::getppid()
+}
+
+/// Whether the kernel has given this driver another parent.
+#[cfg(unix)]
+fn parent_lost(witness: nix::unistd::Pid) -> bool {
+    witness != nix::unistd::getppid()
+}
+
+/// The signal that ended a child.
+#[cfg(unix)]
+fn exit_signal(status: ExitStatus) -> Option<i32> {
+    status.signal()
+}
+
+/// Windows ends every process with an exit code and records no signal.
+#[cfg(windows)]
+const fn exit_signal(_status: ExitStatus) -> Option<i32> {
+    None
 }
 
 fn capacity_wait_list(waits: &[u64]) -> String {
@@ -3546,13 +3757,20 @@ fn annotate_session_load_reserved(
     }
 }
 
+/// Publish the advisory log of the capacity retries.
+fn record_capacity(run_dir: &Path, log: &str) {
+    let _ignored = within_hold_limit(BRIEF_HOLD_LIMIT, || {
+        atomic_write(&run_dir.join(CAPACITY_ATTEMPTS_FILE), log.as_bytes())
+    });
+}
+
 fn suspend_attempt_outcome(child: &Result<ChildResult, String>) -> String {
     match child {
         Ok(ChildResult::Natural(status)) => status.code().map_or_else(
             || {
                 format!(
                     "child-status:signal-{}",
-                    status.signal().unwrap_or_default()
+                    exit_signal(*status).unwrap_or_default()
                 )
             },
             |code| format!("child-status:exit-{code}"),
@@ -3749,16 +3967,13 @@ fn utc_stamp() -> Option<String> {
     if let Ok(stamp) = std::env::var("CODEX_LANE_TEST_UTC_STAMP") {
         return valid_utc_stamp(&stamp).then_some(stamp);
     }
-    let output = Command::new("date")
-        .args(["-u", "+%Y%m%dT%H%M%SZ"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stamp = String::from_utf8(output.stdout).ok()?;
-    let stamp = stamp.trim_end_matches('\n').to_owned();
+    let stamp = compact_utc(epoch_seconds()?);
     valid_utc_stamp(&stamp).then_some(stamp)
+}
+
+/// Run directory form of one epoch second, `YYYYMMDDTHHMMSSZ`.
+fn compact_utc(epoch: u64) -> String {
+    iso8601_utc(epoch).replace(['-', ':'], "")
 }
 
 fn valid_utc_stamp(stamp: &str) -> bool {
@@ -4058,30 +4273,57 @@ struct BudgetExpiry {
 struct GatewayWatch {
     lane: String,
     state_root: PathBuf,
-    expected_worktree: String,
+    expected_worktree: Vec<String>,
     roster_budgets: BTreeMap<String, u64>,
     roster_runs: BTreeMap<u64, u64>,
     settled: BTreeSet<u64>,
     audit_offset: u64,
 }
 
+/// Registration lines that name `worktree`, empty when it earns no credit.
+/// A quote, backslash or control byte needs TOML escapes, which are not matched.
+#[cfg(unix)]
+fn registration_lines(worktree: &str) -> Vec<String> {
+    if worktree
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || matches!(byte, b'"' | b'\\'))
+    {
+        return Vec::new();
+    }
+    vec![format!("worktree = \"{worktree}\"")]
+}
+
+/// Registration lines that name `worktree`, empty when it earns no credit.
+/// Every Windows path carries backslashes, so the literal form a TOML writer
+/// chooses for them and the escaped basic form both name the same path.
+#[cfg(windows)]
+fn registration_lines(worktree: &str) -> Vec<String> {
+    if worktree
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'"')
+    {
+        return Vec::new();
+    }
+    let quote = if worktree.contains('\'') { "'''" } else { "'" };
+    vec![
+        format!("worktree = {quote}{worktree}{quote}"),
+        format!("worktree = \"{}\"", worktree.replace('\\', "\\\\")),
+    ]
+}
+
 impl GatewayWatch {
     fn new(lane: &str, state_root: &Path, workdir: &Path) -> Option<Self> {
-        let worktree = workdir.to_str()?;
-        if worktree
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || matches!(byte, b'"' | b'\\'))
-        {
-            return None;
-        }
+        let expected = registration_lines(workdir.to_str()?);
         let registration = fs::read_to_string(
             state_root
                 .join("registrations")
                 .join(format!("{lane}.toml")),
         )
         .ok()?;
-        let expected = format!("worktree = \"{worktree}\"");
-        if !registration.lines().any(|line| line == expected) {
+        if !registration
+            .lines()
+            .any(|line| expected.iter().any(|expected| expected == line))
+        {
             return None;
         }
         Some(Self {
@@ -4103,10 +4345,11 @@ impl GatewayWatch {
                 .join(format!("{}.toml", self.lane)),
         )
         .ok()?;
-        if !registration
-            .lines()
-            .any(|line| line == self.expected_worktree)
-        {
+        if !registration.lines().any(|line| {
+            self.expected_worktree
+                .iter()
+                .any(|expected| expected == line)
+        }) {
             return None;
         }
         self.roster_budgets = roster_budgets(&registration);
@@ -4273,9 +4516,21 @@ fn gateway_state_root() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(xdg).join("lane-gateway"));
     }
+    user_root().map(|home| home.join(".local/state/lane-gateway"))
+}
+
+/// The user root is `HOME`.
+#[cfg(unix)]
+fn user_root() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/state/lane-gateway"))
+        .map(PathBuf::from)
+}
+
+/// The user root is the profile directory; `HOME` is not read.
+#[cfg(windows)]
+fn user_root() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| !home.as_os_str().is_empty())
 }
 
 fn epoch_millis() -> Option<u64> {
@@ -4303,6 +4558,7 @@ fn epoch_millis() -> Option<u64> {
 /// refuses the block or the thread leaves the driver on its default
 /// disposition, which is what every earlier driver had, rather than refusing
 /// to run the step at all.
+#[cfg(unix)]
 fn install_termination_watch() -> bool {
     let mut watched = SigSet::empty();
     for (signal, _name) in FORWARDED_SIGNALS {
@@ -4324,6 +4580,7 @@ fn install_termination_watch() -> bool {
 }
 
 /// The stop request this driver has received, named as the evidence records it.
+#[cfg(unix)]
 fn forwarded_signal() -> Option<&'static str> {
     let observed = FORWARDED_SIGNAL.load(Ordering::Relaxed);
     FORWARDED_SIGNALS
@@ -4598,6 +4855,7 @@ pub fn validated_event_boundaries(run_dir: &Path, event_size: usize) -> io::Resu
     context_step_boundaries(run_dir, event_size)
 }
 
+#[cfg(unix)]
 fn boundary_open_at(parent: &File, name: &str, directory: bool) -> io::Result<File> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(io::Error::new(
@@ -4626,6 +4884,7 @@ fn boundary_open_at(parent: &File, name: &str, directory: bool) -> io::Result<Fi
     Ok(unsafe { File::from_raw_fd(raw) })
 }
 
+#[cfg(unix)]
 fn boundary_text_at(parent: &File, name: &str) -> io::Result<String> {
     let file = boundary_open_at(parent, name, false)?;
     if !file.metadata()?.is_file() {
@@ -4645,6 +4904,7 @@ fn boundary_text_at(parent: &File, name: &str) -> io::Result<String> {
     Ok(text)
 }
 
+#[cfg(unix)]
 fn parse_boundary_at(parent: &File, name: &str, event_size: usize) -> io::Result<usize> {
     let text = boundary_text_at(parent, name).map_err(|error| {
         io::Error::new(error.kind(), format!("context-boundary: {name}: {error}"))
@@ -4660,6 +4920,7 @@ fn parse_boundary_at(parent: &File, name: &str, event_size: usize) -> io::Result
         })
 }
 
+#[cfg(unix)]
 fn boundary_owner(uid: u32, mode: u32, name: &str, loop_uid: u32) -> io::Result<()> {
     if uid != loop_uid || mode & 0o022 != 0 {
         return Err(io::Error::new(
@@ -4672,6 +4933,7 @@ fn boundary_owner(uid: u32, mode: u32, name: &str, loop_uid: u32) -> io::Result<
     Ok(())
 }
 
+#[cfg(unix)]
 fn boundary_archive_names(steps: &File) -> io::Result<Vec<String>> {
     // SAFETY: the duplicate gives fdopendir its own descriptor to close.
     #[allow(unsafe_code)]
@@ -4747,6 +5009,7 @@ pub struct ValidatedEventBoundaries {
 /// # Errors
 ///
 /// Refuses a link, foreign-owned or writable archive, or a missing, malformed or disagreeing boundary.
+#[cfg(unix)]
 pub fn validated_event_boundaries_at(
     run_dir: &File,
     event_size: usize,
@@ -4763,6 +5026,7 @@ pub fn validated_event_boundaries_at(
 /// # Errors
 ///
 /// Refuses a link, foreign-owned or writable archive, or a broken boundary chain.
+#[cfg(unix)]
 pub fn validated_event_boundaries_at_with_metadata(
     run_dir: &File,
     event_size: usize,
@@ -4917,7 +5181,7 @@ fn run_child(
         .append(true)
         .open(&events_path)
         .map_err(|error| format!("events file {}: {error}", events_path.display()))?;
-    let mut context = ContextTracker::reconcile(backend, &events_path, run_dir)
+    let context = ContextTracker::reconcile(backend, &events_path, run_dir)
         .map_err(|error| format!("context record: {error}"))?;
     let diagnostics_path = run_dir.join("stderr.txt");
     let diagnostics = OpenOptions::new()
@@ -4940,13 +5204,10 @@ fn run_child(
             String::from_utf8_lossy(&diagnostic)
         ));
     }
+    #[cfg(unix)]
     if backend.reap_process_group() {
         nix::sys::prctl::set_child_subreaper(true)
             .map_err(|error| format!("step subreaper: {error}"))?;
-    }
-    if backend.isolate_process_group() {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
     }
     if backend.boxed_runtime() {
         let attempt_end = run_dir.join(".attempt-end");
@@ -4964,20 +5225,39 @@ fn run_child(
     if stop_before_spawn && let Some(signal) = forwarded_signal() {
         return Ok(ChildResult::NotStarted(signal));
     }
-    let _observation_write = record_charter_observation(backend, config, run_dir);
     let host_model = backend.model_source() != ModelSource::Boxed;
-    let policy_write = record_step_policy(config, run_dir, host_model);
+    let _observation_write = within_hold_limit(BRIEF_HOLD_LIMIT, || {
+        record_charter_observation(backend, config, run_dir)
+    });
+    // This write replaces what the driver published moments before, which is what a host
+    // holds, so a step that requires it waits as long as for any other required record.
+    let policy_limit = if host_model {
+        DRIVER_HOLD_LIMIT
+    } else {
+        BRIEF_HOLD_LIMIT
+    };
+    let policy_write = within_hold_limit(policy_limit, || {
+        record_step_policy(config, run_dir, host_model)
+    });
     if host_model && let Err(error) = policy_write {
+        // A stop request ends the wait for a held file, so the stop is the cause.
+        #[cfg(windows)]
+        if error.kind() == io::ErrorKind::ResourceBusy
+            && let Some(signal) = forwarded_signal()
+        {
+            return Ok(ChildResult::NotStarted(signal));
+        }
         return Err(format!("settings-evidence: {error}"));
     }
-    let mut child = command
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::from(events))
-        .stderr(Stdio::from(
-            diagnostics.try_clone().map_err(|error| error.to_string())?,
-        ))
-        .spawn()
-        .map_err(|error| format!("spawn {program}: {error}"))?;
+    let mut child = spawn_step_child(
+        &mut command,
+        input,
+        events,
+        diagnostics.try_clone().map_err(|error| error.to_string())?,
+        backend.isolate_process_group(),
+    )
+    .map_err(|error| format!("spawn {program}: {error}"))?;
+    #[cfg(unix)]
     let mut group = ChildGroupGuard {
         diagnostics: &diagnostics,
         lock,
@@ -4993,7 +5273,58 @@ fn run_child(
     // rewrite would kill work that is running, so a failure leaves the
     // one-line lock every earlier run wrote and recovery reads it as it always
     // did.
-    let _ignored = lock.record_child(child.id());
+    let _ignored = within_hold_limit(Duration::ZERO, || lock.record_child(child.id()));
+    let result = watch_child(
+        backend,
+        config,
+        run_dir,
+        lock,
+        start,
+        starting_size,
+        clock,
+        &mut child,
+        #[cfg(unix)]
+        &mut group,
+        &program,
+        context,
+    );
+    #[cfg(windows)]
+    let result = confirm_end(&child, lock, result);
+    result
+}
+
+/// Keep the step lock when the end of the step's processes stays unconfirmed, whichever
+/// way the watch of the child ended.
+#[cfg(windows)]
+fn confirm_end(
+    child: &StepChild,
+    lock: &StepLock,
+    result: Result<ChildResult, String>,
+) -> Result<ChildResult, String> {
+    let Err(error) = child.end() else {
+        return result;
+    };
+    lock.end_unconfirmed.set(true);
+    let cause = result.err().map_or_else(String::new, |cause| cause + "; ");
+    Err(format!("{cause}the step lock stays: {error}"))
+}
+
+/// Poll the running child until it ends or is stopped, and classify its end.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn watch_child(
+    backend: &dyn Backend,
+    config: &Config,
+    run_dir: &Path,
+    lock: &StepLock,
+    start: ClockSample,
+    starting_size: u64,
+    clock: &mut Clock,
+    child: &mut StepChild,
+    #[cfg(unix)] group: &mut ChildGroupGuard<'_>,
+    program: &str,
+    mut context: ContextTracker,
+) -> Result<ChildResult, String> {
+    let events_path = run_dir.join("events.jsonl");
     let mut monitor = BudgetMonitor::new(config.budget, start.monotonic, starting_size);
     let monitor_file = monitor_file(run_dir);
     let mut gateway_watch = config.gateway_lane().and_then(|lane| {
@@ -5001,12 +5332,18 @@ fn run_child(
     });
     let mut expiry = None;
     loop {
-        let child_status = child
-            .try_wait()
-            .map_err(|error| format!("wait {program}: {error}"))?;
-        let context_error = context
-            .observe_durable(backend, &events_path, run_dir)
-            .err();
+        #[cfg(unix)]
+        let polled = child.try_wait();
+        #[cfg(windows)]
+        let polled = child.wait(clock.pause());
+        let child_status = polled.map_err(|error| format!("wait {program}: {error}"))?;
+        // The child and its clocks run, so no replacement of this loop waits for a holder.
+        let context_error = within_hold_limit(Duration::ZERO, || {
+            context
+                .observe_durable(backend, &events_path, run_dir)
+                .err()
+        });
+        #[cfg(unix)]
         clock.pause();
         let now = clock
             .sample()
@@ -5061,60 +5398,81 @@ fn run_child(
             Some((context_state, context_turn, &context_at)),
             Some((readings, expiry, decision)),
         );
-        if atomic_write(&monitor_file, &sidecar).is_ok() {
+        if within_hold_limit(Duration::ZERO, || atomic_write(&monitor_file, &sidecar)).is_ok() {
             lock.monitor.replace(Some(monitor_file.clone()));
         }
+        // Windows reports the end of an isolated child with the end of its whole unit.
+        #[cfg(unix)]
         if child_status.is_some() && group.reap {
             group.finish_and_report();
         }
         if backend.hard_budget() && readings.wall >= readings.budget {
             if child_status.is_none() {
                 if backend.isolate_process_group() {
-                    let _ignored = nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(child.id().cast_signed()),
-                        nix::sys::signal::Signal::SIGTERM,
-                    );
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let _ignored = request_group_stop(child);
+                    await_group_stop(child, Duration::from_secs(2));
                 }
-                stop_child(&mut child, backend.isolate_process_group())
+                stop_child(child, backend.isolate_process_group())
                     .map_err(|error| format!("stop {program}: {error}"))?;
+                #[cfg(unix)]
                 group.finish()?;
             }
-            finish_context(
-                backend,
-                run_dir,
-                &mut context,
-                &monitor_file,
-                readings,
-                expiry,
-                decision,
-                now,
-                credited_seq.and_then(|seq| {
-                    gateway_watch
-                        .as_ref()
-                        .map(|watch| (watch.lane.as_str(), seq))
-                }),
-            )?;
+            // The budget is spent and the step has failed, so its last records wait briefly.
+            within_hold_limit(BRIEF_HOLD_LIMIT, || {
+                finish_context(
+                    backend,
+                    run_dir,
+                    &mut context,
+                    &monitor_file,
+                    readings,
+                    expiry,
+                    decision,
+                    now,
+                    credited_seq.and_then(|seq| {
+                        gateway_watch
+                            .as_ref()
+                            .map(|watch| (watch.lane.as_str(), seq))
+                    }),
+                )
+            })?;
             return Err("claude-custody-budget: entered step reached its admitted budget".into());
         }
         if let Some(status) = child_status {
             if let Some(error) = context_error {
+                #[cfg(unix)]
                 return Err(format!("context record: {error}"));
+                // The child has ended, so its last record can wait for the end of a hold
+                // instead of failing the finished step.
+                #[cfg(windows)]
+                finish_context(
+                    backend,
+                    run_dir,
+                    &mut context,
+                    &monitor_file,
+                    readings,
+                    expiry,
+                    decision,
+                    now,
+                    credited_seq.and_then(|seq| {
+                        gateway_watch
+                            .as_ref()
+                            .map(|watch| (watch.lane.as_str(), seq))
+                    }),
+                )
+                .map_err(|last| format!("{last}; before the wait: {error}"))?;
             }
             return Ok(ChildResult::Natural(status));
         }
         // An explicit request stops the child. Its own terminal event, if
         // already durable, still determines the result and last message.
         if forwarded_signal().is_some() {
-            if group.reap {
-                let _ignored = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(child.id().cast_signed()),
-                    Signal::SIGTERM,
-                );
+            if backend.reap_process_group() {
+                let _ignored = request_group_stop(child);
                 let grace = if backend.hard_budget() { 2000 } else { 100 };
-                std::thread::sleep(std::time::Duration::from_millis(grace));
+                await_group_stop(child, Duration::from_millis(grace));
             }
-            let raced = stop_child(&mut child, backend.isolate_process_group());
+            let raced = stop_child(child, backend.isolate_process_group());
+            #[cfg(unix)]
             group.finish_and_report();
             let context_end = finish_context(
                 backend,
@@ -5142,10 +5500,10 @@ fn run_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn mailbox_failure_after_poll(
     backend: &dyn Backend,
-    child: &mut Child,
+    child: &mut StepChild,
     child_finished: bool,
     run_dir: &Path,
     context: &mut ContextTracker,
@@ -5208,11 +5566,12 @@ fn finish_context(
         Some((state, turn, &at)),
         Some((readings, expiry, decision)),
     );
-    let _ignored = atomic_write(monitor_file, &sidecar);
+    let _ignored = within_hold_limit(Duration::ZERO, || atomic_write(monitor_file, &sidecar));
     Ok(())
 }
 
 /// Keep cleanup armed across early returns, including failures during polling.
+#[cfg(unix)]
 struct ChildGroupGuard<'a> {
     diagnostics: &'a File,
     lock: &'a StepLock,
@@ -5221,6 +5580,7 @@ struct ChildGroupGuard<'a> {
     reap: bool,
 }
 
+#[cfg(unix)]
 fn incomplete_group(group: i32, lock: Option<&StepLock>) -> String {
     let mut survivors = Vec::new();
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -5239,11 +5599,12 @@ fn incomplete_group(group: i32, lock: Option<&StepLock>) -> String {
     format!("cleanup-incomplete: group={group} visible_pids={survivors:?}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static EXPIRE_REAP: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(unix)]
 impl ChildGroupGuard<'_> {
     // Cleanup is evidence, not a reason to retry a step whose effects are durable.
     fn finish_and_report(&mut self) {
@@ -5286,6 +5647,7 @@ impl ChildGroupGuard<'_> {
 
 // The leader may already have exited naturally. Its orphaned helpers
 // now belong to this driver. A negative selector excludes other steps.
+#[cfg(unix)]
 fn reap_step_group(group: i32, deadline: Instant, lock: Option<&StepLock>) -> Result<(), String> {
     use nix::errno::Errno;
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
@@ -5304,14 +5666,56 @@ fn reap_step_group(group: i32, deadline: Instant, lock: Option<&StepLock>) -> Re
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGroupGuard<'_> {
     fn drop(&mut self) {
         self.finish_and_report();
     }
 }
 
+/// Start the child, in its own process group when the step is isolated.
+#[cfg(unix)]
+fn spawn_step_child(
+    command: &mut Command,
+    input: File,
+    events: File,
+    diagnostics: File,
+    isolate_process_group: bool,
+) -> io::Result<StepChild> {
+    if isolate_process_group {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(events))
+        .stderr(Stdio::from(diagnostics))
+        .spawn()
+}
+
+/// Ask an isolated child's process group to end with `SIGTERM`.
+#[cfg(unix)]
+fn request_group_stop(child: &StepChild) -> io::Result<()> {
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .map_err(io::Error::from)
+}
+
+/// Leave the process group the whole grace period, because nothing here observes it.
+#[cfg(unix)]
+fn await_group_stop(_child: &StepChild, grace: Duration) {
+    std::thread::sleep(grace);
+}
+
+/// Stop and reap a child after an explicit driver stop or mailbox failure.
+///
+/// The step is classified by its terminal result when its own region ends in one;
+/// otherwise the waited status supplies the disposition.
+#[cfg(unix)]
 fn stop_child(
-    child: &mut Child,
+    child: &mut StepChild,
     isolate_process_group: bool,
 ) -> Result<Option<ExitStatus>, String> {
     if isolate_process_group {
@@ -5898,7 +6302,7 @@ impl CauseEvidence {
 
 /// Describe an incomplete client exit without inferring the cause from a runtime status.
 fn client_end_observation(status: ExitStatus, stderr_published: bool) -> String {
-    if let Some(signal) = status.signal() {
+    if let Some(signal) = exit_signal(status) {
         return format!("client-ended-without-turn-result client_status=signal-{signal}");
     }
     let code = status.code().unwrap_or_default();
@@ -6090,6 +6494,20 @@ fn record_pool_state(
         return atomic_write(&path, &bytes);
     };
     let order_ms = order_ms.ok_or_else(|| io::Error::other("no dispatch wall clock"))?;
+    let _guard = hold_pool_lock(&home)?;
+    let previous = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let Some(document) = merge_pool_observation(previous, &member, generation, order_ms, &bytes)?
+    else {
+        return Ok(());
+    };
+    atomic_write(&path, document.to_string().as_bytes())
+}
+
+/// Hold the exclusive lock that orders the member readings of one lane home.
+#[cfg(unix)]
+fn hold_pool_lock(home: &Path) -> io::Result<Flock<File>> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -6105,16 +6523,16 @@ fn record_pool_state(
     {
         return Err(io::Error::other("host pool lock custody is unsafe"));
     }
-    let _guard =
-        Flock::lock(lock, FlockArg::LockExclusive).map_err(|(_, error)| io::Error::other(error))?;
-    let previous = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let Some(document) = merge_pool_observation(previous, &member, generation, order_ms, &bytes)?
-    else {
-        return Ok(());
-    };
-    atomic_write(&path, document.to_string().as_bytes())
+    Flock::lock(lock, FlockArg::LockExclusive).map_err(|(_, error)| io::Error::other(error))
+}
+
+/// Refuse to order member readings: this host has no lock file here whose owner, rule
+/// and single name are established. No member reading is written without that order.
+#[cfg(windows)]
+fn hold_pool_lock(_home: &Path) -> io::Result<File> {
+    Err(windows::unsupported(
+        "an owner-checked lock beside the pool record",
+    ))
 }
 
 fn merge_pool_observation(
@@ -6521,6 +6939,7 @@ pub fn publish<W: io::Write>(output: &mut W, result: &LaneResult) -> io::Result<
 /// # Errors
 ///
 /// Returns an I/O error if creation, writing, synchronization or rename fails.
+#[cfg(unix)]
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_mode(path, bytes, 0o666)
 }
@@ -6529,10 +6948,23 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 ///
 /// # Errors
 /// Returns the filesystem error when private publication fails.
+#[cfg(unix)]
 pub fn write_observation(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_mode(path, bytes, 0o600)
 }
 
+/// Publish a private observation, whose new sibling carries the exact owner-only rule
+/// from its first moment. The rename keeps that rule.
+///
+/// # Errors
+/// Returns the errors of [`atomic_write`], or the host's error when the rule cannot be
+/// set.
+#[cfg(windows)]
+pub fn write_observation(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    windows::storage::replace_private_file(path, bytes)
+}
+
+#[cfg(unix)]
 fn atomic_write_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = path
         .parent()
@@ -6564,6 +6996,24 @@ fn atomic_write_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 
+/// Replace a run-local file through a new sibling below its held directory.
+///
+/// A final name that is a link is replaced itself. Durability is requested from
+/// the host, not confirmed. While the host or another program keeps the old file in use,
+/// the call waits: ten seconds, because another process often waits for the caller, and
+/// longer in a driver, where a stop request ends the wait. The old file stays complete.
+///
+/// # Errors
+///
+/// Returns an I/O error if creation, writing, the durability request or the rename
+/// fails: [`io::ErrorKind::ResourceBusy`] when another program kept the file in
+/// use, [`io::ErrorKind::Unsupported`] for storage other than local NTFS and for a
+/// file directly in a drive root.
+#[cfg(windows)]
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    windows::storage::replace_file(path, bytes)
+}
+
 fn report_publication_barrier(path: &Path) -> io::Result<()> {
     // The parameter is read only by the debug-assertions test barrier; release
     // builds compile that away, so discard it there to stay under deny(unused).
@@ -6584,6 +7034,7 @@ fn report_publication_barrier(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
@@ -6591,6 +7042,8 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 struct StepLock {
     path: PathBuf,
     monitor: RefCell<Option<PathBuf>>,
+    /// A process of the step may still live, so the lock outlasts this driver.
+    end_unconfirmed: Cell<bool>,
     incomplete_cleanup: Cell<Option<usize>>,
 }
 
@@ -6609,6 +7062,7 @@ impl StepLock {
         Ok(Self {
             path,
             monitor: RefCell::new(None),
+            end_unconfirmed: Cell::new(false),
             incomplete_cleanup: Cell::new(None),
         })
     }
@@ -6679,7 +7133,9 @@ fn parse_lock(bytes: &[u8]) -> Option<(u32, Option<u32>)> {
 
 impl Drop for StepLock {
     fn drop(&mut self) {
-        let _ignored = fs::remove_file(&self.path);
+        if !self.end_unconfirmed.get() {
+            let _ignored = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -6687,7 +7143,7 @@ enum Clock {
     #[cfg(test)]
     Fail,
     Real {
-        started: Instant,
+        started: AwakeInstant,
     },
     #[cfg(debug_assertions)]
     Synthetic {
@@ -6706,8 +7162,6 @@ impl Clock {
     // Only a controlled clock can rendezvous with a subprocess fixture. Real
     // clocks never consult these inputs or block on this test channel.
     fn fixture_boundary(&self, name: &str) -> Result<(), String> {
-        #[cfg(debug_assertions)]
-        use std::os::linux::net::SocketAddrExt as _;
         #[cfg(not(debug_assertions))]
         {
             let _ = name;
@@ -6721,23 +7175,7 @@ impl Clock {
                 return Ok(());
             }
             let refusal = |stage| format!("fixture-boundary: {name}: {stage}");
-            let path = std::env::var_os("CODEX_LANE_TEST_BOUNDARY_SOCKET")
-                .ok_or_else(|| refusal("socket-missing"))?;
-            let address =
-                std::os::unix::net::SocketAddr::from_abstract_name(path.as_encoded_bytes())
-                    .map_err(|_error| refusal("socket-invalid"))?;
-            let mut channel = std::os::unix::net::UnixStream::connect_addr(&address)
-                .map_err(|_error| refusal("connect-failed"))?;
-            channel
-                .set_read_timeout(Some(Duration::from_secs(120)))
-                .map_err(|_error| refusal("read-guard-failed"))?;
-            channel
-                .write_all(b"ready")
-                .map_err(|_error| refusal("ready-write-failed"))?;
-            let mut release = [0];
-            channel
-                .read_exact(&mut release)
-                .map_err(|_error| refusal("release-read-failed"))?;
+            let release = fixture_release().map_err(refusal)?;
             if release == *b"s" {
                 let deadline = Instant::now() + Duration::from_secs(120);
                 while forwarded_signal().is_none() && Instant::now() < deadline {
@@ -6775,7 +7213,7 @@ impl Clock {
         }
         boottime_seconds().map_err(|_error| ())?;
         Ok(Self::Real {
-            started: Instant::now(),
+            started: AwakeInstant::now(),
         })
     }
 
@@ -6819,6 +7257,8 @@ impl Clock {
         }
     }
 
+    /// Sleep between two polls of the child.
+    #[cfg(unix)]
     fn pause(&self) {
         match self {
             #[cfg(test)]
@@ -6829,13 +7269,26 @@ impl Clock {
         }
     }
 
+    /// The pause between two polls, which the wait for the child takes as its limit: the
+    /// unit keeps looking at its processes, and an end cuts the pause short.
+    #[cfg(windows)]
+    const fn pause(&self) -> Duration {
+        match self {
+            #[cfg(test)]
+            Self::Fail => Duration::ZERO,
+            Self::Real { .. } => Duration::from_secs(POLL_SECONDS),
+            #[cfg(debug_assertions)]
+            Self::Synthetic { .. } | Self::FixtureFile { .. } => Duration::ZERO,
+        }
+    }
+
     fn wait(&mut self, seconds: u64) -> Result<u64, String> {
         self.fixture_boundary("capacity-waiting")?;
         Ok(match self {
             #[cfg(test)]
             Self::Fail => 0,
             Self::Real { .. } => {
-                let start = Instant::now();
+                let start = AwakeInstant::now();
                 let delay = Duration::from_secs(seconds);
                 while start.elapsed() < delay && forwarded_signal().is_none() {
                     std::thread::sleep(
@@ -6860,6 +7313,59 @@ impl Clock {
     }
 }
 
+/// Report ready over the fixture's abstract socket and read its release byte.
+#[cfg(all(unix, debug_assertions))]
+fn fixture_release() -> Result<[u8; 1], &'static str> {
+    use std::os::linux::net::SocketAddrExt as _;
+
+    let path = std::env::var_os("CODEX_LANE_TEST_BOUNDARY_SOCKET").ok_or("socket-missing")?;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(path.as_encoded_bytes())
+        .map_err(|_error| "socket-invalid")?;
+    let mut channel = std::os::unix::net::UnixStream::connect_addr(&address)
+        .map_err(|_error| "connect-failed")?;
+    channel
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .map_err(|_error| "read-guard-failed")?;
+    channel
+        .write_all(b"ready")
+        .map_err(|_error| "ready-write-failed")?;
+    let mut release = [0];
+    channel
+        .read_exact(&mut release)
+        .map_err(|_error| "release-read-failed")?;
+    Ok(release)
+}
+
+/// Report ready beside the fixture's release file and read its release byte.
+#[cfg(all(windows, debug_assertions))]
+fn fixture_release() -> Result<[u8; 1], &'static str> {
+    let path = std::env::var_os("CODEX_LANE_TEST_BOUNDARY_FILE").ok_or("file-missing")?;
+    fixture_release_at(&path, Duration::from_secs(120))
+}
+
+/// Write `PATH.ready`, then wait until `PATH` holds the release byte and remove
+/// it, so that each meeting of a repeated boundary waits for its own release.
+#[cfg(all(windows, debug_assertions))]
+fn fixture_release_at(path: &OsStr, limit: Duration) -> Result<[u8; 1], &'static str> {
+    let mut ready = path.to_owned();
+    ready.push(".ready");
+    fs::write(PathBuf::from(ready), b"ready").map_err(|_error| "ready-write-failed")?;
+    let deadline = Instant::now() + limit;
+    loop {
+        // An absent, empty or still locked file has not been released.
+        if let Ok(bytes) = fs::read(path)
+            && !bytes.is_empty()
+        {
+            fs::remove_file(path).map_err(|_error| "release-remove-failed")?;
+            return bytes.try_into().map_err(|_bytes| "invalid-release");
+        }
+        if Instant::now() >= deadline {
+            return Err("release-read-failed");
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[cfg(debug_assertions)]
 fn parse_clock_samples(script: &str) -> Option<Vec<ClockSample>> {
     let values = script
@@ -6879,6 +7385,8 @@ fn parse_clock_samples(script: &str) -> Option<Vec<ClockSample>> {
     .then_some(values)
 }
 
+/// Seconds since boot including host sleep, from procfs.
+#[cfg(unix)]
 fn boottime_seconds() -> io::Result<u64> {
     let uptime = fs::read_to_string("/proc/uptime")?;
     let value = uptime
@@ -6913,8 +7421,16 @@ mod tests {
         monitor_sidecar_bytes, monitor_sidecar_with_context, parse_arguments, parse_lock,
         prepare_resume_with_size, publication_diagnostic, reconstructed_sidecar_bytes,
         recover_dead_lock, resolve_run_dir, runtime_diagnostic, top_level_bool_value,
-        top_level_string_value, top_level_u64_value, usage_diagnostic, write_thread_id,
+        top_level_string_value, top_level_u64_value, usage_diagnostic, within_hold_limit,
+        write_thread_id,
     };
+
+    /// Do some work whose replacements must succeed although the host can hold a file that
+    /// was written moments before. Such a test examines the result of the replacement; the
+    /// tests with a holder of their own examine the limits.
+    pub fn outlasting_holds<T>(work: impl FnOnce() -> T) -> T {
+        within_hold_limit(super::DRIVER_HOLD_LIMIT, work)
+    }
 
     /// ´claim:lifecycle:two-monitors-in-one-run-get-distinct-capture-paths´
     /// ´test:unit:two-monitors-in-one-run-get-distinct-capture-paths´
@@ -6972,7 +7488,8 @@ mod tests {
                 )
                 .expect("prior report");
                 config.session = Some("session-1".into());
-                super::prepare_resume(&config, pointer, &fixture.0).expect("resumed round");
+                outlasting_holds(|| super::prepare_resume(&config, pointer, &fixture.0))
+                    .expect("resumed round");
                 assert_eq!(
                     fs::read(fixture.0.join("brief.txt")).expect("first brief"),
                     b"first pointer\n"
@@ -7112,6 +7629,11 @@ mod tests {
         }
     }
 
+    /// The registration line a gateway writes for this worktree.
+    fn registration(worktree: &Path) -> String {
+        super::registration_lines(worktree.to_str().expect("fixture path is UTF-8")).remove(0)
+    }
+
     struct GatewayFixture {
         root: PathBuf,
         state: PathBuf,
@@ -7142,7 +7664,7 @@ mod tests {
             }
             fs::write(
                 state.join("registrations/gw.toml"),
-                format!("worktree = \"{}\"\n", workdir.display()),
+                format!("{}\n", registration(&workdir)),
             )
             .expect("write registration");
             fs::write(state.join("audit/gw.jsonl"), b"").expect("write empty audit");
@@ -7197,8 +7719,8 @@ mod tests {
             fs::write(
                 self.state.join("registrations/gw.toml"),
                 format!(
-                    "worktree = \"{}\"\n[commands.test]\nargv = [\"true\"]\nwall_budget_seconds = {budget}\n",
-                    self.workdir.display()
+                    "{}\n[commands.test]\nargv = [\"true\"]\nwall_budget_seconds = {budget}\n",
+                    registration(&self.workdir)
                 ),
             )
             .expect("write roster registration");
@@ -7553,6 +8075,7 @@ mod tests {
 
     /// ´claim:lifecycle:mailbox-write-error-reaps-child-and-scans-final-turn´
     /// ´test:unit:mailbox-write-error-reaps-child-and-scans-final-turn´
+    #[cfg(unix)]
     #[test]
     fn mailbox_write_error_reaps_child_and_scans_final_turn() {
         let fixture = FreshRunFixture::new("mailbox-error");
@@ -7622,8 +8145,7 @@ mod tests {
             .expect("events file")
             .write_all(b"pleted\"}\n")
             .expect("complete second turn");
-        tracker
-            .observe_durable(&TestBackend, &events, &fixture.0)
+        outlasting_holds(|| tracker.observe_durable(&TestBackend, &events, &fixture.0))
             .expect("second turn");
         let lines = fs::read_to_string(fixture.0.join("context.jsonl")).expect("context record");
         assert_eq!(lines.lines().count(), 2);
@@ -7648,6 +8170,7 @@ mod tests {
 
     /// ´claim:lifecycle:dead-lock-fixture-pid-exceeds-kernel-limit-and-live-lock-refuses´
     /// ´test:unit:dead-lock-fixture-pid-exceeds-kernel-limit-and-live-lock-refuses´
+    #[cfg(unix)]
     #[test]
     fn dead_lock_fixture_pid_exceeds_kernel_limit_and_live_lock_refuses() {
         use superloop_cli_common::bound_roots::ProcessObservation;
@@ -7724,7 +8247,8 @@ mod tests {
             b"RUN-REPORT lane=lane exit=0\n",
         )
         .expect("settled report");
-        recover_dead_lock(&TestBackend, &fixture.0).expect("recover dead driver");
+        outlasting_holds(|| recover_dead_lock(&TestBackend, &fixture.0))
+            .expect("recover dead driver");
         let record = fs::read_to_string(fixture.0.join("context.jsonl")).expect("context record");
         assert_eq!(record.lines().count(), 2);
         assert!(record.contains("\"event_end\":26"));
@@ -7751,7 +8275,7 @@ mod tests {
         let lock = fixture.0.join(".test-lane.lock");
         fs::write(&lock, format!("{DEAD_LOCK_PID}\n")).expect("dead driver lock");
 
-        let recovery = recover_dead_lock(&TestBackend, &fixture.0)
+        let recovery = outlasting_holds(|| recover_dead_lock(&TestBackend, &fixture.0))
             .expect("rollback then reconciliation succeeds");
         assert!(matches!(recovery, Some(CrashRecovery::Unprepared { .. })));
         assert!(!lock.exists());
@@ -7873,7 +8397,8 @@ mod tests {
             format!("{DEAD_LOCK_PID}\n"),
         )
         .expect("dead driver");
-        let refusal = recover_dead_lock(&TestBackend, &fixture.0).expect_err("recovery refuses");
+        let refusal = outlasting_holds(|| recover_dead_lock(&TestBackend, &fixture.0))
+            .expect_err("recovery refuses");
         assert!(
             String::from_utf8_lossy(&refusal.diagnostic("test-lane"))
                 .contains("resume_context_record: context-boundary: step A:")
@@ -8012,8 +8537,7 @@ mod tests {
             });
             assert!(failed.is_err());
             assert_eq!(tracker.offset, 0);
-            tracker
-                .observe_durable(&TestBackend, &events, &fixture.0)
+            outlasting_holds(|| tracker.observe_durable(&TestBackend, &events, &fixture.0))
                 .expect("retry publication");
             let record = fs::read_to_string(fixture.0.join("context.jsonl")).expect("record");
             assert_eq!(record.lines().count(), 1);
@@ -8135,6 +8659,24 @@ mod tests {
         ] {
             assert_eq!(iso8601_utc(epoch), rendered);
         }
+    }
+
+    /// ´claim:lanelifecycle:a-run-stamp-is-computed-from-the-driver-clock´
+    /// ´test:unit:epoch-seconds-render-as-a-run-stamp´
+    #[test]
+    fn epoch_seconds_render_as_a_run_stamp() {
+        for (epoch, stamp) in [
+            (0, "19700101T000000Z"),
+            (1_709_164_800, "20240229T000000Z"),
+            (1_789_820_400, "20260919T122000Z"),
+        ] {
+            assert_eq!(super::compact_utc(epoch), stamp);
+            assert!(super::valid_utc_stamp(stamp));
+        }
+        // A year of five digits has no place in the directory name.
+        assert!(!super::valid_utc_stamp(&super::compact_utc(
+            253_402_300_800
+        )));
     }
 
     /// ´claim:lanelifecycle:only-a-refusal-status-becomes-a-rejection´
@@ -8464,6 +9006,7 @@ mod tests {
 
     /// ´claim:lifecycle:fresh-run-root-must-be-absolute-and-resume-keeps-its-directory´
     /// ´test:unit:fresh-run-root-must-be-absolute-and-resume-keeps-its-directory´
+    #[cfg(unix)]
     #[test]
     fn fresh_run_root_must_be_absolute_and_resume_keeps_its_directory() {
         let stamp = "20260926T120000Z";
@@ -8541,7 +9084,7 @@ mod tests {
             budget: 60,
             resume_refusal: None,
             runs_root_refusal: Some(RootRefusal::Required),
-            step_letter_refusal: None,
+            argument_refusal: None,
         };
         assert_eq!(
             error.refusal_diagnostic("copied-driver"),
@@ -8799,6 +9342,7 @@ mod tests {
     /// The runtime status is evidence, while a cause inside the runtime is not.
     /// ´claim:lifecycle:client-end-report-names-only-observed-status´
     /// ´test:unit:client-end-report-uses-observed-status-without-guessing-a-cause´
+    #[cfg(unix)]
     #[test]
     fn client_end_report_uses_observed_status_without_guessing_a_cause() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -8819,6 +9363,7 @@ mod tests {
     /// Parent loss remains the named cause in the complete report shape.
     /// ´claim:lifecycle:parent-loss-remains-one-report-cause´
     /// ´test:unit:parent-loss-report-line-has-one-cause´
+    #[cfg(unix)]
     #[test]
     fn parent_loss_report_line_has_one_cause() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -8896,6 +9441,7 @@ mod tests {
     /// Panics if a natural zero exit with a terminal error inherits attempt-wall evidence.
     /// ´claim:lifecycle:zero-exit-terminal-error-omits-attempt-wall´
     /// ´test:unit:zero-exit-terminal-error-omits-attempt-wall´
+    #[cfg(unix)]
     #[test]
     fn zero_exit_terminal_error_omits_attempt_wall() {
         struct BoxedTerminalBackend;
@@ -9094,7 +9640,7 @@ mod tests {
                 super::Clock::Fail
             } else {
                 super::Clock::Real {
-                    started: std::time::Instant::now(),
+                    started: super::AwakeInstant::now(),
                 }
             };
             let result = super::execute_with_clock(&backend, &config, b"prompt", &mut clock);
@@ -9119,6 +9665,7 @@ mod tests {
     /// ´claim:lifecycle:private-child-group-ends-with-step´
     /// ´test:unit:private-child-group-ends-with-step´
     #[allow(clippy::too_many_lines)]
+    #[cfg(unix)]
     #[test]
     fn private_child_group_ends_with_step() {
         use std::os::unix::process::CommandExt as _;
@@ -9359,7 +9906,7 @@ mod tests {
             budget: 60,
             resume_refusal: Some(ResumeRefusal::MissingReport(report.clone())),
             runs_root_refusal: None,
-            step_letter_refusal: None,
+            argument_refusal: None,
         };
         let config = Config {
             budget: 60,
@@ -9503,7 +10050,8 @@ mod tests {
             br#"{"keep":"value"}"#,
         )
         .expect("existing backend evidence");
-        super::record_step_policy(&config, &fixture.0, false).expect("prior mode");
+        outlasting_holds(|| super::record_step_policy(&config, &fixture.0, false))
+            .expect("prior mode");
         let settings: serde_json::Value = serde_json::from_slice(
             &fs::read(fixture.0.join("backend-settings.json")).expect("backend evidence"),
         )
@@ -9528,15 +10076,17 @@ mod tests {
         assert!(!fixture.0.join("last-message.txt").exists());
 
         fs::write(&lock, b"9\n").expect("next lock");
-        super::reconstruct_finish(
-            &TestBackend,
-            &fixture.0,
-            9,
-            "step",
-            fixture.0.to_str().expect("run path"),
-            b"policy-notice",
-            TerminalResult::new(false, None),
-        )
+        outlasting_holds(|| {
+            super::reconstruct_finish(
+                &TestBackend,
+                &fixture.0,
+                9,
+                "step",
+                fixture.0.to_str().expect("run path"),
+                b"policy-notice",
+                TerminalResult::new(false, None),
+            )
+        })
         .expect("prior notice");
         assert!(
             fs::read_to_string(fixture.0.join("stderr.txt"))
@@ -9564,9 +10114,11 @@ mod tests {
                 .contains("verdict=ok")
         );
 
+        #[cfg(unix)]
         assert_charter_observations(&fixture.0);
     }
 
+    #[cfg(unix)]
     fn assert_charter_observations(root: &Path) {
         // The same evidence route observes each backend's ordinary charter
         // immediately before either kind of launch, without claiming loading.
@@ -9600,6 +10152,7 @@ mod tests {
 
     /// ´claim:lanelifecycle:charter-observation-bounds-file-reads´
     /// ´test:unit:charter-observation-records-fifo-and-cap´
+    #[cfg(unix)]
     #[test]
     fn charter_observation_records_fifo_and_cap() {
         let fixture = FreshRunFixture::new("charter-observation-bounds");
@@ -9625,6 +10178,7 @@ mod tests {
 
     /// ´claim:lanelifecycle:charter-observation-records-open-failure´
     /// ´test:unit:charter-observation-records-link-loop´
+    #[cfg(unix)]
     #[test]
     fn charter_observation_records_link_loop() {
         let fixture = FreshRunFixture::new("charter-observation-error");
@@ -9648,6 +10202,7 @@ mod tests {
 
     /// ´claim:lanelifecycle:charter-observation-records-permission-failure´
     /// ´test:unit:charter-observation-records-permission-failure´
+    #[cfg(unix)]
     #[test]
     fn charter_observation_records_permission_failure() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -9663,6 +10218,7 @@ mod tests {
 
     /// ´claim:lanelifecycle:charter-observation-records-read-failure´
     /// ´test:unit:charter-observation-records-read-failure´
+    #[cfg(unix)]
     #[test]
     fn charter_observation_records_read_failure() {
         let observed =
@@ -9673,6 +10229,7 @@ mod tests {
 
     /// ´claim:lanelifecycle:charter-observation-records-invalid-or-nonregular-settings-evidence´
     /// ´test:unit:charter-observation-records-invalid-or-nonregular-settings-evidence´
+    #[cfg(unix)]
     #[test]
     fn charter_observation_records_invalid_or_nonregular_settings_evidence() {
         let fixture = FreshRunFixture::new("charter-invalid-settings");
@@ -10025,7 +10582,7 @@ mod tests {
         let fixture = GatewayFixture::new("other-worktree");
         fs::write(
             fixture.state.join("registrations/gw.toml"),
-            format!("worktree = \"{}\"\n", fixture.root.join("other").display()),
+            format!("{}\n", registration(&fixture.root.join("other"))),
         )
         .expect("write other registration");
         assert!(GatewayWatch::new("gw", &fixture.state, &fixture.workdir).is_none());
@@ -10097,5 +10654,307 @@ mod tests {
         // and anything above it is the host having been away. Changing this
         // literal restates the claim rather than adjusting a fixture.
         assert_eq!(SUSPEND_GAP_THRESHOLD_SECONDS, 2);
+    }
+
+    /// ´claim:lifecycle:a-unix-registration-names-its-worktree-in-one-spelling´
+    /// ´test:unit:a-registration-names-its-worktree-in-one-spelling´
+    #[cfg(unix)]
+    #[test]
+    fn a_registration_names_its_worktree_in_one_spelling() {
+        assert_eq!(
+            super::registration_lines("/work/a"),
+            ["worktree = \"/work/a\""]
+        );
+        for refused in ["/work/a\"b", "/work/a\\b", "/work/a\nb"] {
+            assert_eq!(super::registration_lines(refused), Vec::<String>::new());
+        }
+    }
+
+    /// ´claim:lifecycle:a-windows-registration-names-its-worktree-in-each-toml-spelling´
+    /// ´test:unit:a-windows-registration-earns-credit-in-each-toml-spelling´
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_registration_earns_credit_in_each_toml_spelling() {
+        assert_eq!(
+            super::registration_lines(r"C:\work\a"),
+            [r"worktree = 'C:\work\a'", r#"worktree = "C:\\work\\a""#]
+        );
+        assert_eq!(
+            super::registration_lines("C:/work/a")[1],
+            r#"worktree = "C:/work/a""#
+        );
+        assert_eq!(
+            super::registration_lines(r"C:\it's")[0],
+            r"worktree = '''C:\it's'''"
+        );
+        assert_eq!(super::registration_lines("C:\\a\nb"), Vec::<String>::new());
+
+        let fixture = GatewayFixture::new("spellings");
+        let path = fixture.state.join("registrations/gw.toml");
+        let worktree = fixture.workdir.to_str().expect("fixture path is UTF-8");
+        for line in super::registration_lines(worktree) {
+            fs::write(&path, format!("{line}\n")).expect("write registration");
+            assert_eq!(fixture.watch().in_flight(fixture.unix_ms), Some(7));
+            assert!(
+                GatewayWatch::new("gw", &fixture.state, &fixture.root.join("other")).is_none(),
+                "another worktree earns no credit"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_config(run_dir: &Path, session: Option<&str>) -> Config {
+        Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: true,
+            gateway_lane: None,
+            workdir: PathBuf::from("."),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("dispatch"),
+            session: session.map(String::from),
+            resume_dir: Some(run_dir.to_path_buf()),
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Argument(OsString::from("prompt")),
+            step_letter: None,
+        }
+    }
+
+    /// ´claim:lifecycle:an-unsupported-step-is-refused-before-allocation´
+    /// ´test:unit:execute-is-refused-before-allocation-on-windows´
+    #[cfg(windows)]
+    #[test]
+    fn execute_is_refused_before_allocation_on_windows() {
+        let fixture = FreshRunFixture::new("windows-execute");
+        fs::write(fixture.0.join("file"), b"").expect("file as run root");
+        let run_dir = fixture.0.join("file").join("dispatch");
+        let result = super::execute(&TestBackend, &windows_config(&run_dir, None), b"prompt");
+        assert_eq!(result.status(), 2);
+        assert_eq!(
+            result.stderr_diagnostic(),
+            Some(
+                b"test-lane: host-unsupported: test-lane requires a run directory path without a file in it\n"
+                    .as_slice()
+            )
+        );
+        assert_eq!(
+            result.report(),
+            b"RUN-REPORT lane=dispatch exit=2 wall=0s budget=60s verdict=FAILED dir=unknown\n"
+        );
+        assert_eq!(fs::read_dir(&fixture.0).expect("fixture").count(), 1);
+    }
+
+    /// ´claim:lifecycle:an-unsupported-resume-leaves-the-run-directory-unchanged´
+    /// ´test:unit:resume-is-refused-with-its-lock-unchanged-on-windows´
+    #[cfg(windows)]
+    #[test]
+    fn resume_is_refused_with_its_lock_unchanged_on_windows() {
+        let fixture = FreshRunFixture::new("windows-resume");
+        let run_dir = fixture.0.join("two words");
+        fs::create_dir(&run_dir).expect("prior run");
+        let lock = run_dir.join(".test-lane.lock");
+        let live = std::process::id();
+        fs::write(&lock, format!("{live}\n")).expect("prior lock");
+        let mut config = windows_config(&run_dir, Some("session"));
+        let error = super::validate_resume(&TestBackend, &mut config).expect_err("refused resume");
+        assert_eq!(
+            error.refusal_diagnostic("test-lane").as_deref(),
+            Some(
+                b"test-lane: host-unsupported: test-lane requires a Unicode run directory path without ASCII white space\n"
+                    .as_slice()
+            )
+        );
+        // Recovery itself also finds the holder alive and clears nothing.
+        assert!(matches!(
+            recover_dead_lock(&TestBackend, &run_dir),
+            Err(ResumeRefusal::LiveLock { pid: Some(pid), .. }) if pid == live
+        ));
+        assert_eq!(
+            fs::read(&lock).expect("lock survives"),
+            format!("{live}\n").into_bytes()
+        );
+        assert_eq!(fs::read_dir(&run_dir).expect("prior run").count(), 1);
+    }
+
+    /// ´claim:lanelifecycle:windows-settings-evidence-that-is-unusable-is-preserved´
+    /// ´test:unit:windows-charter-observation-preserves-unusable-settings-evidence´
+    #[cfg(windows)]
+    #[test]
+    fn windows_charter_observation_preserves_unusable_settings_evidence() {
+        for directory in [false, true] {
+            let fixture = FreshRunFixture::new("windows-settings");
+            let settings = fixture.0.join("backend-settings.json");
+            let kept = fixture.0.join("backend-settings.unusable.json");
+            if directory {
+                fs::create_dir(&settings).expect("directory as evidence");
+            } else {
+                fs::write(&settings, b"not JSON").expect("invalid evidence");
+            }
+            super::record_charter_observation(
+                &TestBackend,
+                &windows_config(&fixture.0, None),
+                &fixture.0,
+            )
+            .expect("record observation error");
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&settings).expect("saved evidence"))
+                    .expect("saved JSON");
+            assert_eq!(saved["observation_record_error"], "InvalidData");
+            assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+            if directory {
+                assert!(kept.is_dir());
+            } else {
+                assert_eq!(fs::read(&kept).expect("preserved evidence"), b"not JSON");
+            }
+        }
+    }
+
+    /// ´claim:lifecycle:windows-arguments-are-unicode-and-step-names-are-no-devices´
+    /// ´test:unit:device-names-and-unpaired-surrogates-are-refused-on-windows´
+    #[cfg(windows)]
+    #[test]
+    fn device_names_and_unpaired_surrogates_are_refused_on_windows() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let refusal = |arguments: &[OsString]| {
+            let error = super::parse_args(arguments.iter().cloned()).expect_err("refused argument");
+            String::from_utf8(
+                error
+                    .refusal_diagnostic("test-lane")
+                    .expect("named refusal"),
+            )
+            .expect("diagnostic is UTF-8")
+        };
+        let not_unicode = "test-lane: name-not-representable: argument is not Unicode\n";
+        for (name, accepted) in [
+            ("nul", false),
+            ("CON", false),
+            ("Com1", false),
+            ("lpt9", false),
+            ("nul.txt", false),
+            ("com", true),
+            ("com10", true),
+            ("null", true),
+        ] {
+            let arguments = ["-t60", "-n", name, "prompt"].map(OsString::from);
+            if accepted {
+                assert!(parse_arguments(&arguments).is_some(), "{name}");
+            } else {
+                assert_eq!(
+                    refusal(&arguments),
+                    format!(
+                        "test-lane: name-not-representable: step name {name} is a device name\n"
+                    )
+                );
+            }
+        }
+        let unpaired = OsString::from_wide(&[0x61, 0xD800]);
+        assert_eq!(
+            refusal(&[OsString::from("-t60"), unpaired.clone()]),
+            not_unicode
+        );
+        let mut clustered = OsString::from("-m");
+        clustered.push(&unpaired);
+        let arguments = [OsString::from("-t60"), clustered, OsString::from("prompt")];
+        assert_eq!(refusal(&arguments), not_unicode);
+        assert!(super::os_text_from_bytes(unpaired.as_encoded_bytes()).is_none());
+    }
+
+    /// ´claim:lifecycle:a-windows-run-root-is-absolute-and-has-no-dot-component´
+    /// ´test:unit:a-windows-run-root-is-absolute-without-dot-components´
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_run_root_is_absolute_without_dot_components() {
+        let stamp = "20260926T120000Z";
+        assert_eq!(
+            fresh_run_dir("lane", OsStr::new(r"C:\fixture\runs"), stamp),
+            Ok(PathBuf::from(r"C:\fixture\runs\20260926T120000Z-lane"))
+        );
+        for refused in [
+            "",
+            "relative",
+            r"\fixture\runs",
+            "C:runs",
+            r"C:\fixture\..\runs",
+            r"C:\fixture\.",
+            r"C:\fixture/..\runs",
+        ] {
+            assert!(
+                fresh_run_dir("lane", OsStr::new(refused), stamp).is_err(),
+                "{refused}"
+            );
+        }
+        let resume = Path::new(r"C:\fixture\existing-run");
+        assert_eq!(
+            resolve_run_dir(&windows_config(resume, Some("session"))),
+            Ok(resume.to_path_buf())
+        );
+    }
+
+    /// ´claim:lifecycle:a-windows-client-end-names-its-exit-code-and-no-signal´
+    /// ´test:unit:a-windows-client-end-names-its-exit-code-and-no-signal´
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_client_end_names_its_exit_code_and_no_signal() {
+        use std::os::windows::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+        assert_eq!(super::exit_signal(ExitStatus::from_raw(143)), None);
+        assert_eq!(
+            super::client_end_observation(ExitStatus::from_raw(1), false),
+            "client-ended-without-turn-result client_status=runtime-exit-1 client_cause=unknown-to-driver"
+        );
+        assert_eq!(
+            super::client_end_observation(ExitStatus::from_raw(143), false),
+            "client-ended-without-turn-result client_status=runtime-exit-143 signal_consistent_with=15"
+        );
+        assert_eq!(
+            super::client_end_observation(ExitStatus::from_raw(255), true),
+            "client-ended-without-turn-result client_status=runtime-exit-255 client_cause=see-stderr"
+        );
+    }
+
+    /// ´claim:lifecycle:a-windows-parent-loss-remains-one-report-cause´
+    /// ´test:unit:a-windows-parent-loss-report-has-one-cause´
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_parent_loss_report_has_one_cause() {
+        use std::os::windows::process::ExitStatusExt as _;
+        let cause = super::CauseEvidence {
+            attempt_wall: None,
+            provider_cause: None,
+            driver_cause: None,
+            parent_lost: true,
+            natural_signal: None,
+            incomplete_client: Some(std::process::ExitStatus::from_raw(1)),
+            stderr_published: false,
+        }
+        .select();
+        assert_eq!(cause.as_deref(), Some("parent-loss"));
+    }
+
+    /// ´claim:lifecycle:a-windows-fixture-boundary-meets-over-two-files´
+    /// ´test:unit:a-windows-fixture-boundary-meets-over-two-files´
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn a_windows_fixture_boundary_meets_over_two_files() {
+        let fixture = FreshRunFixture::new("windows-boundary");
+        let release = fixture.0.join("release");
+        let meet = || super::fixture_release_at(release.as_os_str(), std::time::Duration::ZERO);
+        assert_eq!(meet(), Err("release-read-failed"));
+        assert_eq!(
+            fs::read(fixture.0.join("release.ready")).expect("ready file"),
+            b"ready"
+        );
+        fs::write(&release, b"s").expect("release");
+        assert_eq!(meet(), Ok(*b"s"));
+        assert_eq!(
+            meet(),
+            Err("release-read-failed"),
+            "a release serves one meeting"
+        );
+        fs::write(&release, b"rs").expect("overlong release");
+        assert_eq!(meet(), Err("invalid-release"));
     }
 }

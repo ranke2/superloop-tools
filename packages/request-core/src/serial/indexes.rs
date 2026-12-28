@@ -717,12 +717,11 @@ impl Mutation<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-
     use redb::ReadableTable as _;
     use serde_json::json;
 
     use super::*;
+    use crate::directory::hold;
     use crate::serial::open::{
         open,
         tests::{FixtureDomains, fixture},
@@ -833,7 +832,7 @@ mod tests {
     fn filed_fixture() -> (tempfile::TempDir, super::super::Opened, String, Value) {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut filed = current(&id, "filed", 0);
@@ -878,7 +877,7 @@ mod tests {
     fn gateway_membership_follows_state_and_refuses_missing_final_member() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "a".repeat(64);
         let gateway = "b".repeat(64);
@@ -1135,7 +1134,7 @@ mod tests {
     fn malformed_proposed_charges_refuse_before_staging() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut malformed = current(&id, "filed", 0);
@@ -1487,7 +1486,7 @@ mod tests {
     fn addressed_request_memberships_follow_transitions() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let operation = "1".repeat(32);
@@ -1616,7 +1615,7 @@ mod tests {
     fn operation_payloads_and_outcomes_commit_together() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let ids = [
             "0".repeat(64),
@@ -1815,7 +1814,7 @@ mod tests {
     fn door_aliases_share_one_checked_namespace() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let ids = ["0".repeat(64), "1".repeat(64)];
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
@@ -1885,7 +1884,7 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let review = crate::review::next(&id, review_at, &[]).expect("valid review");
@@ -2641,7 +2640,7 @@ mod tests {
     fn mode_ledger_and_memberless_run_are_addressed() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let empty = json!({"settings":[]});
         let loop_mode = json!({"settings":[{"name":"loop"}]});
@@ -2701,7 +2700,7 @@ mod tests {
     fn last_index_refusal_aborts_entire_batch() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut current = current(&id, "filed", 0);
@@ -2731,7 +2730,7 @@ mod tests {
     fn changed_current_refuses_missing_required_reference() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let filed = current(&id, "filed", 0);
@@ -2771,7 +2770,7 @@ mod tests {
     fn uncommitted_index_batch_disappears_on_reopen() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let id = "0".repeat(64);
         {
             let opened = open(&root).expect("fixture open");
@@ -2845,7 +2844,7 @@ mod tests {
     fn charged_door_fixture() -> ChargedDoorFixture {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut current = current(&id, "filed", 0);
@@ -2957,7 +2956,7 @@ mod tests {
         }
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let operation = "1".repeat(32);
@@ -3218,7 +3217,7 @@ mod tests {
     fn approval_and_unresolved_memberships_change_atomically() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let event_id = "event";
         let id = crate::request_id(event_id.as_bytes());
@@ -3395,7 +3394,7 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let events = ["first", "second", "third", "unrelated"];
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
@@ -3728,7 +3727,7 @@ mod tests {
     fn duplicate_escalation_in_one_batch_refuses_atomically() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let event_id = "duplicate-source";
         let id = crate::request_id(event_id.as_bytes());
@@ -3771,7 +3770,7 @@ mod tests {
     fn escalation_canonical_request_binding_refuses() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut filed = current(&id, "filed", 0);
@@ -4497,7 +4496,7 @@ mod tests {
             let prefix = prefix.clone();
             let barrier = std::sync::Arc::clone(&barrier);
             workers.push(std::thread::spawn(move || {
-                let directory = File::open(root);
+                let directory = hold(root);
                 let peer = directory.as_ref().map(open);
                 barrier.wait();
                 let peer = peer.expect("second descriptor").expect("peer open");
@@ -4537,7 +4536,7 @@ mod tests {
     fn shape_membership_delta_agrees_with_explicit_recount() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
         let mut current = current(&id, "filed", 0);

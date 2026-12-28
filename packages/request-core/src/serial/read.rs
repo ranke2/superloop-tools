@@ -1026,13 +1026,14 @@ impl ReadOpened {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::fs::File;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
+    use crate::Directory;
+    use crate::directory::hold;
     use crate::serial::{open, open_read_only};
 
     struct CapturedReadEvents(Arc<Mutex<Vec<u8>>>);
@@ -1063,7 +1064,7 @@ pub(super) mod tests {
         );
     }
 
-    pub fn capture_read_diagnostics(root: &File) {
+    pub fn capture_read_diagnostics(root: &Directory) {
         let reader = open_read_only(root).expect("reader");
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&events);
@@ -1210,7 +1211,7 @@ pub(super) mod tests {
     fn indexed_requests_with_count(count: u64) -> (tempfile::TempDir, ReadOpened) {
         let temp = tempfile::tempdir().expect("fixture root");
         super::super::open::tests::fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1261,7 +1262,7 @@ pub(super) mod tests {
     fn checked_read_scope_keeps_one_snapshot() {
         let temp = tempfile::tempdir().expect("fixture root");
         super::super::open::tests::fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let reader = open_read_only(&root).expect("reader");
         let writer = open(&root).expect("writer");
         let domains = super::super::open::tests::FixtureDomains;
@@ -1301,7 +1302,7 @@ pub(super) mod tests {
     #[allow(clippy::too_many_lines)] // The second chunk is read across one committed transition.
     fn scoped_index_chunks_keep_snapshot_and_deadline() {
         let (temp, reader) = indexed_requests_with_count(258);
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1386,7 +1387,7 @@ pub(super) mod tests {
     #[allow(clippy::too_many_lines)] // One transition shows both sides of the snapshot.
     fn oldest_pending_shares_summary_snapshot_and_reads_only_leftmost() {
         let (temp, reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1493,7 +1494,7 @@ pub(super) mod tests {
     #[test]
     fn oldest_pending_refuses_damaged_leftmost() {
         let (temp, reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let prefix = KeyPrefix::new(
             Table::Pending,
@@ -1554,7 +1555,7 @@ pub(super) mod tests {
     #[allow(clippy::too_many_lines)] // The fixture checks the selection, trace and held exclusion.
     fn complete_member_inspection_keeps_exclusion_and_owned_selection() {
         let (temp, _reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("first writer");
         let peer = open(&root).expect("second writer");
         let kinds = [Kind {
@@ -1626,7 +1627,7 @@ pub(super) mod tests {
     #[test]
     fn member_inspection_refuses_last_member_and_deadline() {
         let (temp, _reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1682,7 +1683,7 @@ pub(super) mod tests {
     #[test]
     fn member_inspection_byte_bound_refuses_whole_batch() {
         let (temp, _reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1716,7 +1717,7 @@ pub(super) mod tests {
     #[allow(clippy::too_many_lines)] // The three selections share one staged transaction.
     fn member_inspection_sees_staged_selection_changes() {
         let (temp, _reader) = indexed_requests();
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1775,7 +1776,7 @@ pub(super) mod tests {
     #[test]
     fn complete_member_inspection_has_no_legacy_row_ceiling() {
         let (temp, _reader) = indexed_requests_with_count(4097);
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "permission-case",
@@ -1807,7 +1808,7 @@ pub(super) mod tests {
         for invalid_first in [true, false] {
             let temp = tempfile::tempdir().expect("fixture root");
             super::super::open::tests::fixture(temp.path());
-            let root = File::open(temp.path()).expect("root descriptor");
+            let root = hold(temp.path()).expect("root descriptor");
             let writer = open(&root).expect("writer");
             let kinds = [Kind {
                 name: "permission-case",
@@ -1917,7 +1918,7 @@ pub(super) mod tests {
     fn gateway_members_select_only_bound_prefix_and_continue() {
         let temp = tempfile::tempdir().expect("fixture root");
         super::super::open::tests::fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
+        let root = hold(temp.path()).expect("root descriptor");
         let writer = open(&root).expect("writer");
         let kinds = [Kind {
             name: "gateway-proposal",

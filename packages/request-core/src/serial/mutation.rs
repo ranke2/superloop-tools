@@ -1,28 +1,97 @@
 //! Checked rows and one durable write transaction under the stable store lock.
+//!
+//! Windows confirms no durability, so the public entry refuses there and only
+//! this package's tests reach a commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::Bound;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, Flock, FlockArg};
+#[cfg(unix)]
 use nix::sys::stat::fstatat;
 use redb::{
     Durability, ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError,
     WriteTransaction,
 };
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    dir::DirError,
+    lock::{LockError, LockMode},
+};
 
 use super::{
     Field, Key, KeyPrefix, NestedSchemas, Opened, PermissionEscalation, PermissionFollowup,
     PermissionFollowupKind, Table, checked, entry_charge, envelope, key_handle,
 };
-use crate::{Error, State};
+#[cfg(windows)]
+use crate::directory::{reason, undeclared_durability};
+use crate::transaction::HeldLock;
+#[cfg(windows)]
+use crate::transaction::{lock_holds, lock_is_named};
+use crate::{Directory, Error, State};
 
 fn unavailable(error: impl std::fmt::Display) -> Error {
     Error::new("request-store-unavailable", error.to_string())
+}
+
+/// Take the commit lock through the descriptor's advisory lock, or return the
+/// file while another holder has it.
+#[cfg(unix)]
+fn try_commit_lock(_store: &Directory, file: File) -> Result<Result<HeldLock, File>, Error> {
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(Ok(lock)),
+        Err((returned, Errno::EWOULDBLOCK)) => Ok(Err(returned)),
+        Err((_, error)) => Err(unavailable(error)),
+    }
+}
+
+/// Take the commit lock through the platform layer's lock file, or return the
+/// checked file while another holder has it. The lock opens the name a second
+/// time, so it must select the file whose custody was checked. A name removed
+/// after the check is refused like a replaced one and is not created again.
+#[cfg(windows)]
+fn try_commit_lock(store: &Directory, file: File) -> Result<Result<HeldLock, File>, Error> {
+    match HeldLock::try_acquire_existing(store.held(), "commit.lock".as_ref(), LockMode::Exclusive)
+    {
+        Ok(lock) if lock_holds(&lock, &file).map_err(unavailable)? => Ok(Ok(lock)),
+        Ok(_) | Err(LockError::Dir(DirError::NotFound)) => {
+            Err(conflict("commit lock identity changed"))
+        }
+        Err(LockError::Busy | LockError::Dir(DirError::Busy)) => Ok(Err(file)),
+        Err(error) => Err(unavailable(reason(&error))),
+    }
+}
+
+/// Whether the commit lock name still selects the held file, by device and inode.
+#[cfg(unix)]
+fn commit_lock_is_named(store: &Directory, lock: &HeldLock) -> Result<bool, Error> {
+    let named = fstatat(store, "commit.lock", AtFlags::AT_SYMLINK_NOFOLLOW).map_err(unavailable)?;
+    let held = lock.metadata().map_err(unavailable)?;
+    Ok(held.dev() == named.st_dev && held.ino() == named.st_ino)
+}
+
+/// Whether the commit lock name still selects the held file, by volume and file number.
+#[cfg(windows)]
+fn commit_lock_is_named(store: &Directory, lock: &HeldLock) -> Result<bool, Error> {
+    lock_is_named(store, "commit.lock", lock).map_err(unavailable)
+}
+
+/// Refuse a mutation before any effect: the engine can only request that the data
+/// file is written through, and this host confirms nothing.
+#[cfg(windows)]
+fn declared_commit() -> Result<(), Error> {
+    Err(undeclared_durability(
+        "request store mutation",
+        "the data file",
+    ))
 }
 
 fn conflict(detail: impl Into<String>) -> Error {
@@ -250,15 +319,21 @@ impl Opened {
     ///
     /// The caller holds its outer domain guards and supplies a monotonic deadline
     /// and a nonzero polling interval. The interval trades CPU use for wake latency.
+    /// The deadline bounds the wait for the application lock; the engine's own locks,
+    /// taken under it, wait without a limit.
     ///
     /// # Errors
     /// Refuses an expired lock wait, absent or replaced lock, unsafe custody or engine failure.
+    /// On Windows it always refuses with `durability-undeclared` before any effect: a
+    /// successful commit promises durable rows, and the host confirms none.
     pub fn begin_mutation_until<'a>(
         &'a self,
         domains: &'a dyn NestedSchemas,
         due: Instant,
         poll_interval: Duration,
     ) -> Result<Mutation<'a>, Error> {
+        #[cfg(windows)]
+        declared_commit()?;
         self.begin_mutation_with_deadline(
             domains,
             due,
@@ -273,10 +348,12 @@ impl Opened {
         &'a self,
         domains: &'a dyn NestedSchemas,
     ) -> Result<Mutation<'a>, Error> {
-        self.begin_mutation_until(
+        self.begin_mutation_with_deadline(
             domains,
             Instant::now() + Duration::from_secs(120),
             Duration::from_millis(1),
+            |due| Instant::now() >= due,
+            std::thread::sleep,
         )
     }
 
@@ -299,19 +376,15 @@ impl Opened {
             if expired(due) {
                 return Err(unavailable("commit lock deadline"));
             }
-            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            match try_commit_lock(&self.store, file)? {
                 Ok(lock) => break lock,
-                Err((returned, Errno::EWOULDBLOCK)) => {
+                Err(returned) => {
                     file = returned;
                     wait(poll_interval.min(due.saturating_duration_since(Instant::now())));
                 }
-                Err((_, error)) => return Err(unavailable(error)),
             }
         };
-        let named = fstatat(&self.store, "commit.lock", AtFlags::AT_SYMLINK_NOFOLLOW)
-            .map_err(unavailable)?;
-        let held = lock.metadata().map_err(unavailable)?;
-        if held.dev() != named.st_dev || held.ino() != named.st_ino {
+        if !commit_lock_is_named(&self.store, &lock)? {
             return Err(conflict("commit lock identity changed"));
         }
         if expired(due) {
@@ -364,7 +437,7 @@ pub struct Mutation<'a> {
     transaction: WriteTransaction,
     identity: &'a str,
     pub(super) domains: &'a dyn NestedSchemas,
-    _lock: Flock<File>,
+    _lock: HeldLock,
     charge_delta: i128,
     touched_requests: BTreeSet<String>,
     previous_requests: BTreeMap<String, Option<Value>>,
@@ -2385,6 +2458,9 @@ impl Mutation<'_> {
     /// # Errors
     /// Refuses damaged metadata, overflow or an engine failure. A commit error
     /// has uncertain durability and must be resolved from its operation identity.
+    ///
+    /// On Windows `Ok` means that the engine requested the write-through, not that
+    /// the host confirmed it; [`Opened::begin_mutation_until`] therefore refuses there.
     pub fn commit(mut self) -> Result<u64, Error> {
         if self.poisoned {
             return Err(conflict("transaction contains a refused change"));
@@ -2483,5 +2559,50 @@ impl Mutation<'_> {
             .commit()
             .map_err(|error| Error::new("request-store-commit-uncertain", error.to_string()))?;
         Ok(generation)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::fs;
+
+    use super::super::open::{leaf, open, tests::fixture};
+    use super::try_commit_lock;
+    use crate::directory::hold;
+
+    /// ´test:unit:windows-commit-lock-refuses-another-file-than-the-checked-one´
+    #[test]
+    fn windows_commit_lock_refuses_another_file_than_the_checked_one() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = hold(temp.path()).expect("held root");
+        let writer = open(&root).expect("writer");
+        let checked = leaf(&writer.store, "commit.lock", true).expect("checked file");
+        let store = temp.path().join("store");
+        fs::rename(store.join("commit.lock"), store.join("moved")).expect("moved lock");
+        fs::write(store.join("commit.lock"), b"").expect("replacement");
+        let error = try_commit_lock(&writer.store, checked).expect_err("replaced lock name");
+        assert_eq!(
+            error.to_string(),
+            "request-store-conflict: commit lock identity changed"
+        );
+    }
+
+    /// ´test:unit:windows-commit-lock-refuses-a-removed-name-and-creates-none´
+    #[test]
+    fn windows_commit_lock_refuses_a_removed_name_and_creates_none() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = hold(temp.path()).expect("held root");
+        let writer = open(&root).expect("writer");
+        let checked = leaf(&writer.store, "commit.lock", true).expect("checked file");
+        let lock = temp.path().join("store/commit.lock");
+        fs::remove_file(&lock).expect("removed lock");
+        let error = try_commit_lock(&writer.store, checked).expect_err("removed lock name");
+        assert_eq!(
+            error.to_string(),
+            "request-store-conflict: commit lock identity changed"
+        );
+        assert!(!lock.exists());
     }
 }

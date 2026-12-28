@@ -14,11 +14,13 @@ tier = 1
 release-group = "lane-lifecycle"
 
 [dependencies]
-superloop-cli-common.workspace = true
 tracing = { workspace = true }
 sha2.workspace = true
-nix = { workspace = true }
 serde_json = { workspace = true }
+superloop-cli-common.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
 
 [lints]
 workspace = true

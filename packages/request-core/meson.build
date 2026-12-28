@@ -1,5 +1,6 @@
 pkg_request_core_rust = files(
   'src/lib.rs',
+  'src/directory.rs',
   'src/gateway.rs',
   'src/model.rs',
   'src/publication.rs',
@@ -33,4 +34,5 @@ pkg_request_core_sync_outputs = []
 dependency_ledger += ['''
 {"kind":"package","name":"request-core","manifest":"packages/request-core/Cargo.toml","tier":1,"release_group":"request-core","version_authority":"packages/request-core/Cargo.toml"}
 {"kind":"call","site":"packages/request-core/src/serial/open.rs:std :: env :: current_exe () . expect (\"request-core test image\")#1","caller":"request-core","owner":"PERMISSIONTRIAGE","selector":"std :: env :: current_exe () . expect (\"request-core test image\")","callee":"fixture:request-core:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary to show separate file descriptions, stable commit exclusion, committed visibility, damage refusal and read-diagnostics capture isolated from other test subscribers"}
+{"kind":"call","site":"packages/request-core/src/directory.rs:\"cmd\"#1","caller":"request-core","owner":"PERMISSIONTRIAGE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
 ''']

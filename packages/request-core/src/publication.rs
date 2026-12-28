@@ -5,14 +5,21 @@
 
 use std::fs::File;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, RenameFlags, openat, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::Mode;
-use nix::unistd::{UnlinkatFlags, unlinkat};
 
-use crate::{COLLECTION_STORAGE_CAP, Error, transaction};
+#[cfg(windows)]
+use superloop_cli_common::platform::publish::{Existing, PublishError, publish};
+
+#[cfg(windows)]
+use crate::directory::{create_private, declared_durability, publication_failure, representable};
+use crate::{COLLECTION_STORAGE_CAP, Directory, Error, transaction};
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -33,6 +40,8 @@ fn stem_name(stem: &str) -> Result<(), Error> {
             "revision stem is not a bounded basename",
         ));
     }
+    #[cfg(windows)]
+    representable(&slot(stem, 0))?;
     Ok(())
 }
 
@@ -40,9 +49,65 @@ fn slot(stem: &str, number: u64) -> String {
     format!("{stem}.{number}")
 }
 
+/// Create one owner-only staging file, or report that its name is occupied.
+#[cfg(unix)]
+fn create_staged(directory: &Directory, name: &str) -> Result<Option<File>, Error> {
+    match openat(
+        directory,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    ) {
+        Ok(descriptor) => Ok(Some(File::from(descriptor))),
+        Err(nix::errno::Errno::EEXIST) => Ok(None),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+/// Create one staging file with its finished owner-only rule, or report that its
+/// name is occupied.
+#[cfg(windows)]
+fn create_staged(directory: &Directory, name: &str) -> Result<Option<File>, Error> {
+    create_private(directory, name).map_err(storage)
+}
+
+/// Give a staged name its revision name, or report that the slot is occupied.
+#[cfg(unix)]
+fn rename_new(directory: &Directory, from: &str, to: &str) -> Result<bool, Error> {
+    match renameat2(
+        directory,
+        from,
+        directory,
+        to,
+        RenameFlags::RENAME_NOREPLACE,
+    ) {
+        Ok(()) => Ok(true),
+        Err(nix::errno::Errno::EEXIST) => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+/// Give a staged name its revision name, or report that the slot is occupied. The
+/// entry's write-through is requested only; the caller has asked for a declared
+/// durability before.
+#[cfg(windows)]
+fn rename_new(directory: &Directory, from: &str, to: &str) -> Result<bool, Error> {
+    match publish(
+        directory.held(),
+        from.as_ref(),
+        to.as_ref(),
+        Existing::Refuse,
+        true,
+    ) {
+        Ok(_requested) => Ok(true),
+        Err(PublishError::Exists) => Ok(false),
+        Err(error) => Err(publication_failure(&error)),
+    }
+}
+
 /// A complete file-synced candidate that has no authoritative revision name.
 pub struct Prepared<'a> {
-    directory: &'a File,
+    directory: &'a Directory,
     temporary: Option<String>,
     destination: String,
     predecessor: Option<String>,
@@ -52,7 +117,7 @@ pub struct Prepared<'a> {
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         if let Some(name) = self.temporary.take() {
-            let _ = unlinkat(self.directory, name.as_str(), UnlinkatFlags::NoRemoveDir);
+            transaction::discard(self.directory, &name);
         }
     }
 }
@@ -67,7 +132,7 @@ impl Drop for Prepared<'_> {
 /// Refuses an unsafe stem, exhausted revision number, oversized bytes, or a
 /// failed file creation, write, permission change, or file sync.
 pub fn prepare<'a>(
-    directory: &'a File,
+    directory: &'a Directory,
     stem: &str,
     expected: Option<u64>,
     bytes: &[u8],
@@ -76,7 +141,7 @@ pub fn prepare<'a>(
 }
 
 fn prepare_with_sync<'a>(
-    directory: &'a File,
+    directory: &'a Directory,
     stem: &str,
     expected: Option<u64>,
     bytes: &[u8],
@@ -100,27 +165,18 @@ fn prepare_with_sync<'a>(
     };
     let predecessor = expected.map(|number| slot(stem, number));
     let destination = slot(stem, number);
-    let (temporary, descriptor) = (0..16)
+    #[cfg(windows)]
+    declared_durability(directory)?;
+    let (temporary, file) = (0..16)
         .find_map(|_| {
             let name = format!(
                 ".request-revision-{}-{}",
                 std::process::id(),
                 STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             );
-            match openat(
-                directory,
-                name.as_str(),
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            ) {
-                Ok(descriptor) => Some(Ok((name, descriptor))),
-                Err(nix::errno::Errno::EEXIST) => None,
-                Err(error) => Some(Err(storage(error))),
-            }
+            create_staged(directory, &name)
+                .map(|created| created.map(|file| (name, file)))
+                .transpose()
         })
         .ok_or_else(|| Error::new("requests-storage", "revision staging names exhausted"))??;
     let mut staged = Prepared {
@@ -128,12 +184,16 @@ fn prepare_with_sync<'a>(
         temporary: Some(temporary),
         destination,
         predecessor,
-        file: File::from(descriptor),
+        file,
     };
+    #[cfg(unix)]
     staged
         .file
         .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .and_then(|()| staged.file.write_all(bytes))
+        .map_err(storage)?;
+    staged
+        .file
+        .write_all(bytes)
         .and_then(|()| sync(&staged.file))
         .map_err(storage)?;
     Ok(staged)
@@ -153,6 +213,8 @@ impl Prepared<'_> {
     /// I/O failure before rename, or an uncertain directory sync after rename.
     pub fn publish(self) -> Result<(), Error> {
         let directory = self.directory;
+        #[cfg(windows)]
+        declared_durability(directory)?;
         self.publish_with_syncs(|| directory.sync_all(), || directory.sync_all())
     }
 
@@ -176,18 +238,8 @@ impl Prepared<'_> {
                 "revision candidate has no staging name",
             ));
         };
-        match renameat2(
-            self.directory,
-            temporary,
-            self.directory,
-            self.destination.as_str(),
-            RenameFlags::RENAME_NOREPLACE,
-        ) {
-            Ok(()) => {}
-            Err(nix::errno::Errno::EEXIST) => {
-                return Err(Error::new("requests-conflict", "revision slot is occupied"));
-            }
-            Err(error) => return Err(storage(error)),
+        if !rename_new(self.directory, temporary, &self.destination)? {
+            return Err(Error::new("requests-conflict", "revision slot is occupied"));
         }
         self.temporary = None;
         sync_after().map_err(|error| Error::new("requests-commit-uncertain", error.to_string()))
@@ -202,8 +254,14 @@ impl Prepared<'_> {
 ///
 /// # Errors
 /// Refuses an unsafe stem, invalid file custody, oversized bytes, or I/O error.
-pub fn read_durable(directory: &File, stem: &str, number: u64) -> Result<Option<Vec<u8>>, Error> {
+pub fn read_durable(
+    directory: &Directory,
+    stem: &str,
+    number: u64,
+) -> Result<Option<Vec<u8>>, Error> {
     stem_name(stem)?;
+    #[cfg(windows)]
+    declared_durability(directory)?;
     let bytes = transaction::read(directory, &slot(stem, number))?;
     if bytes.is_some() {
         directory.sync_all().map_err(storage)?;
@@ -211,7 +269,7 @@ pub fn read_durable(directory: &File, stem: &str, number: u64) -> Result<Option<
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::Cell;
     use std::fs::{self, File};
@@ -457,6 +515,152 @@ mod tests {
                 .flat_map(|writer| writer.join().expect("writer"))
                 .count(),
             1
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::fs;
+    use std::io::{self, Write as _};
+
+    use super::{Prepared, create_staged, prepare, read_durable};
+    use crate::{Directory, transaction};
+
+    /// A finished candidate for one slot, staged as `prepare` does after its
+    /// durability question.
+    fn candidate<'a>(
+        directory: &'a Directory,
+        name: &str,
+        slot: u64,
+        bytes: &[u8],
+    ) -> Prepared<'a> {
+        let mut file = create_staged(directory, name)
+            .expect("staging")
+            .expect("free staging name");
+        file.write_all(bytes).expect("staged bytes");
+        Prepared {
+            directory,
+            temporary: Some(name.to_owned()),
+            destination: super::slot("request.rev", slot),
+            predecessor: slot
+                .checked_sub(1)
+                .map(|before| super::slot("request.rev", before)),
+            file,
+        }
+    }
+
+    /// ´test:unit:windows-publication-refuses-undeclared-durability-and-stages-nothing´
+    #[test]
+    fn windows_publication_refuses_undeclared_durability_and_stages_nothing() {
+        let temp = tempfile::tempdir().expect("root");
+        let directory = Directory::open(temp.path()).expect("held directory");
+        for expected in [None, Some(0)] {
+            assert_eq!(
+                prepare(&directory, "request.rev", expected, b"complete")
+                    .err()
+                    .expect("publication refusal")
+                    .to_string(),
+                "durability-undeclared: request publication requires a declared durability for directory entries"
+            );
+        }
+        assert_eq!(
+            prepare(&directory, "con", None, b"complete")
+                .err()
+                .expect("device name")
+                .class,
+            "name-not-representable"
+        );
+        assert_eq!(fs::read_dir(temp.path()).expect("entries").count(), 0);
+    }
+
+    /// ´test:unit:windows-revision-effects-keep-the-undeclared-durability-class´
+    #[test]
+    fn windows_revision_effects_keep_the_undeclared_durability_class() {
+        const REFUSAL: &str = "durability-undeclared: request publication requires a declared durability for directory entries";
+        let temp = tempfile::tempdir().expect("root");
+        let directory = Directory::open(temp.path()).expect("held directory");
+        fs::write(directory.child("request.rev.0"), b"old").expect("revision");
+        assert_eq!(
+            read_durable(&directory, "request.rev", 0)
+                .expect_err("read refusal")
+                .to_string(),
+            REFUSAL
+        );
+        for slot in [0, 1] {
+            assert_eq!(
+                candidate(&directory, "staged", slot, b"new")
+                    .publish()
+                    .expect_err("publish refusal")
+                    .to_string(),
+                REFUSAL
+            );
+            assert_eq!(fs::read_dir(temp.path()).expect("entries").count(), 1);
+        }
+        assert_eq!(
+            fs::read(directory.child("request.rev.0")).expect("revision"),
+            b"old"
+        );
+    }
+
+    /// ´test:unit:windows-occupied-slot-stays-with-its-first-publication´
+    #[test]
+    fn windows_occupied_slot_stays_with_its_first_publication() {
+        let temp = tempfile::tempdir().expect("root");
+        let directory = Directory::open(temp.path()).expect("held directory");
+        let first = candidate(&directory, "first", 0, b"first");
+        let second = candidate(&directory, "second", 0, b"second");
+        assert!(
+            create_staged(&directory, "FIRST")
+                .expect("occupied staging name")
+                .is_none()
+        );
+        first
+            .publish_with_syncs(|| Ok(()), || Ok(()))
+            .expect("free slot");
+        assert_eq!(
+            second
+                .publish_with_syncs(|| Ok(()), || Ok(()))
+                .expect_err("occupied slot")
+                .class,
+            "requests-conflict"
+        );
+        assert_eq!(
+            transaction::read(&directory, "request.rev.0"),
+            Ok(Some(b"first".to_vec()))
+        );
+        assert_eq!(fs::read_dir(temp.path()).expect("entries").count(), 1);
+    }
+
+    /// ´test:unit:windows-successor-requires-a-private-predecessor´
+    #[test]
+    fn windows_successor_requires_a_private_predecessor() {
+        let temp = tempfile::tempdir().expect("root");
+        let directory = Directory::open(temp.path()).expect("held directory");
+        let publish = |slot| {
+            candidate(&directory, "staged", slot, b"new").publish_with_syncs(|| Ok(()), || Ok(()))
+        };
+        assert_eq!(publish(1).expect_err("absent").class, "requests-conflict");
+        fs::write(directory.child("request.rev.0"), b"old").expect("inherited rule");
+        assert_eq!(publish(1).expect_err("custody").class, "requests-storage");
+        fs::remove_file(directory.child("request.rev.0")).expect("remove");
+        publish(0).expect("first revision");
+        publish(1).expect("successor");
+        assert_eq!(fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    /// ´test:unit:windows-failure-after-the-rename-is-uncertain´
+    #[test]
+    fn windows_failure_after_the_rename_is_uncertain() {
+        let temp = tempfile::tempdir().expect("root");
+        let directory = Directory::open(temp.path()).expect("held directory");
+        let error = candidate(&directory, "staged", 0, b"complete")
+            .publish_with_syncs(|| Ok(()), || Err(io::Error::other("injected failure")))
+            .expect_err("uncertain");
+        assert_eq!(error.class, "requests-commit-uncertain");
+        assert_eq!(
+            transaction::read(&directory, "request.rev.0"),
+            Ok(Some(b"complete".to_vec()))
         );
     }
 }
