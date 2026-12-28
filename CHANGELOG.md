@@ -8,11 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Compatibility: the `superloop-entry` package adds two programs for Windows hosts. `superloop-entry` starts a command for one loop in the `lock` or `owner` strength. It refuses the `service` strength and its setup: `superloop-entry-measure` found administrator rights behind the logon of that strength. Meson builds and versions both programs and installs neither. `superloop-cli-common` alone holds the derivation and the measured form of the group mark; a mark that can be named does not show that a service issues it. Both programs refuse on other hosts with `host-unsupported`.
+- Compatibility: the `superloop-entry` package adds two programs for Windows hosts. `superloop-entry` starts a command for one loop in the `lock` or `owner` strength. It refuses the `service` strength and its setup with `host-unsupported`: `superloop-entry-measure` found administrator rights behind the logon of that strength. Meson builds and versions both programs and installs neither. `superloop-cli-common` alone holds the derivation and the measured form of the group mark; a mark that can be named does not show that a service issues it. Both programs refuse on other hosts with `host-unsupported`.
 
-- `superloop-entry-measure` requires that an entry cannot register a task with administrator rights (L11), reports further ways and the ordinary copy of its helper as information, asks for administrator rights from inside an entry only with `run --ask-elevation`, and removes its tasks in `run` and `clean`.
+- `superloop-entry-measure` tries the assumptions of the `service` strength in a temporary service and reports a verdict. Its points include whether an entry can register a task with administrator rights (L11). A required step from M1 to X3 without its yes ends the run; a required point L without its yes makes the verdict `not usable`, L5, L6 and L9 only limit it, and the later steps are asked all the same. A probe or a contained caller that fails names its word in its exit value and never counts as a refusal. Further ways and the ordinary copy of the helper are reported as information, and only `run --ask-elevation` asks for administrator rights from inside an entry. `run` and `clean` remove the tasks, and a task whose deletion is not confirmed is listed as a remaining item.
 
-- `superloop-entry-measure` asks every step after X3 even when a point L is not affirmed, while a required step of M or X without its yes still ends the run; the verdict is unchanged. A probe or a contained caller that fails names its word in its exit value and never counts as a refusal, and a task of the run whose deletion is not confirmed is listed as a remaining item. The entry client no longer asks for the data folder before it opens the pipe of a measuring run.
+- Compatibility: a loop registry on a Windows host carries `boundary` in the place of `uid`, required and without a default. `owner` states that nothing separates the loops, `lock` closes the loop's area while nobody has entered it and the last entry ended by itself, and `entry-service` names a strength that is not offered. During an entry with `lock` the owner's other programs can read the area, key files included; an entry that is broken off leaves it open until the next entry of the loop has ended or `superloop-entry sweep` has run.
 
 - The dependency ledger registers the external programs that the Windows host paths start and admits `windows-sys`, and the digest register classifies the entry programs, the supervision record, the checked tool folder and the confined plan.
 
@@ -20,32 +20,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Compatibility: on Windows `superloop-lane requests` runs `status`, `list`, `wait`, `modes`, `set-mode`, `correct-mode`, `rewrite --dry-run`, `rebuild-index` and `provision-registry`. `publish-snapshot` and `rewrite --expect-digest` refuse with `host-unsupported`, `triage`, `review` and `adjudicate` with `durability-undeclared`.
 
-- `superloop-lane`: on Windows the Codex driver answers the boxed-runtime contract, the launch writes the request client of the run, and a boxed step starts only that client. A launch still ends with `unmeasured-combination` before its first write.
+- `superloop-lane`: on Windows the Codex driver answers the boxed-runtime contract, the launch writes the request client of the run, and a boxed step starts only that client. A Codex launch whose checks pass ends with `unmeasured-combination` before its first write, so no confined worker starts.
 
-- `superloop-cli-common` gains platform operations for Windows hosts: `access::revoke_principal` withdraws every own entry of one principal, `trusted::hold_trusted_below` judges the drive root by a trusted set of its own, `Dir::remove_expected`, `Dir::open_granted` and `dir::open_granted_file` act on one named object, `publish::replace_read_only` replaces a read-only file in one step, `FileLock::is_held` and `FileLock::is_held_exclusively` answer without taking a lock, `InheritableLease::open_existing` opens an admission that passes to a child, `process::all_processes` lists command lines, `clock::thread_cpu_time` times the calling thread, and `collect::gather` and `Unit::close` keep a run within one bound. `DirError` gains `Changed`; `AccessError` gains `NotWithdrawable` and `EntryInherited`.
+- `superloop-cli-common` gains platform operations for Windows hosts: `access::revoke_principal` withdraws every own entry of one principal, `trusted::hold_trusted_below` judges the drive root by a trusted set of its own, `Dir::remove_expected`, `Dir::open_granted` and `dir::open_granted_file` act on one named object, `publish::replace_read_only` replaces a read-only file in one step, `FileLock::is_held` and `FileLock::is_held_exclusively` answer without taking a lock, `InheritableLease::open_existing` opens an admission that passes to a child, `process::all_processes` lists command lines, `clock::thread_cpu_time` times the calling thread, and `collect::gather` and `Unit::close` keep a run within one bound. Their errors include `DirError::Changed`, `AccessError::NotWithdrawable` and `AccessError::EntryInherited`.
 
 - `superloop-cli-common` gains `process::program_files_directory`, `unit::passed_environment`, `unit::same_name` and a public `platform::detail` for Windows hosts. A start compares environment names by the host's own table when it refuses duplicate names.
 
-- On Windows `superloop-claude-desktop` reads the application state without changing access times for `--check`, `--dry-run` and runs without changes; a present application lock file and every write step still refuse.
+- On Windows `superloop-claude-desktop` reads the application state without changing access times for `--check`, `--dry-run` and runs without changes; a present application lock file and every write step refuse.
 
-- `FastLane::classify_windows_shell` of `execute-command` additionally refuses broad Windows deletion targets when the caller declares that command text comes from the shell of a Windows host; `checks::hygiene` is unchanged.
+- `execute-command` gains `FastLane::classify_windows_shell`, which refuses broad Windows deletion targets in addition to what `checks::hygiene` refuses, for callers that declare that command text comes from the shell of a Windows host.
 
-- The integration tests of the permission-triage hook run on Windows as well.
+- The integration tests of the permission-triage hook cover Windows hosts.
 
 - Compatibility: on Windows `superloop-lane census LOOP` reports every run of a loop with its state and the container profile of its worker. `census rewrite`, `census rewrite-replies` and `--mail-migration` refuse with `host-unsupported`.
 
-### Changed
-
-- On Windows `loop-home` takes the program folder of the installed entry program from the host and not from the environment, waits up to ten seconds for a program that holds a mail record or the selection document, and refuses a descendant admission with `host-unsupported`, because a byte-range lock ends with its process.
+- `loop-home` on Windows refuses every entry by the boundary `entry-service`, because the entry service is not offered, waits up to ten seconds for a program that holds a mail record or the selection document, and refuses a descendant admission with `host-unsupported`, because a byte-range lock ends with its process.
 
 - `superloop-install` on Windows replaces a read-only target by a read-only one in one step, waits ten seconds for a program that holds a target, backup or custody report, refuses as `state_changed` when a target changes during that wait, and reports `shared_rule_open` in a dry-run and before the first write when the folder settles it.
 
-### Fixed
-
 - `superloop-lane` on Windows accepts a program below the program folder of the host, such as an installed Git, when only `SYSTEM`, administrators and the installer of Windows can replace it.
+
 - `superloop-lane` on Windows waits for the end of a hold before it refuses to replace request records, the policy snapshot, sign-in files, the door client, prepared settings and the evidence of the vendor proxy. Settings and sign-in home files that change during the wait stay and refuse the replacement.
 
-- On Windows a held state record no longer loses the earlier rulebook snapshot: the change notice after the release still compares with the rulebook that the session last received.
+- On Windows a held state record keeps the earlier rulebook snapshot: the change notice after the release compares with the rulebook that the session last received.
 
 - On Windows the Claude and Antigravity hooks report a loop registry that is present but refused instead of treating it as absent. The report never holds an answer.
 
@@ -57,17 +54,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `run-worker`: on Windows the run table, its claim watermark and the budget notice wait up to ten seconds for a file that another program holds, and a change of the table waits up to thirty seconds for another one.
 
-- `worker-run` on Windows creates everything in the area of the entry service by the rule of the area, without an entry for the owner's account. A worker's rows add the entry of that worker alone, and a prepared row, a run tree or a run table with another rule is refused.
+- `worker-run` on Windows creates everything in the area of the entry service by the rule of the area, without an entry for the owner's account. A worker's rows add the entry of that worker alone, and a prepared row, a run tree or a run table with another rule is refused. The commands behind it, `prepare`, `launch` and `close`, refuse for every loop, because the entry service is not offered.
 
-- On Windows `permission-triage-hook` no longer quotes a configured owner-rubric or registry path when it refuses that path as not plain and local or as a possible short name; the refusal states the rule alone.
+- On Windows `permission-triage-hook` refuses a configured owner-rubric or registry path that is not plain and local or that is possibly a short name; the refusal states the rule alone and does not quote the path.
 
 - `permission-triage`: on Windows the hook declares command text as coming from a Windows shell and denies broad deletions of drive and network targets, and every deletion target written with unquoted backslashes, without asking the classifier; the assembler waits up to ten seconds for a held worker verdict.
 
 - `superloop-claude-hook`: on Windows the spelling of instance paths is judged as `permission-triage-assemble` judges it, except for the backslash, which only the assembler refuses; a path with a space or a character beyond ASCII is refused as `name-not-representable`.
 
-- On Windows `superloop-lane retire` withdraws the access entries of a run before it removes the container profile, so a later run of the same name reaches nothing of the earlier one. `retire --confirm-missing-lease` measures the process list. A dry run of `launch` names a dead preparation that a start would retire and refuses one of a loop with a registered compute node; the start itself still ends with `unmeasured-combination`.
+- On Windows `superloop-lane retire` withdraws the access entries of a run before it removes the container profile, so a later run of the same name reaches nothing of the earlier one. `retire --confirm-missing-lease` measures the process list. A dry run of `launch` names a dead preparation that a start would retire and refuses one of a loop with a registered compute node.
 
-- On Windows `superloop-correspondence` and `superloop-node-status` start SSH also when the environment holds two names that Windows takes for one beyond ASCII case; the first entry is passed on. Such a pair refused the start before.
+- On Windows `superloop-correspondence` and `superloop-node-status` start SSH also when the environment holds two names that Windows takes for one beyond ASCII case; the first entry is passed on.
+
+### Fixed
+
+- `superloop-file-publication`: on Windows, output roles whose paths differ only in letter case, the kind of separator, trailing dots or spaces, a verbatim prefix or a drive-relative spelling are refused as one destination.
 
 ## [0.34.0] - 2026-12-27
 

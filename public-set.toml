@@ -3523,6 +3523,9 @@ pattern = "packages/superloop-lane/src/signin_home/claude_move.rs"
 pattern = "packages/superloop-lane/src/signin_home/claude_pool_import.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/signin_home/claude_pool_import_windows.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/signin_home/claude_rewrite.rs"
 
 [[include.rows]]
@@ -4229,6 +4232,9 @@ pattern = "packages/superloop-lane/tests/windows_install.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/windows_lane_flow.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/windows_pool_state.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/windows_refusals.rs"
