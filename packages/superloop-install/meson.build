@@ -3,9 +3,15 @@ pkg_superloop_install_rust = files(
   'src/lib.rs',
   'src/retirement.rs',
   'src/retirement/filesystem.rs',
+  'src/retirement/filesystem_windows.rs',
+  'src/retirement/selection_windows.rs',
+  'src/retirement/windows_tests.rs',
   'src/tests.rs',
+  'src/windows_tests.rs',
   'tests/subprocess_contract.rs',
   'tests/retirement_contract.rs',
+  'tests/retirement_windows_contract.rs',
+  'tests/selection_windows_contract.rs',
 )
 
 pkg_superloop_install_prose = files(
@@ -59,13 +65,19 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-install/meson.build:custom_target#1","sha256":"77e0f94b2e40869e9de1d52826cd57c91aa29eedce1ae0751d9a7a407d981feb","caller":"meson:superloop-install","owner":"superloop-install","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"86783a8cdfb5895832785b3050ab67fb092c0f5b00e3b2b5b786a13bce1763a3"}
+{"kind":"meson-call","site":"packages/superloop-install/meson.build:custom_target#1","sha256":"77e0f94b2e40869e9de1d52826cd57c91aa29eedce1ae0751d9a7a407d981feb","caller":"meson:superloop-install","owner":"superloop-install","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"78f5b1ce0e7af11451450cee44077d6c9a5c09ea427c7371e609cd088553dbc1"}
 ''']
 
 dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-install/tests/retirement_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-install\")#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"env ! (\"CARGO_BIN_EXE_superloop-install\")","callee":"bin/superloop-install","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-install","contract":"Exercise reviewed staged inventories and retirement through the built argument dispatcher; preserve bytes on refusal and prove the second invocation changes nothing"}
+{"kind":"call","site":"packages/superloop-install/tests/retirement_windows_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-install\")#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"env ! (\"CARGO_BIN_EXE_superloop-install\")","callee":"bin/superloop-install","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-install","contract":"Exercise inventory and retained-set commands on a Windows host through the built argument dispatcher; preserve damaged bytes and move reviewed files once"}
+{"kind":"call","site":"packages/superloop-install/tests/selection_windows_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-install\")#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"env ! (\"CARGO_BIN_EXE_superloop-install\")","callee":"bin/superloop-install","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-install"}
+{"kind":"call","site":"packages/superloop-install/src/tests.rs:\"cmd\"#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-install/src/windows_tests.rs:\"icacls\"#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"\"icacls\"","callee":"external:icacls","lookup":"public-command","contract":"Let others add files to a fixture folder beside an entry for the creator on Windows"}
+{"kind":"call","site":"packages/superloop-install/src/retirement/windows_tests.rs:tool#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"tool","callee":"fixture:superloop-install:running-tool","lookup":"test-executable","contract":"Run an installed program during its retirement; a writable program stays in place and a read-only one moves without ending"}
+{"kind":"call","site":"packages/superloop-install/tests/subprocess_contract.rs:\"cmd\"#1","caller":"superloop-install","owner":"SUPERLOOPINSTALL","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-install/meson.build:find_program#1","caller":"meson:superloop-install","owner":"superloop-install","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"86783a8cdfb5895832785b3050ab67fb092c0f5b00e3b2b5b786a13bce1763a3"}
+{"kind":"meson-call","site":"packages/superloop-install/meson.build:find_program#1","caller":"meson:superloop-install","owner":"superloop-install","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"78f5b1ce0e7af11451450cee44077d6c9a5c09ea427c7371e609cd088553dbc1"}
 ''']

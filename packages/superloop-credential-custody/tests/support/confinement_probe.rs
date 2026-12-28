@@ -1,7 +1,11 @@
 //! Synthetic negative control; only fixed metadata leaves the already-open stdout.
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn socket_denied(family: i32) -> bool {
     // SAFETY: scalar socket syscall; successful descriptors are closed immediately.
@@ -15,6 +19,7 @@ fn socket_denied(family: i32) -> bool {
         std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::EPERM)
     }
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn pair_denied() -> bool {
     let mut fds = [-1; 2];
@@ -38,6 +43,7 @@ fn pair_denied() -> bool {
         std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::EPERM)
     }
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn ring_denied() -> bool {
     // SAFETY: a null parameter pointer cannot establish a ring. The seccomp
@@ -67,6 +73,7 @@ fn ring_denied() -> bool {
         ))
     }
 }
+#[cfg(unix)]
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["outside"] {
@@ -136,6 +143,7 @@ fn main() {
     std::io::stdout().write_all(&evidence).unwrap();
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn parent_death_changes() -> [u8; 10] {
     let denied = |result| {
@@ -178,6 +186,7 @@ fn parent_death_changes() -> [u8; 10] {
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn process_authority(outside: i32) -> [u8; 4] {
     let denied = |result| {
@@ -214,6 +223,7 @@ fn process_authority(outside: i32) -> [u8; 4] {
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn scheduling(outside: i32) -> [u8; 6] {
     let denied = |result| {
@@ -260,6 +270,7 @@ fn scheduling(outside: i32) -> [u8; 6] {
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn ipc() -> Vec<u8> {
     // Invalid pointers/IDs and no creation flags: even a mutation cannot create,
@@ -302,6 +313,7 @@ fn ipc() -> Vec<u8> {
     .collect()
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn group_changes() -> [u8; 2] {
     // SAFETY: own process only. With process creation denied this leader cannot
@@ -321,6 +333,7 @@ fn group_changes() -> [u8; 2] {
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn process_creation() -> Vec<u8> {
     let denied = |result| {
@@ -382,6 +395,7 @@ fn process_creation() -> Vec<u8> {
     rows
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn parent_death_is_kill() -> bool {
     let mut signal = 0;
@@ -392,6 +406,7 @@ fn parent_death_is_kill() -> bool {
     }
 }
 
+#[cfg(unix)]
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 fn raw_vfork() -> i64 {
@@ -409,4 +424,11 @@ fn raw_vfork() -> i64 {
         );
     }
     result
+}
+
+/// Always fails with status 2: only the Unix tests start this peer, and its
+/// observations need Linux means.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(2)
 }

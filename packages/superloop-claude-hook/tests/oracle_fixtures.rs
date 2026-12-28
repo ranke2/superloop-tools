@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use oracle_support::host::{diagnostics, neutral_state_dir, project_key, recorded, spelled};
 use oracle_support::{TestDir, run_hook, write_rulebook};
 
 const FIXTURES: [&str; 11] = [
@@ -42,12 +43,7 @@ fn rulebook_from(value: &Value) -> (&str, u64) {
 }
 
 fn normalized_stdout(directory: &TestDir, output: &[u8]) -> String {
-    String::from_utf8(output.to_vec())
-        .expect("hook output UTF-8")
-        .replace(
-            directory.state_dir().to_string_lossy().as_ref(),
-            "<STATE_DIR>",
-        )
+    neutral_state_dir(output, &directory.state_dir())
 }
 
 /// ´test:integration:adapter-fixture-inventory-is-complete-and-authorities-are-declared´
@@ -105,7 +101,7 @@ fn adapter_fresh_startup_is_byte_exact_with_python_oracle() {
     assert_eq!(output.stderr, [] as [u8; 0]);
     assert_eq!(
         normalized_stdout(&directory, &output.stdout),
-        value["expected_stdout"].as_str().expect("expected stdout")
+        recorded(value["expected_stdout"].as_str().expect("expected stdout"))
     );
 }
 
@@ -126,7 +122,7 @@ fn adapter_duplicate_and_unchanged_fixtures_are_byte_exact_with_python() {
         assert_eq!(output.stderr, [] as [u8; 0]);
         assert_eq!(
             normalized_stdout(&directory, &output.stdout),
-            value["expected_stdout"].as_str().expect("expected stdout"),
+            recorded(value["expected_stdout"].as_str().expect("expected stdout")),
             "fixture {name}"
         );
     }
@@ -153,7 +149,7 @@ fn adapter_content_change_notice_is_byte_exact_with_python_after_path_normalizat
     assert_eq!(output.stderr, [] as [u8; 0]);
     assert_eq!(
         normalized_stdout(&directory, &output.stdout),
-        change["expected_stdout"].as_str().expect("expected stdout")
+        recorded(change["expected_stdout"].as_str().expect("expected stdout"))
     );
 }
 
@@ -198,7 +194,7 @@ fn adapter_resumed_marker_fixtures_match_python_oracle() {
         assert_eq!(output.stderr, [] as [u8; 0]);
         assert_eq!(
             normalized_stdout(&directory, &output.stdout),
-            resume["expected_stdout"].as_str().expect("expected stdout"),
+            recorded(resume["expected_stdout"].as_str().expect("expected stdout")),
             "fixture {name}"
         );
     }
@@ -230,7 +226,7 @@ fn adapter_specified_nonstring_source_and_cwd_effects_override_python_state_deta
     assert_eq!(cwd_output.status.code(), Some(0));
     assert_eq!(
         cwd_directory.state("fixture/session")["cwd"],
-        cwd_project.to_string_lossy().as_ref()
+        spelled(&cwd_project)
     );
 }
 
@@ -246,10 +242,7 @@ fn adapter_specified_project_root_disable_overrides_python_raw_cwd_key() {
         .expect("create project HEAD");
     fs::create_dir_all(&cwd).expect("create project subdirectory");
     fs::create_dir_all(directory.state_dir()).expect("create fixture state directory");
-    let flag = format!(
-        "orchestrator-disabled{}",
-        project_root.to_string_lossy().replace('/', "-")
-    );
+    let flag = format!("orchestrator-disabled{}", project_key(&project_root));
     fs::write(directory.state_dir().join(flag), []).expect("create project disable flag");
     let (text, stamp) = rulebook_from(&value);
     write_rulebook(&directory.rulebook(), text, stamp);
@@ -261,7 +254,7 @@ fn adapter_specified_project_root_disable_overrides_python_raw_cwd_key() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         normalized_stdout(&directory, &output.stdout),
-        value["expected_stdout"].as_str().expect("expected stdout")
+        recorded(value["expected_stdout"].as_str().expect("expected stdout"))
     );
     assert_eq!(output.stderr, [] as [u8; 0]);
     assert!(!directory.exists("state/orchestrator-scope-fixture-session.json"));
@@ -286,11 +279,7 @@ fn adapter_specified_nonstring_prompt_and_redacted_log_override_python_details()
     let refusal_output = run_hook(&refusal_directory, &refusal_fixture["payload"]);
     assert_eq!(refusal_output.status.code(), Some(0));
     assert_eq!(refusal_output.stdout, [] as [u8; 0]);
-    let log: Value = serde_json::from_str(
-        refusal_directory
-            .read_string("state/orchestrator.log")
-            .trim_end(),
-    )
-    .expect("parse refusal log");
-    assert!(log.get("path").is_none());
+    let records = diagnostics(&refusal_directory.read_string("state/orchestrator.log"));
+    assert_eq!(records.len(), 1);
+    assert!(records[0].get("path").is_none());
 }

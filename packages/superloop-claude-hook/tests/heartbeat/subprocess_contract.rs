@@ -11,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+use support::host::{HostRoots as _, INSTANCE, spelled};
 use support::{TestDir, fold, prompt_path, user, write_payload};
 
 const PROMPT_MARKER: &str = "guard-prompt";
@@ -23,20 +24,28 @@ fn run_hook(directory: &TestDir, input: &[u8]) -> Output {
 
 fn run_hook_with_env(directory: &TestDir, input: &[u8], environment: &[(&str, &str)]) -> Output {
     if support::event_command(input) == "pre-tool-use" {
-        let helper = directory
-            .home()
-            .join(".local/libexec/superloop/hooks/permission-triage-hook");
+        let helper = directory.home().join(format!(
+            ".local/libexec/superloop/hooks/permission-triage-hook{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         std::fs::create_dir_all(helper.parent().expect("helper parent"))
             .expect("private helper directory");
         std::fs::create_dir_all(directory.home().join(".claude")).expect("instance directory");
-        std::fs::copy(std::env::current_exe().expect("fixture binary"), &helper)
-            .expect("ELF permission fixture");
-        std::fs::write(directory.home().join(".claude/permission-triage.env"), "PERMISSION_TRIAGE_MODE=audit\nPERMISSION_TRIAGE_STATE_ROOT=/fixture/state\nPERMISSION_TRIAGE_CLI=/fixture/cli\n").expect("instance");
+        // Windows refuses to overwrite a program whose last run has not left the host.
+        if !helper.exists() {
+            std::fs::copy(std::env::current_exe().expect("fixture binary"), &helper)
+                .expect("permission program fixture");
+        }
+        std::fs::write(
+            directory.home().join(".claude/permission-triage.env"),
+            INSTANCE,
+        )
+        .expect("instance");
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-claude-hook"));
     command
         .arg(support::event_command(input))
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env_remove("ENTER_LOOP_REGISTRY");
     for (name, value) in environment {
         command.env(name, value);
@@ -61,8 +70,8 @@ fn run_toggle(directory: &TestDir, argument: Option<&str>, pwd: &Path) -> Output
         command.arg(argument);
     }
     command
-        .env("HOME", directory.home())
-        .env("PWD", pwd)
+        .user_root(&directory.home())
+        .working_root(pwd)
         .output()
         .expect("run toggle command")
 }
@@ -73,8 +82,8 @@ fn superloop_default_state_derives_from_home() {
     let project = fixture_cwd(&directory);
     let output = support::toggle_command()
         .arg("on")
-        .env("HOME", directory.home())
-        .env("PWD", &project)
+        .user_root(&directory.home())
+        .working_root(&project)
         .output()
         .expect("run superloop toggle");
     assert_eq!(output.status.code(), Some(0));
@@ -447,8 +456,8 @@ fn toggle_off_leaves_the_unkeyed_prompt_marker() {
     directory.write_state(PROMPT_MARKER, "2000-01-01T00:00:00Z");
     let output = support::toggle_command()
         .arg("off")
-        .env("HOME", directory.home())
-        .env("PWD", fixture_cwd(&directory))
+        .user_root(&directory.home())
+        .working_root(&fixture_cwd(&directory))
         .output()
         .expect("run toggle off");
     assert_eq!(output.status.code(), Some(0));
@@ -528,6 +537,23 @@ fn unreadable_toggle_state_fails_open_without_marker_interaction() {
             .expect("reread stale marker"),
         marker
     );
+}
+
+/// Contract case: `damaged-store-fails-open-before-a-wakeup`.
+///
+/// A file in the place of the store is damage, not a switched-off heartbeat,
+/// although Windows reports a flag below it as absent.
+#[cfg(windows)]
+fn damaged_store_fails_open_before_a_wakeup() {
+    let directory = TestDir::new("contract-damaged-store");
+    let store = directory.state_dir();
+    std::fs::create_dir_all(store.parent().expect("store parent")).expect("create store parent");
+    std::fs::write(&store, "").expect("occupy the state directory");
+
+    let output = run_hook(&directory, &pre_tool_payload(&directory, "ScheduleWakeup"));
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stderr, [] as [u8; 0]);
 }
 
 /// Contract case: `unreadable-hook-payload-refuses-before-event-dispatch`.
@@ -746,15 +772,15 @@ fn injected_panic_leaves_an_oversized_payload_write_without_a_reader() {
 fn toggle_subcommands_preserve_shell_output_and_folded_pwd_flag() {
     let directory = TestDir::new("contract-toggle");
     let cwd = fixture_cwd(&directory);
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     let run = |argument: Option<&str>| {
         let mut command = support::toggle_command();
         if let Some(argument) = argument {
             command.arg(argument);
         }
         command
-            .env("HOME", directory.home())
-            .env("PWD", &cwd)
+            .user_root(&directory.home())
+            .working_root(&cwd)
             .output()
             .expect("run toggle command")
     };
@@ -805,7 +831,7 @@ fn subdirectory_toggle_and_root_stop_share_one_project_flag() {
     std::fs::create_dir_all(&nested).expect("create nested working directory");
 
     let toggle = run_toggle(&directory, Some("on"), &nested);
-    let root_text = root.to_string_lossy();
+    let root_text = spelled(&root);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {root_text}\n").into_bytes()
@@ -829,7 +855,7 @@ fn nested_worktree_marker_selects_its_directory_as_project_root() {
         .expect("create worktree marker");
 
     let toggle = run_toggle(&directory, Some("on"), &nested);
-    let worktree_text = worktree.to_string_lossy();
+    let worktree_text = spelled(&worktree);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {worktree_text}\n").into_bytes()
@@ -848,7 +874,7 @@ fn nonrepository_cwd_keeps_its_own_key() {
     let outside = boundary.join("outside/leaf");
     create_git_directory(&boundary);
     std::fs::create_dir_all(&outside).expect("create nonrepository working directory");
-    let outside_text = outside.to_string_lossy();
+    let outside_text = spelled(&outside);
 
     let toggle = run_toggle(&directory, Some("on"), &outside);
     assert_eq!(
@@ -866,7 +892,7 @@ fn nonrepository_cwd_keeps_its_own_key() {
     create_git_directory(&root);
     std::fs::create_dir_all(&nested).expect("create repository child");
     let status = run_toggle(&directory, Some("status"), &nested);
-    let root_text = root.to_string_lossy();
+    let root_text = spelled(&root);
     assert_eq!(
         status.stdout,
         format!("OFF [claude] ({root_text})\n").into_bytes()
@@ -878,7 +904,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     let directory = TestDir::new("contract-root-literal");
     let markerless = fixture_cwd(&directory);
     let markerless_toggle = run_toggle(&directory, Some("on"), &markerless);
-    let markerless_text = markerless.to_string_lossy();
+    let markerless_text = spelled(&markerless);
     assert_eq!(
         markerless_toggle.stdout,
         format!("heartbeat guard ON [claude] for {markerless_text}\n").into_bytes()
@@ -892,7 +918,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     let root = directory.home().join("project");
     create_git_directory(&root);
     let root_toggle = run_toggle(&directory, Some("on"), &root);
-    let root_text = root.to_string_lossy();
+    let root_text = spelled(&root);
     assert_eq!(
         root_toggle.stdout,
         format!("heartbeat guard ON [claude] for {root_text}\n").into_bytes()
@@ -913,7 +939,7 @@ fn boundary_git_marker_is_never_a_project_key() {
     std::fs::create_dir_all(&cwd).expect("create working directory");
 
     let toggle = run_toggle(&directory, Some("on"), &cwd);
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -932,7 +958,7 @@ fn cwd_equal_to_home_is_returned_as_the_exclusive_boundary() {
     create_git_directory(&home);
 
     let toggle = run_toggle(&directory, Some("on"), &home);
-    let home_text = home.to_string_lossy();
+    let home_text = spelled(&home);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {home_text}\n").into_bytes()
@@ -945,6 +971,7 @@ fn cwd_equal_to_home_is_returned_as_the_exclusive_boundary() {
 }
 
 /// Contract case: `home-trailing-slash-still-bounds-the-search`.
+#[cfg(unix)]
 fn home_trailing_slash_still_bounds_the_search() {
     let directory = TestDir::new("contract-home-trailing-slash");
     let home = directory.home();
@@ -955,11 +982,11 @@ fn home_trailing_slash_still_bounds_the_search() {
 
     let output = support::toggle_command()
         .arg("on")
-        .env("HOME", home_with_slash)
-        .env("PWD", &cwd)
+        .user_root(Path::new(&home_with_slash))
+        .working_root(&cwd)
         .output()
         .expect("run trailing slash toggle");
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         output.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -980,7 +1007,7 @@ fn nested_repository_cwd_selects_its_own_project_key() {
     create_git_directory(&nested);
 
     let toggle = run_toggle(&directory, Some("on"), &nested);
-    let nested_text = nested.to_string_lossy();
+    let nested_text = spelled(&nested);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {nested_text}\n").into_bytes()
@@ -1001,7 +1028,7 @@ fn cwd_outside_home_finds_nearest_project_without_a_boundary() {
     std::fs::create_dir_all(&cwd).expect("create cwd outside home");
 
     let toggle = run_toggle(&directory, Some("on"), &cwd);
-    let project_text = project.to_string_lossy();
+    let project_text = spelled(&project);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {project_text}\n").into_bytes()
@@ -1044,7 +1071,7 @@ fn implausible_git_directory_stops_before_outer_project() {
     std::fs::create_dir_all(cwd.join(".git")).expect("create empty marker");
 
     let toggle = run_toggle(&directory, Some("on"), &cwd);
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -1066,7 +1093,7 @@ fn short_git_file_stops_before_outer_project() {
     std::fs::write(cwd.join(".git"), "git").expect("create short marker");
 
     let toggle = run_toggle(&directory, Some("on"), &cwd);
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -1089,7 +1116,7 @@ fn wrong_prefix_git_file_stops_before_outer_project() {
         .expect("create wrong-prefix marker");
 
     let toggle = run_toggle(&directory, Some("on"), &cwd);
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -1129,7 +1156,7 @@ fn permission_denied_git_directory_stops_before_outer_project() {
     let toggle = run_toggle(&directory, Some("on"), &cwd);
     std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o755))
         .expect("restore marker permissions");
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = spelled(&cwd);
     assert_eq!(
         toggle.stdout,
         format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
@@ -1142,6 +1169,7 @@ fn permission_denied_git_directory_stops_before_outer_project() {
 }
 
 /// Contract case: `relative-cwd-is-returned-without-probing-the-process-directory`.
+#[cfg(unix)]
 fn relative_cwd_is_returned_without_probing_the_process_directory() {
     let directory = TestDir::new("contract-relative-cwd");
     let process_directory = directory.path().join("process");
@@ -1153,8 +1181,8 @@ fn relative_cwd_is_returned_without_probing_the_process_directory() {
     let output = support::toggle_command()
         .arg("on")
         .current_dir(&process_directory)
-        .env("HOME", directory.home())
-        .env("PWD", cwd)
+        .user_root(&directory.home())
+        .working_root(cwd)
         .output()
         .expect("run relative cwd toggle");
     assert_eq!(
@@ -1165,6 +1193,7 @@ fn relative_cwd_is_returned_without_probing_the_process_directory() {
 }
 
 /// Contract case: `empty-cwd-is-returned-unchanged`.
+#[cfg(unix)]
 fn empty_cwd_is_returned_unchanged() {
     let directory = TestDir::new("contract-empty-cwd");
     let process_directory = directory.path().join("process");
@@ -1173,8 +1202,8 @@ fn empty_cwd_is_returned_unchanged() {
     let output = support::toggle_command()
         .arg("on")
         .current_dir(&process_directory)
-        .env("HOME", directory.home())
-        .env("PWD", "")
+        .user_root(&directory.home())
+        .working_root(Path::new(""))
         .output()
         .expect("run empty cwd toggle");
     assert_eq!(output.stdout, b"heartbeat guard ON [claude] for \n");
@@ -1187,7 +1216,7 @@ fn invalid_arguments_use_redacted_usage_and_do_not_create_state() {
     let secret = "secret-argument-value";
     let output = support::toggle_command()
         .args(["hook", secret])
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .output()
         .expect("run invalid command");
     assert_eq!(output.status.code(), Some(2));
@@ -1198,6 +1227,163 @@ fn invalid_arguments_use_redacted_usage_and_do_not_create_state() {
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
     assert!(!directory.state_dir().exists());
+}
+
+/// Contract case: `refused-names-fail-open-at-stop-and-are-logged`.
+///
+/// Windows would store a colon as a stream of another file and drop a trailing
+/// dot. A root in the spelling of a POSIX shell has no key of the absolute root.
+#[cfg(windows)]
+fn refused_names_fail_open_at_stop_and_are_logged() {
+    for (label, session, cwd, refusal) in [
+        ("colon", "a:b", None, "name-not-representable"),
+        ("dot", "trailing.", None, "name-not-representable"),
+        (
+            "posix-root",
+            "session",
+            Some("/c/work/project"),
+            "project-key-unrepresentable",
+        ),
+    ] {
+        let directory = TestDir::new(label);
+        enable_fixture(&directory);
+        let mut request: Value =
+            serde_json::from_slice(&payload(&directory, &[user("question", 30)], session))
+                .expect("parse Stop payload");
+        if let Some(cwd) = cwd {
+            request["cwd"] = json!(cwd);
+        }
+        let input = serde_json::to_vec(&request).expect("serialize Stop payload");
+        let output = run_hook(&directory, &input);
+        assert_eq!(output.status.code(), Some(0), "case {label}");
+        assert_eq!(output.stdout, [] as [u8; 0], "case {label}");
+        assert_eq!(output.stderr, [] as [u8; 0], "case {label}");
+        let log = std::fs::read_to_string(directory.state_path("orchestrator.log"))
+            .expect("read refusal log");
+        assert!(log.contains(refusal), "case {label}: {log}");
+        for entry in std::fs::read_dir(directory.state_dir()).expect("read state directory") {
+            let name = entry.expect("state entry").file_name();
+            assert!(
+                !name.to_string_lossy().starts_with("guard-"),
+                "unexpected state {} in case {label}",
+                name.display()
+            );
+        }
+    }
+}
+
+/// Contract case: `held-git-file-stops-before-outer-project`.
+///
+/// Windows has no mode that denies inspection; there a foreign handle without
+/// sharing makes the marker unreadable.
+#[cfg(windows)]
+fn held_git_file_stops_before_outer_project() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let directory = TestDir::new("contract-held-marker");
+    let outer = directory.home().join("outer");
+    let project = outer.join("checkout");
+    let cwd = project.join("nested");
+    create_git_directory(&outer);
+    std::fs::create_dir_all(&cwd).expect("create nested working directory");
+
+    // Creating the marker through the holding handle leaves no moment in which
+    // a scanner could open it first.
+    let mut holder = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(project.join(".git"))
+        .expect("create marker without sharing");
+    holder
+        .write_all(b"gitdir: ../.git/worktrees/example\n")
+        .expect("write marker");
+    let held = run_toggle(&directory, Some("on"), &cwd);
+    drop(holder);
+    assert_eq!(
+        held.stdout,
+        format!("heartbeat guard ON [claude] for {}\n", spelled(&cwd)).into_bytes()
+    );
+    // The released marker selects its project again, whose flag is absent.
+    assert_eq!(
+        run_toggle(&directory, Some("status"), &cwd).stdout,
+        format!("OFF [claude] ({})\n", spelled(&project)).into_bytes()
+    );
+}
+
+/// Contract case: `spellings-of-one-directory-share-one-toggle`.
+#[cfg(windows)]
+fn spellings_of_one_directory_share_one_toggle() {
+    let directory = TestDir::new("contract-spellings");
+    let stored = spelled(&directory.project("Project"));
+    let upper = stored.to_ascii_uppercase();
+    let toggle = run_toggle(&directory, Some("on"), Path::new(&upper));
+    assert_eq!(
+        toggle.stdout,
+        format!("heartbeat guard ON [claude] for {stored}\n").into_bytes()
+    );
+    let transcript = directory.write_transcript("spellings.jsonl", &[user("question", 30)]);
+    let stop = |cwd: &str, session: &str| {
+        let input = serde_json::to_vec(&TestDir::payload(&transcript, cwd, session))
+            .expect("serialize Stop payload");
+        run_hook(&directory, &input).status.code()
+    };
+    for (session, cwd) in [
+        ("upper", upper),
+        ("slashes", stored.replace('\\', "/")),
+        ("trailing", format!("{stored}\\")),
+    ] {
+        assert_eq!(stop(&cwd, session), Some(2), "{cwd}");
+    }
+    let off = run_toggle(&directory, Some("off"), Path::new(&stored));
+    assert_eq!(off.status.code(), Some(0));
+    assert_eq!(stop(&stored.to_ascii_lowercase(), "off"), Some(0));
+}
+
+/// Contract case: `drive-root-has-a-key-of-its-own`.
+#[cfg(windows)]
+fn drive_root_has_a_key_of_its_own() {
+    let directory = TestDir::new("contract-drive-root");
+    let root = spelled(directory.path().ancestors().last().expect("drive root"));
+    directory.enable(&root);
+    let transcript = directory.write_transcript("drive-root.jsonl", &[user("question", 30)]);
+    for (cwd, status) in [(root, 2), (fixture_cwd_text(&directory), 0)] {
+        let input = serde_json::to_vec(&TestDir::payload(&transcript, &cwd, "drive-root"))
+            .expect("serialize drive root payload");
+        assert_eq!(
+            run_hook(&directory, &input).status.code(),
+            Some(status),
+            "{cwd}"
+        );
+    }
+}
+
+/// Contract case: `profile-with-a-trailing-separator-still-bounds-the-search`.
+#[cfg(windows)]
+fn profile_with_a_trailing_separator_still_bounds_the_search() {
+    let directory = TestDir::new("contract-profile-trailing-separator");
+    let home = directory.home();
+    let cwd = home.join("plain/leaf");
+    create_git_directory(&home);
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+
+    // Joining an empty component appends the separator.
+    let output = support::toggle_command()
+        .arg("on")
+        .user_root(&home.join(""))
+        .working_root(&cwd)
+        .output()
+        .expect("run trailing separator toggle");
+    let cwd_text = spelled(&cwd);
+    assert_eq!(
+        output.stdout,
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
+    );
+    assert!(
+        directory
+            .state_path(&format!("heartbeat{}", fold(&cwd_text)))
+            .exists()
+    );
 }
 
 fn main() {
@@ -1225,6 +1411,7 @@ fn main() {
     garbled_prompt_marker_fails_open_without_consumption();
     schedule_wakeup_with_a_missing_toggle_flag_warns_without_creating_state();
     toggle_off_warning_leaves_a_fresh_prompt_marker_untouched();
+    #[cfg(unix)]
     unreadable_toggle_state_fails_open_without_marker_interaction();
     unreadable_hook_payload_refuses_before_event_dispatch();
     correction_block_is_agent_directed_stderr_not_user_json();
@@ -1241,6 +1428,7 @@ fn main() {
     root_cwd_retains_deployed_folded_flag_name();
     boundary_git_marker_is_never_a_project_key();
     cwd_equal_to_home_is_returned_as_the_exclusive_boundary();
+    #[cfg(unix)]
     home_trailing_slash_still_bounds_the_search();
     nested_repository_cwd_selects_its_own_project_key();
     cwd_outside_home_finds_nearest_project_without_a_boundary();
@@ -1248,10 +1436,22 @@ fn main() {
     implausible_git_directory_stops_before_outer_project();
     short_git_file_stops_before_outer_project();
     wrong_prefix_git_file_stops_before_outer_project();
-    permission_denied_git_directory_stops_before_outer_project();
-    relative_cwd_is_returned_without_probing_the_process_directory();
-    empty_cwd_is_returned_unchanged();
+    #[cfg(unix)]
+    {
+        permission_denied_git_directory_stops_before_outer_project();
+        relative_cwd_is_returned_without_probing_the_process_directory();
+        empty_cwd_is_returned_unchanged();
+    }
     invalid_arguments_use_redacted_usage_and_do_not_create_state();
+    #[cfg(windows)]
+    {
+        damaged_store_fails_open_before_a_wakeup();
+        refused_names_fail_open_at_stop_and_are_logged();
+        held_git_file_stops_before_outer_project();
+        spellings_of_one_directory_share_one_toggle();
+        drive_root_has_a_key_of_its_own();
+        profile_with_a_trailing_separator_still_bounds_the_search();
+    }
     std::io::stdout()
         .write_all(b"heartbeat subprocess contracts passed\n")
         .expect("fixture result");

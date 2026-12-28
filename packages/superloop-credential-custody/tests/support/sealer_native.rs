@@ -1,11 +1,14 @@
 //! Test-only native stdin/stdout/stderr peer. This is not encryption or an operator artifact.
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
 
+#[cfg(unix)]
 fn main() {
     if let Err(code) = run() {
         std::process::exit(code);
     }
 }
+#[cfg(unix)]
 fn run() -> Result<(), i32> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 5
@@ -82,6 +85,7 @@ fn run() -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn self_check() -> bool {
     #[repr(C)]
@@ -136,4 +140,11 @@ fn self_check() -> bool {
         }
     }
     true
+}
+
+/// Always fails with status 2: only the Unix tests start this peer, and its
+/// observations need Linux means.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(2)
 }

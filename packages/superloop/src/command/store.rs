@@ -1,7 +1,5 @@
 //! Direct-call custody translates typed command operations into request-core.
 
-use std::fs::File;
-
 use execute_command::escalation::{Answer, ReviewAnswer};
 use execute_command::record::{
     Claim, ClaimReceipt, Completion, ConditionalCommit, Intent, Load, Loaded, Outcome,
@@ -9,7 +7,8 @@ use execute_command::record::{
     Transition, UncertainCommit,
 };
 use execute_command::request::{Binding, Judgement, Request, Text, Verdict};
-use request_core::{Collection, Kind, Request as CommonRequest, transaction::Transaction};
+use request_core::transaction::{Transaction, require_publication};
+use request_core::{Collection, Directory, Kind, Request as CommonRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -217,8 +216,21 @@ impl Database {
     }
 }
 
+/// Make the directory's entries durable.
+#[cfg(unix)]
+fn settle(directory: &Directory) -> std::io::Result<()> {
+    directory.sync_all()
+}
+
+/// Ask whether the host declares the directory's entries durable, because it
+/// offers no confirmation afterwards.
+#[cfg(windows)]
+fn settle(directory: &Directory) -> std::io::Result<()> {
+    require_publication(directory).map_err(|error| std::io::Error::other(error.detail))
+}
+
 pub struct Store<'a> {
-    directory: &'a File,
+    directory: &'a Directory,
     transaction: Transaction<'a>,
     database: Database,
     authority: &'a Authority,
@@ -229,11 +241,17 @@ pub struct Store<'a> {
 }
 
 impl<'a> Store<'a> {
-    pub fn open(directory: &'a File, authority: &'a Authority, now: u64) -> Result<Self, Error> {
+    pub fn open(
+        directory: &'a Directory,
+        authority: &'a Authority,
+        now: u64,
+    ) -> Result<Self, Error> {
+        // Opening creates the lock file, so a host without durable publication refuses first.
+        require_publication(directory).map_err(|error| Error::named(error.class, &error.detail))?;
         let transaction =
             Transaction::open(directory, FILE, ".command-requests.lock").map_err(Error::storage)?;
         let database = Database::read(transaction.bytes())?;
-        directory.sync_all().map_err(Error::storage)?;
+        settle(directory).map_err(Error::storage)?;
         Ok(Self {
             directory,
             transaction,
@@ -381,7 +399,7 @@ impl Persistence for Store<'_> {
             return PersistenceResult::CommitUncertain(uncertain.clone());
         }
         let resolution = if let Some(uncertain) = resolving {
-            if self.directory.sync_all().is_err() {
+            if settle(self.directory).is_err() {
                 return PersistenceResult::CommitUncertain(uncertain.clone());
             }
             self.uncertain = None;

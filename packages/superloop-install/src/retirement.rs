@@ -1,20 +1,36 @@
 //! Reviewed staged inventories and narrow home-prefix retirement.
 
+#[cfg(unix)]
 mod filesystem;
+#[cfg(windows)]
+mod filesystem_windows;
+#[cfg(windows)]
+mod selection_windows;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::File;
+#[cfg(windows)]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
+#[cfg(unix)]
+use filesystem::establish_selection_directory;
+#[cfg(windows)]
+use filesystem_windows as filesystem;
 use loop_home::program_selection::{
-    InstallationMaintenanceGuard, InstallationReleaseFailure as SelectionReleaseFailure,
-    InvocationIdentity, MaintenanceCause, PinnedInvocation, PinnedProgramSet, ProgramSetRef,
-    ProgramSetResolver, VerifiedSetDescriptor,
+    HeldDirectory, InstallationMaintenanceGuard,
+    InstallationReleaseFailure as SelectionReleaseFailure, InvocationIdentity, MaintenanceCause,
+    PinnedInvocation, PinnedProgramSet, ProgramSetRef, ProgramSetResolver, VerifiedSetDescriptor,
 };
+#[cfg(windows)]
+use selection_windows::establish_selection_directory;
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, String>;
@@ -188,7 +204,7 @@ impl RetainedInstallationGuard {
         }
     }
 
-    const fn root(&self) -> &File {
+    const fn root(&self) -> &HeldDirectory {
         self.inner.root()
     }
 
@@ -198,11 +214,23 @@ impl RetainedInstallationGuard {
 }
 
 /// Observed result of an owner-side selection directory establishment.
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct SelectionDirectoryReport {
     pub path: PathBuf,
     pub owner: u32,
     pub mode: u32,
+    pub created: bool,
+}
+
+/// Observed result of an owner-side selection directory establishment.
+///
+/// The caller owns the directory, whose exact rule lets the caller change it and
+/// `SYSTEM` and administrators read it. Another rule is refused, so none is reported.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectionDirectoryReport {
+    pub path: PathBuf,
     pub created: bool,
 }
 
@@ -249,7 +277,14 @@ impl std::fmt::Display for SelectionDirectoryError {
     }
 }
 
-/// Establish the fixed owner-wide selection directory derived from this process's HOME.
+#[cfg_attr(
+    unix,
+    doc = "Establish the fixed owner-wide selection directory derived from this process's HOME."
+)]
+#[cfg_attr(
+    windows,
+    doc = "Establish the fixed owner-wide selection directory below the user's profile folder."
+)]
 #[derive(Debug, Parser)]
 #[command(name = "superloop-install selection-root-establish")]
 pub struct SelectionRootEstablishArgs {}
@@ -259,10 +294,12 @@ pub struct SelectionRootEstablishArgs {}
 ///
 /// # Errors
 /// Refuses an unsafe owner home, replaceable ancestor, linked component or wrong root mode.
+/// On Windows the drive root is judged first: only the caller, `SYSTEM`, administrators
+/// and the host's installer may replace it.
 pub fn establish_owner_selection_directory(
     owner_home: &Path,
 ) -> std::result::Result<SelectionDirectoryReport, SelectionDirectoryError> {
-    filesystem::establish_selection_directory(owner_home)
+    establish_selection_directory(owner_home)
 }
 
 /// List retained candidates without changing the retained root.
@@ -372,7 +409,7 @@ pub fn retained_verify(args: &RetainedVerifyArgs) -> Result<String> {
 }
 
 fn inspect_retained(
-    root: &File,
+    root: &HeldDirectory,
     root_path: &Path,
     identity: &str,
     full: bool,
@@ -381,16 +418,31 @@ fn inspect_retained(
         .map(|inspected| inspected.report)
 }
 
+/// The retained root as a staging report records it: the path that the caller gave.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // The Windows form asks the host for the stored path.
+fn recorded_root(_root: &HeldDirectory, given: &Path) -> Result<PathBuf> {
+    Ok(given.to_path_buf())
+}
+
+/// The retained root as a staging report records it: the host's stored path of the
+/// held directory, which is one for every letter case, separator and short name.
+#[cfg(windows)]
+fn recorded_root(root: &HeldDirectory, given: &Path) -> Result<PathBuf> {
+    root.current_path()
+        .map_err(|error| format!("resolve retained root {}: {error}", given.display()))
+}
+
 struct InspectedRetainedSet {
     report: RetainedSetReport,
     descriptor: RetainedSetDescriptor,
     inventory: Inventory,
     inventory_file: File,
-    wrapper: File,
+    wrapper: HeldDirectory,
 }
 
 fn inspect_retained_with_descriptor(
-    root: &File,
+    root: &HeldDirectory,
     root_path: &Path,
     identity: &str,
     full: bool,
@@ -431,7 +483,7 @@ fn inspect_retained_with_descriptor(
         prerequisite_verification: "unverified".into(),
         protocol: descriptor.protocol.clone(),
         repository: inventory.repository.clone(),
-        retained_directory: root_path.join(identity),
+        retained_directory: recorded_root(root, root_path)?.join(identity),
         runtime_prerequisites: descriptor.runtime_prerequisites.clone(),
         schema: 1,
         set_identity: identity.into(),
@@ -485,7 +537,12 @@ pub struct RetainedInstallVerifyArgs {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PrerequisiteContext {
     pub process_id: u32,
+    #[cfg(unix)]
     pub effective_user_id: u32,
+    /// What separates the process from the owner's other programs: `owner`,
+    /// `container` or `entry`, or `unknown` when its token cannot be read.
+    #[cfg(windows)]
+    pub identity_strength: &'static str,
 }
 
 impl PrerequisiteContext {
@@ -494,7 +551,10 @@ impl PrerequisiteContext {
     pub fn current() -> Self {
         Self {
             process_id: std::process::id(),
+            #[cfg(unix)]
             effective_user_id: nix::unistd::Uid::effective().as_raw(),
+            #[cfg(windows)]
+            identity_strength: filesystem::identity_strength(),
         }
     }
 }
@@ -711,8 +771,8 @@ impl HeldPreparedSet<'_> {
 #[derive(Debug)]
 pub struct AdmissionInventoryEvidence {
     reference: ProgramSetRef,
-    retained_root: File,
-    wrapper: File,
+    retained_root: HeldDirectory,
+    wrapper: HeldDirectory,
     inventory_file: File,
 }
 
@@ -725,13 +785,13 @@ impl AdmissionInventoryEvidence {
 
     /// Held retained-root directory used for admission.
     #[must_use]
-    pub const fn retained_root(&self) -> &File {
+    pub const fn retained_root(&self) -> &HeldDirectory {
         &self.retained_root
     }
 
     /// Held wrapper directory beneath that root.
     #[must_use]
-    pub const fn wrapper(&self) -> &File {
+    pub const fn wrapper(&self) -> &HeldDirectory {
         &self.wrapper
     }
 
@@ -805,6 +865,9 @@ impl AdmissionPinnedSet {
 
 /// Pin the selected retained inventory and every declared executable without
 /// taking installation maintenance or hashing payload bytes on admission.
+///
+/// Windows starts a program from its path and not from a held file. There a pin holds
+/// the program against writing, renaming and deletion, and hashes its bytes once held.
 ///
 /// # Errors
 /// Refuses a damaged wrapper, wrong reference, unsafe or changed custody,
@@ -1481,7 +1544,7 @@ fn stage_retained_set_with_acquire(
     inventory_validate(&expected)?;
     let staged_path = staged_root(args.stage, &expected.prefix)?;
     filesystem::absolute(args.retained_root)?;
-    if staged_path.starts_with(args.retained_root) || args.retained_root.starts_with(&staged_path) {
+    if is_below(&staged_path, args.retained_root)? || is_below(args.retained_root, &staged_path)? {
         return Err("staging and retained roots must be separate".into());
     }
     outside(args.report, &[&staged_path, args.retained_root])?;
@@ -1507,7 +1570,7 @@ fn stage_retained_set_with_acquire(
     let mut completed_phase = "reviewed source verification";
     let result = (|| {
         let retained = guard.root();
-        let destination = args.retained_root.join(&identity);
+        let destination = recorded_root(retained, args.retained_root)?.join(&identity);
         let report = RetainedSetReport {
             build_identity: descriptor.build_identity.clone(),
             byte_verification: "verified".into(),
@@ -1598,7 +1661,7 @@ fn inventory_validate(inventory: &Inventory) -> Result<()> {
     let mut names = BTreeSet::new();
     for entry in &inventory.files {
         filesystem::relative(&entry.destination)?;
-        if !names.insert(&entry.destination) {
+        if !names.insert(crate::destination_key(&entry.destination)) {
             return Err(format!(
                 "duplicate inventory destination: {}",
                 entry.destination.display()
@@ -1615,7 +1678,10 @@ fn inventory_validate(inventory: &Inventory) -> Result<()> {
                 entry.destination.display()
             ));
         }
-        if entry.mode & !0o777 != 0 || entry.mode & 0o022 != 0 {
+        if entry.mode & !0o777 != 0
+            || entry.mode & 0o022 != 0
+            || !crate::mode_is_representable(entry.mode)
+        {
             return Err(format!(
                 "unsafe inventory mode: {}",
                 entry.destination.display()
@@ -1625,6 +1691,7 @@ fn inventory_validate(inventory: &Inventory) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn staged_root(stage: &Path, prefix: &Path) -> Result<PathBuf> {
     filesystem::absolute(stage)?;
     filesystem::absolute(prefix)?;
@@ -1638,10 +1705,37 @@ fn staged_root(stage: &Path, prefix: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Place the named components of the prefix below the stage; its drive is dropped.
+#[cfg(windows)]
+fn staged_root(stage: &Path, prefix: &Path) -> Result<PathBuf> {
+    filesystem::absolute(stage)?;
+    filesystem::absolute(prefix)?;
+    let named = prefix
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)));
+    Ok(stage.join(named.collect::<PathBuf>()))
+}
+
+/// Whether a path is the root or lies below it. Links are refused where a path is
+/// opened, so its text decides.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // The Windows form asks the host for stored names.
+fn is_below(path: &Path, root: &Path) -> Result<bool> {
+    Ok(path.starts_with(root))
+}
+
+/// Whether a path is the root or lies below it, in any letter case or short name.
+#[cfg(windows)]
+fn is_below(path: &Path, root: &Path) -> Result<bool> {
+    Ok(filesystem::stored_path(path)?.starts_with(filesystem::stored_path(root)?))
+}
+
 fn outside(report: &Path, roots: &[&Path]) -> Result<()> {
     filesystem::absolute(report)?;
-    if roots.iter().any(|root| report.starts_with(root)) {
-        return Err("report must be outside the managed prefix and recovery bytes".into());
+    for root in roots {
+        if is_below(report, root)? {
+            return Err("report must be outside the managed prefix and recovery bytes".into());
+        }
     }
     Ok(())
 }
@@ -1676,31 +1770,39 @@ fn read_inventory(path: &Path) -> Result<Inventory> {
     Ok(inventory)
 }
 
+/// Select old destinations by the host's comparison of names. A name that the new
+/// release holds in another letter case is therefore never selected on Windows.
 fn candidates<'a>(
     old: &'a Inventory,
     new: &Inventory,
     requested: &[PathBuf],
 ) -> Result<Vec<&'a Entry>> {
-    let current: BTreeSet<_> = new.files.iter().map(|entry| &entry.destination).collect();
+    let key = |path: &Path| crate::destination_key(path);
+    let current: BTreeSet<_> = new
+        .files
+        .iter()
+        .map(|entry| key(&entry.destination))
+        .collect();
     let old_names: BTreeMap<_, _> = old
         .files
         .iter()
-        .map(|entry| (&entry.destination, entry))
+        .map(|entry| (key(&entry.destination), entry))
         .collect();
     if requested.is_empty() {
         return Ok(old
             .files
             .iter()
-            .filter(|entry| !current.contains(&entry.destination))
+            .filter(|entry| !current.contains(&key(&entry.destination)))
             .collect());
     }
     let mut selected = BTreeSet::new();
     for name in requested {
         filesystem::relative(name)?;
-        if current.contains(name) {
+        let requested = key(name);
+        if current.contains(&requested) {
             return Err(format!("new release owns destination: {}", name.display()));
         }
-        if !old_names.contains_key(name) || !selected.insert(name) {
+        if !old_names.contains_key(&requested) || !selected.insert(requested) {
             return Err(format!(
                 "unknown or duplicate retirement destination: {}",
                 name.display()
@@ -1709,20 +1811,20 @@ fn candidates<'a>(
     }
     Ok(selected
         .into_iter()
-        .filter_map(|name| old_names.get(name).copied())
+        .filter_map(|name| old_names.get(&name).copied())
         .collect())
 }
 
 struct Pending<'a> {
     entry: &'a Entry,
-    source_parent: File,
+    source_parent: HeldDirectory,
     source: File,
     recovery_name: String,
 }
 
 fn preflight<'a>(
-    root: &File,
-    recovery: &File,
+    root: &HeldDirectory,
+    recovery: &HeldDirectory,
     old: &Inventory,
     selected: &[&'a Entry],
     report: &mut Report,
@@ -1798,7 +1900,7 @@ fn preflight<'a>(
 
 fn apply(
     pending: Vec<Pending<'_>>,
-    recovery: &File,
+    recovery: &HeldDirectory,
     args: &RetireArgs,
     report: &mut Report,
 ) -> Result<()> {
@@ -1812,7 +1914,7 @@ fn apply(
         filesystem::move_verified(
             &item.source_parent,
             leaf,
-            &item.source,
+            item.source,
             recovery,
             Path::new(&item.recovery_name),
             item.entry,
@@ -1826,6 +1928,32 @@ fn apply(
         filesystem::publish(&args.report, report)?;
     }
     Ok(())
+}
+
+/// Whether two paths name one file. Links are refused where a path is opened, so the
+/// text decides.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // The Windows form asks the host for identities.
+fn same_file(left: &Path, right: &Path) -> Result<bool> {
+    Ok(left == right)
+}
+
+/// Whether two paths name one file, in any letter case or short name.
+#[cfg(windows)]
+fn same_file(left: &Path, right: &Path) -> Result<bool> {
+    filesystem::same_file(left, right)
+}
+
+/// Hold the prefix whose files are moved; the folder's mode grants the moves.
+#[cfg(unix)]
+fn managed_directory(path: &Path) -> Result<HeldDirectory> {
+    filesystem::directory(path)
+}
+
+/// Hold the prefix whose files are moved, with the right to change its entries.
+#[cfg(windows)]
+fn managed_directory(path: &Path) -> Result<HeldDirectory> {
+    filesystem::managed_directory(path)
 }
 
 /// Move reviewed old files absent from the new release into a caller-only recovery directory.
@@ -1845,10 +1973,12 @@ pub fn retire(args: &RetireArgs) -> Result<usize> {
     )?;
     outside(&args.recovery, &[&root_path])?;
     outside(&args.report, &[&root_path, &args.recovery])?;
-    if args.report == args.old_inventory || args.report == args.new_inventory {
+    if same_file(&args.report, &args.old_inventory)?
+        || same_file(&args.report, &args.new_inventory)?
+    {
         return Err("retirement report must preserve both reviewed inventories".into());
     }
-    let root = filesystem::directory(&root_path)?;
+    let root = managed_directory(&root_path)?;
     let recovery = filesystem::recovery(&args.recovery)?;
     let mut report = Report {
         schema: 1,
@@ -1888,7 +2018,7 @@ pub fn retire(args: &RetireArgs) -> Result<usize> {
         .count())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod retained_tests {
     use super::*;
     use std::fs;

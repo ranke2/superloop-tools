@@ -1,8 +1,16 @@
 use std::ffi::OsString;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::account;
 
 pub fn dispatch(args: &[OsString]) -> Option<u8> {
     if args == ["driver-launch", "--interface-version"] {
@@ -29,11 +37,14 @@ pub fn dispatch(args: &[OsString]) -> Option<u8> {
     None
 }
 
+#[cfg(unix)]
 fn refuse(reason: impl std::fmt::Display) -> u8 {
     let _written = writeln!(std::io::stderr().lock(), "superloop: {reason}");
     2
 }
 
+/// Replace this process by the configured account helper.
+#[cfg(unix)]
 fn account(args: &[OsString]) -> u8 {
     let program = std::env::var_os("SUPERLOOP_ACCOUNT_BIN")
         .or_else(|| option_env!("SUPERLOOP_ACCOUNT_BIN").map(OsString::from));
@@ -45,6 +56,8 @@ fn account(args: &[OsString]) -> u8 {
     refuse(Command::new(&program).args(args).exec())
 }
 
+/// Run the forge client in the selected toolbox on the container host.
+#[cfg(unix)]
 fn gh(args: &[OsString]) -> u8 {
     let Some(toolbox) = std::env::var_os("CLAUDE_TOOLBOX").filter(|s| !s.is_empty()) else {
         return refuse("CLAUDE_TOOLBOX is required");
@@ -82,4 +95,10 @@ fn gh(args: &[OsString]) -> u8 {
             .args(args)
             .exec(),
     )
+}
+
+/// Refuse: Windows has no Flatpak or Toolbx host for this bridge to reach.
+#[cfg(windows)]
+fn gh(_args: &[OsString]) -> u8 {
+    crate::host_refusal::refuse("run-bridge gh", "container-host-bridge")
 }

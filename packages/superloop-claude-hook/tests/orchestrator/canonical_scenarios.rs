@@ -115,6 +115,42 @@ fn scenario_03_unchanged_prompt_uses_silent_stat_only_fast_path() {
     );
 }
 
+/// The timestamp alone decides on the fast path: a run that acts on the replaced
+/// content fails here on any host, however slow. The new timestamp at the end
+/// shows that the same content does produce a notice.
+/// ´test:integration:unchanged-timestamp-keeps-replaced-content-unnoticed´
+#[test]
+fn unchanged_timestamp_keeps_replaced_content_unnoticed() {
+    let directory = TestDir::new("stat-only");
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    assert_allow(&run_hook(
+        &directory,
+        &startup_payload(&directory, "startup"),
+    ));
+    let state = "state/orchestrator-scope-canonical-session.json";
+    let before = directory.read(state);
+    let replaced = OLD_RULEBOOK.replace("exact", "loose");
+    assert_eq!(replaced.len(), OLD_RULEBOOK.len());
+    write_rulebook(&directory.rulebook(), &replaced, OLD_MTIME_NS);
+
+    let unnoticed = run_hook(&directory, &prompt_payload(&directory, "prompt-1"));
+
+    assert_allow(&unnoticed);
+    assert_eq!(unnoticed.stdout, [] as [u8; 0]);
+    assert_eq!(directory.read(state), before);
+    assert_eq!(
+        directory.read("state/orchestration-snapshot-canonical-session-current.md"),
+        OLD_RULEBOOK.as_bytes()
+    );
+    assert!(!directory.exists("state/orchestration-snapshot-canonical-session-prev.md"));
+
+    write_rulebook(&directory.rulebook(), &replaced, NEW_MTIME_NS);
+    let noticed = run_hook(&directory, &prompt_payload(&directory, "prompt-2"));
+
+    assert_allow(&noticed);
+    assert!(response_context(&noticed).starts_with("ORCHESTRATION.md changed"));
+}
+
 /// ´test:integration:scenario-04-mtime-only-change-restamps-without-output-or-rotation´
 #[test]
 fn scenario_04_mtime_only_change_restamps_without_output_or_rotation() {
@@ -220,10 +256,9 @@ fn compact_session_start_preserves_the_heartbeat_toggle() {
         let directory = TestDir::new(label);
         write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
         let project = directory.project();
-        let flag = directory.state_dir().join(format!(
-            "heartbeat{}",
-            project.to_string_lossy().replace('/', "-")
-        ));
+        let flag = directory
+            .state_dir()
+            .join(format!("heartbeat{}", support::host::project_key(&project)));
         fs::create_dir_all(directory.state_dir()).expect("create shared state directory");
         fs::write(&flag, b"prior-on").expect("write prior ON flag");
         assert_allow(&run_hook(
@@ -287,6 +322,112 @@ fn scenario_08_derived_agent_and_structural_subagent_path_are_silent() {
         assert_eq!(output.stdout, [] as [u8; 0]);
     }
     assert!(!directory.state_dir().exists());
+}
+
+/// Any enclosing directory of that name marks a subagent transcript. Part of a
+/// name, or the name at an end of the path, marks none.
+/// ´test:integration:subagent-transcripts-of-either-separator-are-silent´
+#[cfg(windows)]
+#[test]
+fn subagent_transcripts_of_either_separator_are_silent() {
+    for (index, (transcript, silent)) in [
+        (r"C:\invented\session\subagents\agent.jsonl", true),
+        ("C:/invented/session/subagents/agent.jsonl", true),
+        (r"C:\invented/session\subagents/agent.jsonl", true),
+        (r"C:\invented\subagents\project\session.jsonl", true),
+        (r"C:\invented\session\subagents", false),
+        (r"subagents\session.jsonl", false),
+        (r"C:\invented\my-subagents\session.jsonl", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let directory = TestDir::new(&format!("subagent-separator-{index}"));
+        write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+        let mut payload = startup_payload(&directory, "startup");
+        payload["transcript_path"] = json!(transcript);
+
+        let output = run_hook(&directory, &payload);
+
+        assert_allow(&output);
+        assert_eq!(output.stdout.is_empty(), silent, "{transcript}");
+        assert_eq!(directory.state_dir().exists(), !silent, "{transcript}");
+    }
+}
+
+/// The prompt of a subagent leaves the pending change notice to its parent.
+/// ´test:integration:recorded-subagent-transcript-receives-no-change-notice´
+#[cfg(windows)]
+#[test]
+fn recorded_subagent_transcript_receives_no_change_notice() {
+    let directory = TestDir::new("subagent-recorded");
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    assert_allow(&run_hook(
+        &directory,
+        &startup_payload(&directory, "startup"),
+    ));
+    write_rulebook(&directory.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+    let state = "state/orchestrator-scope-canonical-session.json";
+    let before = directory.read(state);
+    directory.mkdir(r"session\subagents");
+    directory.write(r"session\subagents\agent.jsonl", b"{}\n");
+    directory.write(r"session\agent.jsonl", b"{}\n");
+    let recorded = |name: &str| {
+        let path = directory.path().join(name);
+        assert!(path.is_file());
+        path.into_os_string().into_string().expect("Unicode path")
+    };
+    let subagent = recorded(r"session\subagents\agent.jsonl");
+    let mut prompt = prompt_payload(&directory, "shared-prompt");
+
+    for transcript in [subagent.replace('\\', "/"), subagent] {
+        prompt["transcript_path"] = json!(transcript);
+        let output = run_hook(&directory, &prompt);
+        assert_allow(&output);
+        assert_eq!(output.stdout, [] as [u8; 0], "{transcript}");
+        assert_eq!(directory.read(state), before, "{transcript}");
+    }
+    prompt["transcript_path"] = json!(recorded(r"session\agent.jsonl"));
+    let parent = run_hook(&directory, &prompt);
+
+    assert_allow(&parent);
+    assert!(response_context(&parent).starts_with("ORCHESTRATION.md changed"));
+}
+
+/// ´test:integration:resume-finds-the-witness-below-the-profile-for-either-separator´
+#[cfg(windows)]
+#[test]
+fn resume_finds_the_witness_below_the_profile_for_either_separator() {
+    for (index, transcript) in ["~/transcript.jsonl", r"~\transcript.jsonl"]
+        .into_iter()
+        .enumerate()
+    {
+        let directory = TestDir::new(&format!("profile-transcript-{index}"));
+        write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+        assert_allow(&run_hook(
+            &directory,
+            &startup_payload(&directory, "startup"),
+        ));
+        let state = directory.state(SESSION);
+        let digest = state["hash"].as_str().expect("digest");
+        let path = directory.home().join("transcript.jsonl");
+        fs::write(
+            &path,
+            format!("ORCHESTRATION_SCOPE_MARKER v1 sha256={digest}"),
+        )
+        .expect("write marker transcript");
+        let mut resume = startup_payload(&directory, "resume");
+        resume["transcript_path"] = json!(transcript);
+
+        let present = run_hook(&directory, &resume);
+        fs::write(&path, "marker is absent").expect("replace transcript");
+        let absent = run_hook(&directory, &resume);
+
+        assert_allow(&present);
+        assert_eq!(present.stdout, [] as [u8; 0], "{transcript}");
+        assert_allow(&absent);
+        assert!(response_context(&absent).contains(OLD_RULEBOOK));
+    }
 }
 
 /// ´test:integration:scenario-09-project-and-global-toggle-status-control-injection´
@@ -353,6 +494,7 @@ fn scenario_10_oversized_and_missing_rulebooks_are_silent_and_logged() {
     let oversized_log = directory.read_string("state/orchestrator.log");
     assert!(oversized_log.contains("rulebook_oversized"));
     assert!(!oversized_log.contains(directory.rulebook().to_string_lossy().as_ref()));
+    assert!(!oversized_log.contains("ORCHESTRATION.md"));
 
     let missing_directory = TestDir::new("scenario-10-missing");
     let missing = run_hook(
@@ -389,6 +531,161 @@ fn scenario_11_repeated_prompt_identity_allows_only_one_change_emission() {
         directory.read("state/orchestration-snapshot-canonical-session-current.md"),
         NEW_RULEBOOK.as_bytes()
     );
+}
+
+/// Hold the state record as a scanner does: readable, not replaceable.
+#[cfg(windows)]
+fn hold_state(directory: &TestDir) -> fs::File {
+    hold(directory, "orchestrator-scope-canonical-session.json")
+}
+
+/// Hold one file of the state directory without shared deletion.
+#[cfg(windows)]
+fn hold(directory: &TestDir, name: &str) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(directory.state_dir().join(name))
+        .expect("handle without delete sharing")
+}
+
+/// A resume whose rulebook differs from the record cannot retire the recorded one while
+/// the previous snapshot is held. Nothing changes until the release.
+/// ´test:integration:held-previous-snapshot-stops-the-injection-of-a-changed-rulebook´
+#[cfg(windows)]
+#[test]
+fn held_previous_snapshot_stops_the_injection_of_a_changed_rulebook() {
+    const PREVIOUS: &str = "orchestration-snapshot-canonical-session-prev.md";
+    const CURRENT: &str = "state/orchestration-snapshot-canonical-session-current.md";
+    let directory = TestDir::new("held-previous");
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    assert_allow(&run_hook(
+        &directory,
+        &startup_payload(&directory, "startup"),
+    ));
+    let recorded = directory.state(SESSION);
+    fs::write(directory.state_dir().join(PREVIOUS), "older").expect("previous snapshot");
+    write_rulebook(&directory.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+    fs::write(directory.transcript(), "marker is absent").expect("write transcript");
+    let mut resume = startup_payload(&directory, "resume");
+    resume["transcript_path"] = json!(directory.transcript());
+
+    let held = hold(&directory, PREVIOUS);
+    let refused = run_hook(&directory, &resume);
+    assert_allow(&refused);
+    assert_eq!(refused.stdout, [] as [u8; 0]);
+    let log = directory.read_string("state/orchestrator.log");
+    assert_eq!(log.matches("\"error\":\"Io\"").count(), 1, "{log}");
+    assert_eq!(directory.state(SESSION), recorded);
+    assert_eq!(directory.read_string(CURRENT), OLD_RULEBOOK);
+    drop(held);
+
+    let released = run_hook(&directory, &resume);
+    assert_allow(&released);
+    assert!(response_context(&released).contains(NEW_RULEBOOK));
+    assert_eq!(
+        directory.read_string(format!("state/{PREVIOUS}")),
+        OLD_RULEBOOK
+    );
+    assert_eq!(directory.read_string(CURRENT), NEW_RULEBOOK);
+}
+
+/// The first notice after the release names a previous snapshot with the rulebook
+/// that the session last received, even when the rulebook changed again meanwhile.
+/// ´test:integration:held-state-record-keeps-the-earlier-rulebook-for-the-notice´
+#[cfg(windows)]
+#[test]
+fn held_state_record_keeps_the_earlier_rulebook_for_the_notice() {
+    for (index, last) in [NEW_RULEBOOK, "# Third edition\n"].into_iter().enumerate() {
+        let directory = TestDir::new(&format!("held-notice-{index}"));
+        write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+        assert_allow(&run_hook(
+            &directory,
+            &startup_payload(&directory, "startup"),
+        ));
+        let recorded = directory.state(SESSION);
+        write_rulebook(&directory.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+
+        let held = hold_state(&directory);
+        for prompt in ["held-1", "held-2"] {
+            let output = run_hook(&directory, &prompt_payload(&directory, prompt));
+            assert_allow(&output);
+            assert_eq!(output.stdout, [] as [u8; 0]);
+        }
+        assert_eq!(directory.state(SESSION), recorded);
+        let log = directory.read_string("state/orchestrator.log");
+        assert_eq!(log.matches("\"error\":\"Io\"").count(), 2, "{log}");
+        drop(held);
+
+        write_rulebook(&directory.rulebook(), last, THIRD_MTIME_NS);
+        let released = run_hook(&directory, &prompt_payload(&directory, "released"));
+
+        assert_allow(&released);
+        assert!(response_context(&released).starts_with(&format!(
+            "ORCHESTRATION.md changed (mtime {OLD_MTIME_NS} -> {THIRD_MTIME_NS})."
+        )));
+        let snapshot = |role: &str| {
+            directory.read_string(format!(
+                "state/orchestration-snapshot-canonical-session-{role}.md"
+            ))
+        };
+        assert_eq!(snapshot("prev"), OLD_RULEBOOK);
+        assert_eq!(snapshot("current"), last);
+
+        write_rulebook(&directory.rulebook(), "# Next edition\n", NEW_MTIME_NS);
+        let next = run_hook(&directory, &prompt_payload(&directory, "next"));
+        assert!(response_context(&next).starts_with("ORCHESTRATION.md changed"));
+        assert_eq!(snapshot("prev"), last);
+        assert_eq!(snapshot("current"), "# Next edition\n");
+    }
+}
+
+/// A resume writes the snapshot without a change notice; with or without the marker
+/// in the transcript a held record keeps the earlier rulebook for the next notice.
+/// ´test:integration:held-state-record-at-resume-keeps-the-earlier-rulebook´
+#[cfg(windows)]
+#[test]
+fn held_state_record_at_resume_keeps_the_earlier_rulebook() {
+    let other = TestDir::new("held-resume-digest");
+    write_rulebook(&other.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+    assert_allow(&run_hook(&other, &startup_payload(&other, "startup")));
+    let state = other.state(SESSION);
+    let digest = state["hash"].as_str().expect("digest");
+    for witnessed in [false, true] {
+        let directory = TestDir::new(&format!("held-resume-{witnessed}"));
+        write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+        assert_allow(&run_hook(
+            &directory,
+            &startup_payload(&directory, "startup"),
+        ));
+        write_rulebook(&directory.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+        let marker = if witnessed {
+            format!("ORCHESTRATION_SCOPE_MARKER v1 sha256={digest}")
+        } else {
+            "marker is absent".to_owned()
+        };
+        fs::write(directory.transcript(), marker).expect("write transcript");
+        let mut resume = startup_payload(&directory, "resume");
+        resume["transcript_path"] = json!(directory.transcript());
+
+        let held = hold_state(&directory);
+        let output = run_hook(&directory, &resume);
+        assert_allow(&output);
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        drop(held);
+        let released = run_hook(&directory, &prompt_payload(&directory, "released"));
+
+        assert_allow(&released);
+        assert!(response_context(&released).starts_with("ORCHESTRATION.md changed"));
+        assert_eq!(
+            directory.read_string("state/orchestration-snapshot-canonical-session-prev.md"),
+            OLD_RULEBOOK,
+            "marker in the transcript: {witnessed}"
+        );
+    }
 }
 
 /// ´test:integration:environment-override-values-are-the-only-paths-touched´

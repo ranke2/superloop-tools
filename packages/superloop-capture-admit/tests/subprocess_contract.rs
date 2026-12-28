@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs;

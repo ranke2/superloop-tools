@@ -6,20 +6,46 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, FileTimes, Metadata};
+#[cfg(windows)]
+use std::io::Read as _;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+#[cfg(windows)]
+use std::os::windows::{fs::OpenOptionsExt as _, io::AsHandle as _};
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access::{
+        AccessError, AccessPolicy, create_new_with, verify_exact, verify_only_trusted_can_replace,
+        verify_only_trusted_inherit,
+    },
+    dir::{Access, Dir, DirError, FileIdentity, Kind},
+    identity::{Principal, owner_and_host},
+    publish::{Existing, PublishError, repeat_while_busy, replace_read_only},
+    validate_component,
+};
 
 #[cfg(test)]
 mod tests;
 
 /// Command name used by the installer binary and its report contract.
 pub const COMMAND_NAME: &str = "superloop-install";
+
+/// How long a replacement waits for another program that holds the old file.
+///
+/// A scanner or a reader usually lets go within moments. The host itself can hold a new
+/// file for minutes; such a run fails, the old file stays complete, and a later run
+/// succeeds.
+#[cfg(windows)]
+pub(crate) const HELD_WAIT: Duration = Duration::from_secs(10);
 
 /// Stable refusal classes and their command exit statuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +66,8 @@ pub enum RefusalClass {
     Install,
     /// A completed replacement did not verify against the plan.
     Verification,
+    /// The host cannot give a property that the map or the state requires.
+    HostUnsupported,
 }
 
 impl RefusalClass {
@@ -47,6 +75,7 @@ impl RefusalClass {
     #[must_use]
     pub const fn exit_status(self) -> u8 {
         match self {
+            Self::HostUnsupported => 2,
             Self::Map => 3,
             Self::Source => 4,
             Self::Render => 5,
@@ -70,6 +99,7 @@ impl RefusalClass {
             Self::Backup => "backup",
             Self::Install => "install",
             Self::Verification => "verification",
+            Self::HostUnsupported => "host-unsupported",
         }
     }
 }
@@ -142,9 +172,35 @@ pub enum RefusalReason {
     RegistryRead,
     RegistryRootMissing,
     ProvenanceCollision,
+    HostStorage,
+    ModeNotRepresentable,
+    NameNotRepresentable,
+    ReadOnlyReplacement,
+    SharedRuleOpen,
 }
 
 impl RefusalReason {
+    /// Return what a refusal in the `host-unsupported` class requires of the host.
+    ///
+    /// A reason that has a requirement always carries that class.
+    #[must_use]
+    pub const fn host_requirement(self) -> Option<&'static str> {
+        match self {
+            Self::HostStorage => Some("a folder below the root of a local NTFS drive"),
+            Self::ModeNotRepresentable => {
+                Some("one of the modes 0400, 0444, 0500, 0555, 0600, 0644, 0700 and 0755")
+            }
+            Self::NameNotRepresentable => Some("names that the host stores as one component"),
+            Self::ReadOnlyReplacement => Some(
+                "a replacement that is read-only like the old file, or the read-only attribute of the target or its .pre-deploy backup cleared by hand",
+            ),
+            Self::SharedRuleOpen => Some(
+                "a folder that lets only the owner, SYSTEM and administrators change new files",
+            ),
+            _ => None,
+        }
+    }
+
     /// Return the stable report spelling of this reason.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -207,6 +263,11 @@ impl RefusalReason {
             Self::RegistryRead => "registry_read",
             Self::RegistryRootMissing => "registry_root_missing",
             Self::ProvenanceCollision => "provenance_collision",
+            Self::HostStorage => "host_storage",
+            Self::ModeNotRepresentable => "mode_not_representable",
+            Self::NameNotRepresentable => "name_not_representable",
+            Self::ReadOnlyReplacement => "read_only_replacement",
+            Self::SharedRuleOpen => "shared_rule_open",
         }
     }
 }
@@ -266,7 +327,11 @@ impl InstallError {
         last_completed: &str,
     ) -> Self {
         Self {
-            class,
+            class: if reason.host_requirement().is_some() {
+                RefusalClass::HostUnsupported
+            } else {
+                class
+            },
             reason,
             target_index,
             target_count,
@@ -397,11 +462,25 @@ pub struct BackupEvidence {
     pub disposition: BackupDisposition,
 }
 
+/// Device and inode, which name one file while it exists.
+#[cfg(unix)]
+type FileKey = (u64, u64);
+/// Volume serial number and 128-bit file number, read from an open handle.
+#[cfg(windows)]
+type FileKey = FileIdentity;
+
 /// Filesystem evidence retained for a target state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEvidence {
+    #[cfg(unix)]
     pub device: u64,
+    #[cfg(unix)]
     pub inode: u64,
+    #[cfg(windows)]
+    pub identity: FileIdentity,
+    /// On Windows 0600 for the exact owner-only rule, 0666 for a rule that lets
+    /// others than the owner, `SYSTEM` and administrators replace the file, and 0644
+    /// for the rest. A read-only file lacks the owner's write bit.
     pub mode: u32,
     pub mtime_seconds: i64,
     pub mtime_nanoseconds: i64,
@@ -534,7 +613,7 @@ struct PlannedTarget {
     backup: PathBuf,
     mode: u32,
     bytes: Vec<u8>,
-    source_identities: Vec<(u64, u64)>,
+    source_identities: Vec<FileKey>,
     destination_state: DestinationState,
     backup_state: Option<FileSnapshot>,
 }
@@ -550,13 +629,13 @@ struct Plan {
 #[derive(Debug)]
 struct LoadedBytes {
     bytes: Vec<u8>,
-    identity: (u64, u64),
+    identity: FileKey,
 }
 
 #[derive(Debug)]
 struct MaterializedTarget {
     bytes: Vec<u8>,
-    source_identities: Vec<(u64, u64)>,
+    source_identities: Vec<FileKey>,
     provenance: Option<Vec<u8>>,
     domain_mismatch: bool,
 }
@@ -587,6 +666,7 @@ fn validate_destdir(request: InstallRequest<'_>, map: &InstallMap) -> Result<(),
 
 // Compare the spelling used by the planner even when a component does not
 // exist yet. Also catch existing aliases of / before granting staging rights.
+#[cfg(unix)]
 fn live_destdir(stage: &Path) -> bool {
     if normalize_absolute(stage).is_some_and(|path| path == Path::new("/")) {
         return true;
@@ -594,6 +674,42 @@ fn live_destdir(stage: &Path) -> bool {
     match (fs::metadata(stage), fs::metadata("/")) {
         (Ok(candidate), Ok(root)) => candidate.dev() == root.dev() && candidate.ino() == root.ino(),
         _ => false,
+    }
+}
+
+// Staged names repeat below the directory without their drive, so below the root of
+// a volume they can name live paths. The host resolves links, junctions and
+// substituted drives of a directory that exists.
+#[cfg(windows)]
+fn live_destdir(stage: &Path) -> bool {
+    live_destdir_with(stage, |path| fs::canonicalize(path))
+}
+
+// Resolving a share asks its server, so its spelling alone decides here, and the
+// check of the drive form refuses every share that passes.
+#[cfg(windows)]
+fn live_destdir_with(stage: &Path, resolve: impl FnOnce(&Path) -> io::Result<PathBuf>) -> bool {
+    let is_root = |path: &Path| {
+        path.has_root()
+            && !path
+                .components()
+                .any(|component| matches!(component, Component::Normal(_)))
+    };
+    normalize_rooted(stage).is_some_and(|path| is_root(&path))
+        || (!is_share_form(stage) && resolve(stage).is_ok_and(|path| is_root(&path)))
+}
+
+/// Whether a path names a network share. The parser reads the device spelling and
+/// `UNC` in other letter case as plain device names.
+#[cfg(windows)]
+fn is_share_form(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        Prefix::Verbatim(name) | Prefix::DeviceNS(name) => name.eq_ignore_ascii_case("UNC"),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
     }
 }
 
@@ -808,9 +924,9 @@ fn available_roots(
         };
         if let Err(reason) = valid {
             if let Some(loop_name) = loop_name {
-                let missing = fs::symlink_metadata(&root)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                    && validate_root_prefix(&root).is_ok();
+                let missing = validate_root_prefix(&root).is_ok()
+                    && fs::symlink_metadata(&root)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
                 let row = RegistryRoot {
                     loop_name,
                     root,
@@ -873,9 +989,7 @@ fn resolve_roots(
             "map_parsed",
         )
     };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| refuse(RefusalReason::InvalidRoot))?;
+    let home = user_home().ok_or_else(|| refuse(RefusalReason::InvalidRoot))?;
     let mut roots = Vec::new();
     match (&map.root, &map.registry) {
         (Some(root), None) => {
@@ -933,15 +1047,35 @@ fn resolve_roots(
                 }
                 error
             };
-            let resolved = normalize_absolute(&root).ok_or_else(|| invalid(&root))?;
-            let staged = request.destdir.map_or_else(
-                || resolved.clone(),
-                |destdir| destdir.join(resolved.strip_prefix("/").unwrap_or(&resolved)),
-            );
-            let staged = normalize_absolute(&staged).ok_or_else(|| invalid(&staged))?;
+            let staged = match request.destdir {
+                None => normalize_absolute(&root).ok_or_else(|| invalid(&root))?,
+                // A staged root keeps only its named components: joining a root
+                // that still carries a drive would leave the staging directory.
+                Some(destdir) => {
+                    let resolved = normalize_rooted(&root).ok_or_else(|| invalid(&root))?;
+                    let below: PathBuf = resolved
+                        .components()
+                        .filter(|component| matches!(component, Component::Normal(_)))
+                        .collect();
+                    let staged = destdir.join(below);
+                    normalize_absolute(&staged).ok_or_else(|| invalid(&staged))?
+                }
+            };
             Ok((staged, name))
         })
         .collect()
+}
+
+/// The invoking user's `HOME`.
+#[cfg(unix)]
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The profile folder that Windows names; `HOME` has no meaning there.
+#[cfg(windows)]
+fn user_home() -> Option<PathBuf> {
+    std::env::home_dir()
 }
 
 const NAME_PLACEHOLDER: &str = concat!("{", "name}");
@@ -977,7 +1111,17 @@ fn validate_map_destinations(
                 "map_parsed",
             )
         })?;
-        if !destinations.insert(relative.clone()) {
+        if !names_are_representable(&relative) {
+            return Err(InstallError::preflight(
+                RefusalClass::Map,
+                RefusalReason::NameNotRepresentable,
+                Some(index),
+                target_count,
+                dry_run,
+                "map_parsed",
+            ));
+        }
+        if !destinations.insert(destination_key(&relative)) {
             return Err(InstallError::preflight(
                 RefusalClass::Map,
                 RefusalReason::DuplicateDestination,
@@ -994,13 +1138,13 @@ fn validate_map_destinations(
     for (offset, destination) in normalized.iter().enumerate() {
         let provenance =
             targets[offset].kind == "build" || targets[offset].provenance == Some(true);
-        reserved.insert(backup_relative(destination));
+        reserved.insert(destination_key(&backup_relative(destination)));
         if provenance {
             let sibling = provenance_relative(destination);
-            reserved.insert(sibling.clone());
-            reserved.insert(backup_relative(&sibling));
+            reserved.insert(destination_key(&sibling));
+            reserved.insert(destination_key(&backup_relative(&sibling)));
         }
-        if destinations.contains(&backup_relative(destination)) {
+        if destinations.contains(&destination_key(&backup_relative(destination))) {
             return Err(InstallError::preflight(
                 RefusalClass::Map,
                 RefusalReason::BackupDestinationCollision,
@@ -1012,7 +1156,7 @@ fn validate_map_destinations(
         }
     }
     for (offset, destination) in normalized.iter().enumerate() {
-        if reserved.contains(destination) {
+        if reserved.contains(&destination_key(destination)) {
             return Err(InstallError::preflight(
                 RefusalClass::Map,
                 RefusalReason::ProvenanceCollision,
@@ -1024,6 +1168,19 @@ fn validate_map_destinations(
         }
     }
     Ok(normalized)
+}
+
+/// Unix names differ as soon as their bytes differ.
+#[cfg(unix)]
+fn destination_key(relative: &Path) -> PathBuf {
+    relative.to_path_buf()
+}
+
+/// Windows finds a name in any letter case, so two spellings are one destination.
+/// The full Unicode mapping joins a few names more than the host does.
+#[cfg(windows)]
+fn destination_key(relative: &Path) -> PathBuf {
+    PathBuf::from(relative.to_string_lossy().to_uppercase())
 }
 
 fn provenance_relative(destination: &Path) -> PathBuf {
@@ -1053,6 +1210,16 @@ fn plan_target(
             "map_parsed",
         )
     })?;
+    if !mode_is_representable(mode) {
+        return Err(InstallError::preflight(
+            RefusalClass::Map,
+            RefusalReason::ModeNotRepresentable,
+            Some(index),
+            target_count,
+            request.dry_run,
+            "map_parsed",
+        ));
+    }
     let materialized = materialize_target(request, target, index, target_count, identity)?;
     let mut planned = vec![plan_file(
         request,
@@ -1090,7 +1257,7 @@ fn plan_file(
     destination_relative: PathBuf,
     mode: u32,
     bytes: Vec<u8>,
-    source_identities: Vec<(u64, u64)>,
+    source_identities: Vec<FileKey>,
     index: usize,
     target_count: usize,
     domain_mismatch: bool,
@@ -1137,8 +1304,15 @@ fn plan_file(
         })?;
     }
 
-    let backup_state =
-        planned_backup_state(&backup, &destination_state, &bytes).map_err(|reason| {
+    let backup_state = planned_backup_state(&backup, &destination_state, &bytes, mode)
+        .and_then(|backup_state| {
+            let unchanged = matches!(&destination_state, DestinationState::Existing(existing) if existing.bytes == bytes);
+            if !unchanged && folder_opens_new_file(&destination, mode) {
+                return Err(RefusalReason::SharedRuleOpen);
+            }
+            Ok(backup_state)
+        })
+        .map_err(|reason| {
             InstallError::preflight(
                 RefusalClass::Destination,
                 reason,
@@ -1166,7 +1340,7 @@ fn plan_file(
 
 fn validate_existing_target(
     existing: &FileSnapshot,
-    source_identities: &[(u64, u64)],
+    source_identities: &[FileKey],
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), RefusalReason> {
@@ -1176,7 +1350,7 @@ fn validate_existing_target(
     {
         return Err(RefusalReason::SourceTargetAlias);
     }
-    if existing.bytes == bytes && existing.evidence.mode != mode {
+    if existing.bytes == bytes && !same_mode(existing.evidence.mode, mode) {
         return Err(RefusalReason::EqualModeMismatch);
     }
     Ok(())
@@ -1186,10 +1360,21 @@ fn planned_backup_state(
     backup: &Path,
     destination: &DestinationState,
     installed_bytes: &[u8],
+    installed_mode: u32,
 ) -> Result<Option<FileSnapshot>, RefusalReason> {
     match destination {
         DestinationState::Existing(existing) if existing.bytes != installed_bytes => {
-            inspect_backup(backup)
+            let backup = inspect_backup(backup)?;
+            let new_backup_mode = backup_mode(existing.evidence.mode);
+            if is_replaceable(existing, installed_mode)
+                && backup
+                    .as_ref()
+                    .is_none_or(|old| is_replaceable(old, new_backup_mode))
+            {
+                Ok(backup)
+            } else {
+                Err(RefusalReason::ReadOnlyReplacement)
+            }
         }
         DestinationState::Missing | DestinationState::Existing(_) => Ok(None),
     }
@@ -1767,6 +1952,9 @@ fn load_repository_file(
 ) -> Result<LoadedBytes, (RefusalClass, RefusalReason)> {
     let normalized = normalize_relative(relative)
         .ok_or((RefusalClass::Map, RefusalReason::InvalidRelativePath))?;
+    if !names_are_representable(&normalized) {
+        return Err((RefusalClass::Map, RefusalReason::NameNotRepresentable));
+    }
     let path = repository_root.join(&normalized);
     validate_source_components(repository_root, &normalized)?;
     let before = capture_file(&path, FileRole::Source)?;
@@ -2140,20 +2328,24 @@ fn install_new(root: &Path, target: &PlannedTarget) -> Result<TargetReport, Step
         target.mode,
         None,
     )
-    .map_err(|_error| StepFailure {
-        class: RefusalClass::Install,
-        reason: RefusalReason::TargetWrite,
-        touched: false,
-        last_completed: "parent_created".to_owned(),
+    .map_err(|error| {
+        let (class, reason) = write_refusal(&error);
+        StepFailure {
+            class,
+            reason,
+            touched: false,
+            last_completed: "parent_created".to_owned(),
+        }
     })?;
-    temporary
-        .persist(&target.destination)
-        .map_err(|_error| StepFailure {
-            class: RefusalClass::Install,
-            reason: RefusalReason::TargetWrite,
+    publish(temporary, &target.destination, None).map_err(|error| {
+        let (class, reason) = write_refusal(&error);
+        StepFailure {
+            class,
+            reason,
             touched: false,
             last_completed: "target_staged".to_owned(),
-        })?;
+        }
+    })?;
     let after = verify_installed(target, None).map_err(|reason| StepFailure {
         class: RefusalClass::Verification,
         reason,
@@ -2183,7 +2375,7 @@ fn install_changed(
         target.backup.parent().unwrap_or_else(|| Path::new(".")),
         ".superloop-install-backup-",
         &existing.bytes,
-        existing.evidence.mode,
+        backup_mode(existing.evidence.mode),
         None,
     )
     .map_err(|_error| StepFailure {
@@ -2192,14 +2384,23 @@ fn install_changed(
         touched: false,
         last_completed: "preflight".to_owned(),
     })?;
-    backup_temporary
-        .persist(&target.backup)
-        .map_err(|_error| StepFailure {
-            class: RefusalClass::Backup,
-            reason: RefusalReason::BackupWrite,
+    publish(
+        backup_temporary,
+        &target.backup,
+        target.backup_state.as_ref(),
+    )
+    .map_err(|error| {
+        let (class, reason) = match write_refusal(&error) {
+            (RefusalClass::Install, _) => (RefusalClass::Backup, RefusalReason::BackupWrite),
+            refusal => refusal,
+        };
+        StepFailure {
+            class,
+            reason,
             touched: false,
             last_completed: "backup_staged".to_owned(),
-        })?;
+        }
+    })?;
     verify_backup(&target.backup, &existing.bytes).map_err(|reason| StepFailure {
         class: RefusalClass::Backup,
         reason,
@@ -2221,20 +2422,24 @@ fn install_changed(
         target.mode,
         Some(existing.modified),
     )
-    .map_err(|_error| StepFailure {
-        class: RefusalClass::Install,
-        reason: RefusalReason::TargetWrite,
-        touched: true,
-        last_completed: format!("backup_{}_verified", target.index),
+    .map_err(|error| {
+        let (class, reason) = write_refusal(&error);
+        StepFailure {
+            class,
+            reason,
+            touched: true,
+            last_completed: format!("backup_{}_verified", target.index),
+        }
     })?;
-    temporary
-        .persist(&target.destination)
-        .map_err(|_error| StepFailure {
-            class: RefusalClass::Install,
-            reason: RefusalReason::TargetWrite,
+    publish(temporary, &target.destination, Some(existing)).map_err(|error| {
+        let (class, reason) = write_refusal(&error);
+        StepFailure {
+            class,
+            reason,
             touched: true,
             last_completed: format!("target_{}_staged", target.index),
-        })?;
+        }
+    })?;
     let after = verify_installed(target, Some(existing)).map_err(|reason| StepFailure {
         class: RefusalClass::Verification,
         reason,
@@ -2257,6 +2462,240 @@ fn install_changed(
     })
 }
 
+/// A target that cannot be staged or renamed is a failed write.
+#[cfg(unix)]
+const fn write_refusal(_error: &io::Error) -> (RefusalClass, RefusalReason) {
+    (RefusalClass::Install, RefusalReason::TargetWrite)
+}
+
+/// Tell a folder that opens new files to others, and an old file that changed before its
+/// replacement, from a failed write.
+#[cfg(windows)]
+fn write_refusal(error: &io::Error) -> (RefusalClass, RefusalReason) {
+    let cause = error.get_ref();
+    if matches!(
+        cause.and_then(|cause| cause.downcast_ref()),
+        Some(AccessError::UntrustedReplacer { .. })
+    ) {
+        return (RefusalClass::HostUnsupported, RefusalReason::SharedRuleOpen);
+    }
+    if matches!(
+        cause.and_then(|cause| cause.downcast_ref()),
+        Some(PublishError::Changed)
+    ) {
+        return (RefusalClass::ConcurrentChange, RefusalReason::StateChanged);
+    }
+    (RefusalClass::Install, RefusalReason::TargetWrite)
+}
+
+/// The mode of a new file never depends on the rule of its folder.
+#[cfg(unix)]
+const fn folder_opens_new_file(_destination: &Path, _mode: u32) -> bool {
+    false
+}
+
+/// Whether the folder of a destination is certain to pass a rule on that lets others
+/// replace a new file of this mode. A missing folder will take its rule from the nearest
+/// existing one.
+///
+/// Nothing is created for the answer. [`create_staged`] judges the finished file, so a
+/// case that stays open here is refused there.
+#[cfg(windows)]
+fn folder_opens_new_file(destination: &Path, mode: u32) -> bool {
+    // shortcut: these findings do not settle the rule of a file that the caller creates,
+    // and only their text tells them apart; replace it when the platform layer names them.
+    const UNSETTLED: [&str; 4] = ["owned by ", "no list", "creator owner ", "creator group "];
+
+    if is_private(mode) {
+        return false;
+    }
+    let held = destination
+        .ancestors()
+        .skip(1)
+        .map(|folder| Dir::open_root_with(folder, Access::Traverse))
+        .find(|held| !matches!(held, Err(DirError::NotFound)));
+    let (Some(Ok(folder)), Ok(trusted)) = (held, owner_and_host()) else {
+        return false;
+    };
+    matches!(
+        verify_only_trusted_inherit(folder.as_handle(), Kind::File, &trusted),
+        Err(AccessError::UntrustedReplacer { found })
+            if !UNSETTLED.iter().any(|start| found.starts_with(start))
+    )
+}
+
+/// Rename a staged file over its destination.
+#[cfg(unix)]
+fn publish(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+    _outgoing: Option<&FileSnapshot>,
+) -> io::Result<()> {
+    temporary.persist(destination)?;
+    Ok(())
+}
+
+/// Rename a staged file over its destination below the held parent folder.
+///
+/// The file keeps its access rule and its read-only attribute. A read-only destination is
+/// replaced by a read-only file only, and its attribute is never taken off. A destination
+/// that a running program or another holder keeps in use through [`HELD_WAIT`] stays as it
+/// is. No lock covers that wait, so each attempt holds the destination against writing and
+/// compares it with `outgoing`: what somebody else wrote meanwhile is in no backup. The
+/// staged bytes were flushed before, and nothing is claimed about the renamed entry.
+#[cfg(windows)]
+fn publish(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+    outgoing: Option<&FileSnapshot>,
+) -> io::Result<()> {
+    let (dir, target) = hold_parent(destination, Access::Write).map_err(io::Error::other)?;
+    let read_only = temporary.as_file().metadata()?.permissions().readonly();
+    let (file, mut staged) = temporary.into_parts();
+    drop(file);
+    let name = staged.file_name().unwrap_or_default();
+    repeat_while_busy(HELD_WAIT, || {
+        let _unwritten = hold_outgoing(&dir, target, outgoing)?;
+        if read_only {
+            return replace_read_only(&dir, name, target.as_os_str());
+        }
+        superloop_cli_common::platform::publish::publish(
+            &dir,
+            name,
+            target.as_os_str(),
+            Existing::Replace,
+            false,
+        )
+        .map(drop)
+    })
+    .map_err(io::Error::other)?;
+    staged.disable_cleanup(true);
+    Ok(())
+}
+
+/// Hold the captured file against writing, or find its name still free.
+///
+/// The handle shares deletion, so it does not stand in the way of the replacement, and
+/// `hold_file` of the platform layer would. A program that has the file open for writing
+/// counts as a holder. The comparison covers the identity, so it also finds a link.
+#[cfg(windows)]
+fn hold_outgoing(
+    dir: &Dir,
+    name: &Path,
+    outgoing: Option<&FileSnapshot>,
+) -> Result<Option<fs::File>, PublishError> {
+    const SHARE_READ_AND_DELETE: u32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_AND_DELETE)
+        .open(dir.current_path()?.join(name));
+    match (opened, outgoing) {
+        (Ok(file), Some(outgoing))
+            if evidence(&file).is_ok_and(|found| found == outgoing.evidence) =>
+        {
+            Ok(Some(file))
+        }
+        (Err(error), None) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        (Err(error), Some(_)) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+            Err(PublishError::Busy { attempts: 1 })
+        }
+        _ => Err(PublishError::Changed),
+    }
+}
+
+/// Create an owner-private sibling; [`apply_mode`] gives it the final mode.
+#[cfg(unix)]
+fn create_staged(
+    directory: &Path,
+    prefix: &str,
+    _mode: u32,
+) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(directory)
+}
+
+/// Create a sibling that carries its final access rule from its first moment.
+///
+/// A mode without group and other rights is the owner-only rule. Every other
+/// representable mode takes the rule that the folder passes on, and is refused
+/// before any byte is written when that rule lets others replace the file.
+///
+/// `create_new_inheriting` of the platform layer does not serve here: it refuses a folder
+/// that passes nothing on, such as one with the exact owner-only rule. The rule of the
+/// new file itself is judged instead, wherever it came from.
+#[cfg(windows)]
+fn create_staged(directory: &Path, prefix: &str, mode: u32) -> io::Result<tempfile::NamedTempFile> {
+    let dir = Dir::open_root_with(directory, Access::Write).map_err(io::Error::other)?;
+    let private = is_private(mode)
+        .then(Principal::current)
+        .transpose()
+        .map_err(io::Error::other)?
+        .map(AccessPolicy::owner_only);
+    let temporary = tempfile::Builder::new()
+        .prefix(prefix)
+        .make_in(directory, |path| {
+            let Some(policy) = &private else {
+                return fs::File::create_new(path);
+            };
+            create_new_with(&dir, path.file_name().unwrap_or_default(), policy).map_err(|error| {
+                match error {
+                    AccessError::Dir(DirError::AlreadyExists) => {
+                        io::ErrorKind::AlreadyExists.into()
+                    }
+                    other => io::Error::other(other),
+                }
+            })
+        })?;
+    if private.is_none() {
+        verify_shared_rule(temporary.as_file()).map_err(io::Error::other)?;
+    }
+    Ok(temporary)
+}
+
+/// Whether a mode stands for the owner-only rule and not for the rule of the folder.
+#[cfg(windows)]
+const fn is_private(mode: u32) -> bool {
+    mode & 0o044 == 0
+}
+
+/// Check that a file whose rule comes from its folder is safe from other accounts:
+/// only the owner, `SYSTEM` and administrators can replace it.
+#[cfg(windows)]
+fn verify_shared_rule(file: &fs::File) -> Result<(), AccessError> {
+    verify_only_trusted_can_replace(file.as_handle(), &owner_and_host()?)
+}
+
+/// A backup carries the outgoing file's mode.
+#[cfg(unix)]
+const fn backup_mode(outgoing: u32) -> u32 {
+    outgoing
+}
+
+/// A backup is private to its owner. The evidence tells the owner-only rule from
+/// all others but does not name the others, so the folder's rule could open bytes
+/// that the outgoing file protected.
+#[cfg(windows)]
+const fn backup_mode(outgoing: u32) -> u32 {
+    outgoing & 0o600
+}
+
+/// The folder alone decides whether a rename may replace a file.
+#[cfg(unix)]
+const fn is_replaceable(_existing: &FileSnapshot, _new_mode: u32) -> bool {
+    true
+}
+
+/// Windows replaces a read-only file in one step by a file that is read-only too.
+/// Clearing the attribute first would leave the old file writable if the run ended
+/// between both steps, so a writable replacement is refused.
+#[cfg(windows)]
+const fn is_replaceable(existing: &FileSnapshot, new_mode: u32) -> bool {
+    existing.evidence.mode & 0o200 != 0 || new_mode & 0o200 == 0
+}
+
 fn stage_file(
     directory: &Path,
     prefix: &str,
@@ -2264,15 +2703,11 @@ fn stage_file(
     mode: u32,
     outgoing_modified: Option<SystemTime>,
 ) -> io::Result<tempfile::NamedTempFile> {
-    let mut temporary = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempfile_in(directory)?;
+    let mut temporary = create_staged(directory, prefix, mode)?;
     temporary.write_all(bytes)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    apply_mode(temporary.as_file(), mode)?;
     if let Some(outgoing) = outgoing_modified
         && temporary.as_file().metadata()?.modified()? == outgoing
     {
@@ -2295,7 +2730,7 @@ fn verify_installed(
 ) -> Result<FileEvidence, RefusalReason> {
     let installed = capture_file(&target.destination, FileRole::Destination)
         .map_err(|_failure| RefusalReason::TargetVerify)?;
-    if installed.bytes != target.bytes || installed.evidence.mode != target.mode {
+    if installed.bytes != target.bytes || !same_mode(installed.evidence.mode, target.mode) {
         return Err(RefusalReason::TargetVerify);
     }
     if target
@@ -2423,7 +2858,7 @@ fn create_destination_parents(root: &Path, destination: &Path) -> Result<(), Ref
         };
         current.push(part);
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if is_link(&metadata) => {
                 return Err(RefusalReason::ParentCreate);
             }
             Ok(metadata) if metadata.is_dir() => {}
@@ -2432,7 +2867,7 @@ fn create_destination_parents(root: &Path, destination: &Path) -> Result<(), Ref
                 fs::create_dir(&current).map_err(|_error| RefusalReason::ParentCreate)?;
                 let metadata =
                     fs::symlink_metadata(&current).map_err(|_error| RefusalReason::ParentCreate)?;
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if is_link(&metadata) || !metadata.is_dir() {
                     return Err(RefusalReason::ParentCreate);
                 }
             }
@@ -2442,9 +2877,24 @@ fn create_destination_parents(root: &Path, destination: &Path) -> Result<(), Ref
     Ok(())
 }
 
+/// Whether the name itself is a symbolic link.
+#[cfg(unix)]
+fn is_link(metadata: &Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether the name itself is a symbolic link, a junction or another reparse point.
+#[cfg(windows)]
+fn is_link(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & REPARSE_POINT != 0
+}
+
 fn inspect_destination(path: &Path) -> Result<DestinationState, (RefusalClass, RefusalReason)> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if is_link(&metadata) => {
             Err((RefusalClass::Destination, RefusalReason::DestinationSymlink))
         }
         Ok(metadata) if !metadata.is_file() => Err((
@@ -2459,7 +2909,7 @@ fn inspect_destination(path: &Path) -> Result<DestinationState, (RefusalClass, R
 
 fn inspect_backup(path: &Path) -> Result<Option<FileSnapshot>, RefusalReason> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if is_link(&metadata) || !metadata.is_file() => {
             Err(RefusalReason::BackupDestinationType)
         }
         Ok(_metadata) => capture_file(path, FileRole::Backup)
@@ -2477,30 +2927,51 @@ enum FileRole {
     Backup,
 }
 
+impl FileRole {
+    /// The class, and the reasons for a missing file, a wrong type and a failed read.
+    const fn refusals(self) -> (RefusalClass, RefusalReason, RefusalReason, RefusalReason) {
+        match self {
+            Self::Source => (
+                RefusalClass::Source,
+                RefusalReason::SourceMissing,
+                RefusalReason::SourceNotRegular,
+                RefusalReason::SourceRead,
+            ),
+            Self::Destination => (
+                RefusalClass::Destination,
+                RefusalReason::DestinationRead,
+                RefusalReason::DestinationNotRegular,
+                RefusalReason::DestinationRead,
+            ),
+            Self::Backup => (
+                RefusalClass::Backup,
+                RefusalReason::BackupVerify,
+                RefusalReason::BackupVerify,
+                RefusalReason::BackupVerify,
+            ),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl FileRole {
+    /// The reason for a link at any component, also above the root that was named.
+    const fn link_refusal(self) -> RefusalReason {
+        match self {
+            Self::Source => RefusalReason::SourceSymlink,
+            Self::Destination => RefusalReason::DestinationSymlink,
+            Self::Backup => RefusalReason::BackupVerify,
+        }
+    }
+}
+
+/// Read a file between two equal observations of its name.
+#[cfg(unix)]
 fn capture_file(
     path: &Path,
     role: FileRole,
 ) -> Result<FileSnapshot, (RefusalClass, RefusalReason)> {
-    let (class, missing, wrong_type, read_failure) = match role {
-        FileRole::Source => (
-            RefusalClass::Source,
-            RefusalReason::SourceMissing,
-            RefusalReason::SourceNotRegular,
-            RefusalReason::SourceRead,
-        ),
-        FileRole::Destination => (
-            RefusalClass::Destination,
-            RefusalReason::DestinationRead,
-            RefusalReason::DestinationNotRegular,
-            RefusalReason::DestinationRead,
-        ),
-        FileRole::Backup => (
-            RefusalClass::Backup,
-            RefusalReason::BackupVerify,
-            RefusalReason::BackupVerify,
-            RefusalReason::BackupVerify,
-        ),
-    };
+    let (class, missing, wrong_type, read_failure) = role.refusals();
     let before = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             (class, missing)
@@ -2529,6 +3000,104 @@ fn capture_file(
     })
 }
 
+/// Read a file through one handle that no component's link redirected.
+///
+/// Bytes, stamp, identity and rule come from the same object, compared before and
+/// after the read. The name is then opened again below the held folder and must
+/// still lead to that object.
+#[cfg(windows)]
+fn capture_file(
+    path: &Path,
+    role: FileRole,
+) -> Result<FileSnapshot, (RefusalClass, RefusalReason)> {
+    let (class, missing, wrong_type, read_failure) = role.refusals();
+    let refuse = |error: DirError| match error {
+        DirError::NotFound => (class, missing),
+        DirError::LinkRefused(_) => (class, role.link_refusal()),
+        DirError::KindMismatch => (class, wrong_type),
+        DirError::StorageUnsupported(_) | DirError::PathForm => (class, RefusalReason::HostStorage),
+        _ => (class, read_failure),
+    };
+    let unread = |_error: io::Error| (class, read_failure);
+    let changed = (RefusalClass::ConcurrentChange, RefusalReason::StateChanged);
+
+    let (dir, name) = hold_parent(path, Access::Traverse).map_err(refuse)?;
+    let mut file = dir.open_file(name, Access::Read).map_err(refuse)?;
+    let before = evidence(&file).map_err(unread)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(unread)?;
+    let after = evidence(&file).map_err(unread)?;
+    let named = dir
+        .open_file(name, Access::Traverse)
+        .map_err(|_error| changed)?;
+    if before != after || evidence(&named).map_err(unread)? != after {
+        return Err(changed);
+    }
+    let modified = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_err(unread)?;
+    Ok(FileSnapshot {
+        bytes,
+        evidence: after,
+        modified,
+    })
+}
+
+/// Hold the folder of a file, opened without following links, and name the file.
+#[cfg(windows)]
+fn hold_parent(path: &Path, access: Access) -> Result<(Dir, &Path), DirError> {
+    let parent = path.parent().ok_or(DirError::PathForm)?;
+    let name = path.file_name().ok_or(DirError::PathForm)?;
+    Ok((Dir::open_root_with(parent, access)?, Path::new(name)))
+}
+
+#[cfg(unix)]
+fn apply_mode(file: &fs::File, mode: u32) -> io::Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+/// Set the read-only attribute for a mode without owner write. The access rule
+/// stands since the creation, and a new file is writable.
+#[cfg(windows)]
+fn apply_mode(file: &fs::File, mode: u32) -> io::Result<()> {
+    if mode & 0o200 != 0 {
+        return Ok(());
+    }
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)
+}
+
+/// Unix stores every bit of a parsed mode.
+#[cfg(unix)]
+const fn mode_is_representable(_mode: u32) -> bool {
+    true
+}
+
+/// Windows has an owner-only rule and a read-only attribute, no group class, no
+/// execute bit and no special bits. A mode beyond these pairs would be claimed
+/// without being set.
+#[cfg(windows)]
+const fn mode_is_representable(mode: u32) -> bool {
+    matches!(
+        mode,
+        0o400 | 0o444 | 0o500 | 0o555 | 0o600 | 0o644 | 0o700 | 0o755
+    )
+}
+
+#[cfg(unix)]
+const fn same_mode(observed: u32, requested: u32) -> bool {
+    observed == requested
+}
+
+/// Compare what Windows records of a representable mode; execute bits are not kept.
+#[cfg(windows)]
+const fn same_mode(observed: u32, requested: u32) -> bool {
+    observed == requested & 0o666
+}
+
+#[cfg(unix)]
 fn evidence(metadata: &Metadata) -> FileEvidence {
     FileEvidence {
         device: metadata.dev(),
@@ -2539,8 +3108,59 @@ fn evidence(metadata: &Metadata) -> FileEvidence {
     }
 }
 
-const fn evidence_identity(evidence: &FileEvidence) -> (u64, u64) {
+/// Read the evidence from the open file. The private modes need the exact
+/// owner-only rule. Every other rule reads as the shared one, with write bits for
+/// others when they can replace the file; no requested mode equals that.
+#[cfg(windows)]
+fn evidence(file: &fs::File) -> io::Result<FileEvidence> {
+    let metadata = file.metadata()?;
+    let modified = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let owner_only = AccessPolicy::owner_only(Principal::current().map_err(io::Error::other)?);
+    let mode = match verify_exact(file.as_handle(), &owner_only) {
+        Ok(()) => 0o600,
+        Err(AccessError::Mismatch { .. }) => match verify_shared_rule(file) {
+            Ok(()) => 0o644,
+            Err(AccessError::UntrustedReplacer { .. }) => 0o666,
+            Err(error) => return Err(io::Error::other(error)),
+        },
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    Ok(FileEvidence {
+        identity: superloop_cli_common::platform::dir::identity(file.as_handle())
+            .map_err(io::Error::other)?,
+        mode: if metadata.permissions().readonly() {
+            mode & !0o200
+        } else {
+            mode
+        },
+        mtime_seconds: i64::try_from(modified.as_secs()).map_err(io::Error::other)?,
+        mtime_nanoseconds: i64::from(modified.subsec_nanos()),
+    })
+}
+
+#[cfg(unix)]
+const fn evidence_identity(evidence: &FileEvidence) -> FileKey {
     (evidence.device, evidence.inode)
+}
+
+#[cfg(windows)]
+const fn evidence_identity(evidence: &FileEvidence) -> FileKey {
+    evidence.identity
+}
+
+/// The report's spelling of an identity: device and inode.
+#[cfg(unix)]
+fn identity_text(evidence: &FileEvidence) -> String {
+    format!("{}:{}", evidence.device, evidence.inode)
+}
+
+/// The report's spelling of an identity: volume and file number in hexadecimal.
+#[cfg(windows)]
+fn identity_text(evidence: &FileEvidence) -> String {
+    evidence.identity.to_string()
 }
 
 fn validate_root(root: &Path) -> Result<(), RefusalReason> {
@@ -2559,6 +3179,8 @@ fn check_root(root: &Path, allow_missing: bool) -> Result<(), RefusalReason> {
     if !root.is_absolute() {
         return Err(RefusalReason::InvalidRoot);
     }
+    #[cfg(windows)]
+    check_drive_form(root)?;
     let mut current = PathBuf::new();
     let mut missing = false;
     for component in root.components() {
@@ -2570,7 +3192,7 @@ fn check_root(root: &Path, allow_missing: bool) -> Result<(), RefusalReason> {
                     continue;
                 }
                 match fs::symlink_metadata(&current) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                    Ok(metadata) if is_link(&metadata) => {
                         return Err(RefusalReason::RootSymlink);
                     }
                     Ok(metadata) if !metadata.is_dir() => {
@@ -2588,6 +3210,50 @@ fn check_root(root: &Path, allow_missing: bool) -> Result<(), RefusalReason> {
             }
         }
     }
+    #[cfg(windows)]
+    check_root_storage(root)?;
+    Ok(())
+}
+
+/// Check that a path starts at a drive letter. The form alone decides, so a share
+/// is refused before its server is asked.
+#[cfg(windows)]
+fn check_drive_form(path: &Path) -> Result<(), RefusalReason> {
+    match path.components().next() {
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            Ok(())
+        }
+        _ => Err(RefusalReason::HostStorage),
+    }
+}
+
+/// Check the volume and the link-free descent of a root by holding its nearest
+/// existing folder. A plan for a missing root therefore names an unfit volume too.
+#[cfg(windows)]
+fn check_root_storage(root: &Path) -> Result<(), RefusalReason> {
+    const ACCESS_DENIED: u32 = 5;
+
+    for folder in root.ancestors() {
+        return match Dir::open_root_with(folder, Access::Traverse) {
+            Err(DirError::NotFound) => continue,
+            // The descent from the missing root already checked this drive.
+            Err(DirError::PathForm) if folder != root => Ok(()),
+            Ok(_held) => Ok(()),
+            Err(DirError::StorageUnsupported(_) | DirError::PathForm) => {
+                Err(RefusalReason::HostStorage)
+            }
+            Err(DirError::LinkRefused(_)) => Err(RefusalReason::RootSymlink),
+            Err(DirError::KindMismatch) => Err(RefusalReason::RootNotDirectory),
+            Err(DirError::NameRefused(_)) => Err(RefusalReason::InvalidRoot),
+            Err(DirError::Busy) => Err(RefusalReason::RootInaccessible),
+            Err(DirError::System(error)) if error.code() == Some(ACCESS_DENIED) => {
+                Err(RefusalReason::RootInaccessible)
+            }
+            Err(_error) => Err(RefusalReason::RootMetadata),
+        };
+    }
     Ok(())
 }
 
@@ -2595,8 +3261,10 @@ fn validate_repository_root(root: &Path) -> Result<(), RefusalReason> {
     if !root.is_absolute() {
         return Err(RefusalReason::InvalidRoot);
     }
+    #[cfg(windows)]
+    check_drive_form(root)?;
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(RefusalReason::SourceSymlink),
+        Ok(metadata) if is_link(&metadata) => Err(RefusalReason::SourceSymlink),
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_metadata) => Err(RefusalReason::SourceNotRegular),
         Err(_error) => Err(RefusalReason::SourceMissing),
@@ -2621,7 +3289,7 @@ fn validate_source_components(
                 (RefusalClass::Source, RefusalReason::SourceRead)
             }
         })?;
-        if metadata.file_type().is_symlink() {
+        if is_link(&metadata) {
             return Err((RefusalClass::Source, RefusalReason::SourceSymlink));
         }
         if offset + 1 < count && !metadata.is_dir() {
@@ -2650,7 +3318,7 @@ fn validate_destination_parent(root: &Path, relative: &Path) -> Result<(), Refus
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if is_link(&metadata) => {
                 return Err(RefusalReason::DestinationSymlink);
             }
             Ok(metadata) if !metadata.is_dir() => {
@@ -2688,6 +3356,15 @@ fn normalize_absolute(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
+    normalize_rooted(path)
+}
+
+/// Normalize a path that starts at a filesystem root; on Windows that root may
+/// name no drive, which only a staging directory can place.
+fn normalize_rooted(path: &Path) -> Option<PathBuf> {
+    if !path.has_root() {
+        return None;
+    }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -2700,7 +3377,23 @@ fn normalize_absolute(path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    Some(normalized)
+    names_are_representable(&normalized).then_some(normalized)
+}
+
+/// Unix stores every component that a path parses into.
+#[cfg(unix)]
+const fn names_are_representable(_path: &Path) -> bool {
+    true
+}
+
+/// Windows redirects some names: a colon opens a stream, a device name a device,
+/// and a final dot or space is dropped.
+#[cfg(windows)]
+fn names_are_representable(path: &Path) -> bool {
+    path.components().all(|component| match component {
+        Component::Normal(name) => validate_component(name).is_ok(),
+        _ => true,
+    })
 }
 
 fn parse_mode(mode: &str) -> Option<u32> {
@@ -2767,6 +3460,13 @@ fn write_refusal_report<W: io::Write>(
     wall: Duration,
     output: &mut W,
 ) -> io::Result<()> {
+    if let Some(requirement) = error.reason.host_requirement() {
+        writeln!(
+            output,
+            "{COMMAND_NAME}: {}: install requires {requirement}",
+            error.class
+        )?;
+    }
     write_registry_roots(&error.registry.skipped_roots, "skipped", output)?;
     write_registry_roots(&error.registry.unavailable_roots, "refused", output)?;
     for report in &error.completed {
@@ -2926,15 +3626,20 @@ fn write_target_report<W: io::Write>(
     if let Some(before) = &target.before {
         write!(
             output,
-            " before_identity={}:{} before_mtime={}.{:09}",
-            before.device, before.inode, before.mtime_seconds, before.mtime_nanoseconds,
+            " before_identity={} before_mtime={}.{:09}",
+            identity_text(before),
+            before.mtime_seconds,
+            before.mtime_nanoseconds,
         )?;
     }
     if let Some(after) = &target.after {
         write!(
             output,
-            " after_identity={}:{} after_mtime={}.{:09} mode={:04o}",
-            after.device, after.inode, after.mtime_seconds, after.mtime_nanoseconds, after.mode,
+            " after_identity={} after_mtime={}.{:09} mode={:04o}",
+            identity_text(after),
+            after.mtime_seconds,
+            after.mtime_nanoseconds,
+            after.mode,
         )?;
     }
     writeln!(output)

@@ -2,6 +2,7 @@ mod support;
 
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 use serde_json::{Value, json};
@@ -111,6 +112,61 @@ fn cap_with_unread_letters_composes_both_notices() {
     assert!(message.contains("No wakeup was confirmed"));
     assert!(message.contains("You've got mail."));
     assert!(!directory.state_path("guard-count-capped").exists());
+}
+
+/// Windows twin of the composed-verdict table in `letters_contract.rs`, whose
+/// fixture is an executable shell entry. The listing is given, so nothing starts.
+/// ´test:integration:supplied-listing-reaches-each-composed-verdict´
+#[cfg(windows)]
+#[test]
+fn supplied_listing_reaches_each_composed_verdict() {
+    for (expected, enabled, count, arm_age) in [
+        (State::AllowLettersFeedback, false, 0, None),
+        (State::BlockPromptFeedback, true, 0, None),
+        (State::BlockViolationFeedback, true, 0, Some(10)),
+        (State::BlockViolationAndPromptFeedback, true, 0, Some(2_000)),
+        (State::AllowLettersLapse, true, 3, None),
+        (State::AllowLettersLapseAndViolation, true, 3, Some(2_000)),
+    ] {
+        for continuation in [false, true] {
+            for (listing, notice) in [
+                (b"1\n".as_slice(), "You've got mail."),
+                (b"unavailable\n", "mail inbox is missing or unreadable"),
+                (b"2\n", "unexpected inbox presence result"),
+            ] {
+                let directory = TestDir::new("composed-verdict");
+                let cwd = project_cwd(&directory);
+                if enabled {
+                    directory.enable(&cwd);
+                }
+                let mut entries = vec![user("question", 3_000)];
+                if let Some(age) = arm_age {
+                    entries.extend(arm(ArmOptions::pending(age)));
+                }
+                let transcript = directory.write_transcript("transcript.jsonl", &entries);
+                directory.write_state("guard-count-composed", format!("b0 {count}"));
+                let mut payload = TestDir::payload(&transcript, &cwd, "composed");
+                payload["stop_hook_active"] = json!(continuation);
+                let result = superloop_claude_hook::heartbeat::fixture_evaluate_with_letters(
+                    &serde_json::to_vec(&payload).expect("payload"),
+                    &directory.state_dir(),
+                    support::NOW,
+                    listing,
+                );
+                assert_eq!(result.state, expected, "{notice} {continuation}");
+                assert_eq!(result.path.last(), Some(&expected));
+                assert!(expected.is_terminal());
+                assert!(system_message(&result).contains(notice), "{expected:?}");
+                let response: Value =
+                    serde_json::from_slice(&result.stdout).expect("composed response");
+                if enabled && count < 3 {
+                    assert_eq!(response["decision"], "block");
+                } else {
+                    assert!(response.get("decision").is_none());
+                }
+            }
+        }
+    }
 }
 
 /// ´test:integration:active-stop-retry-uses-the-same-transcript-bound´
@@ -319,6 +375,7 @@ fn unreadable_count_or_warning_state_fails_open_without_a_block() {
 }
 
 /// ´test:integration:count-write-failure-takes-the-anti-wedge-fail-open-edge´
+#[cfg(unix)]
 #[test]
 fn count_write_failure_takes_the_anti_wedge_fail_open_edge() {
     let directory = TestDir::new("count-write-failure");
@@ -343,6 +400,7 @@ fn count_write_failure_takes_the_anti_wedge_fail_open_edge() {
 }
 
 /// ´test:integration:warning-write-failure-takes-the-anti-wedge-fail-open-edge´
+#[cfg(unix)]
 #[test]
 fn warning_write_failure_takes_the_anti_wedge_fail_open_edge() {
     let directory = TestDir::new("warning-write-failure");
@@ -365,6 +423,44 @@ fn warning_write_failure_takes_the_anti_wedge_fail_open_edge() {
     assert_silent_allow(&result);
     assert!(result.path.contains(&State::ExceptionUnpromptedArmed));
     assert!(result.path.contains(&State::FailOpen));
+}
+
+/// Windows has no directory mode that refuses new files; there a foreign handle
+/// keeps the readable state file from being replaced.
+/// ´test:integration:held-state-file-takes-the-anti-wedge-fail-open-edge´
+#[cfg(windows)]
+#[test]
+fn held_state_file_takes_the_anti_wedge_fail_open_edge() {
+    for (name, entries, reached) in [
+        ("guard-count-held", base(), State::Prompt),
+        (
+            "guard-warn-held",
+            append(base(), arm(ArmOptions::pending(100))),
+            State::ExceptionUnpromptedArmed,
+        ),
+    ] {
+        let directory = TestDir::new(name);
+        directory.write_state(name, "earlier 1");
+        let holder = support::host::hold_against_replacement(&directory.state_path(name));
+        let result = directory.run(
+            &entries,
+            RunOptions {
+                session: "held",
+                ..RunOptions::default()
+            },
+        );
+        drop(holder);
+        assert_silent_allow(&result);
+        assert!(result.path.contains(&reached), "case {name}");
+        assert!(result.path.contains(&State::FailOpen), "case {name}");
+        assert_eq!(
+            fs::read(directory.state_path(name)).expect("held state"),
+            b"earlier 1"
+        );
+        let log =
+            fs::read_to_string(directory.state_path("orchestrator.log")).expect("internal log");
+        assert!(log.contains("StateWrite"), "case {name}: {log}");
+    }
 }
 
 /// ´test:integration:malformed-transcript-lines-are-skipped-but-invalid-structure-fails-open´

@@ -1,11 +1,18 @@
 //! Shared custody, records and result envelope for the observation and fixture artifacts.
+#[cfg(unix)]
 mod fixture;
+#[cfg(unix)]
 mod identity;
+#[cfg(unix)]
 mod observe;
+#[cfg(unix)]
 mod process;
+#[cfg(unix)]
 mod receipt;
+#[cfg(unix)]
 mod record;
 
+#[cfg(unix)]
 #[derive(serde::Serialize)]
 pub(crate) struct Envelope<T> {
     pub(crate) schema: u32,
@@ -30,6 +37,7 @@ pub fn run_fixture() -> std::process::ExitCode {
 }
 
 // Retained isolated core interfaces also support the unprivileged controls.
+#[cfg(unix)]
 #[allow(
     dead_code,
     reason = "isolated core and control interfaces remain available beside installed adapters"

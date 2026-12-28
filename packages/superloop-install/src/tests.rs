@@ -9,6 +9,7 @@
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
 use std::fs::{self, File, FileTimes};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,9 +20,39 @@ use super::{
     install, render, write_report,
 };
 
+#[cfg(windows)]
+#[path = "windows_tests.rs"]
+mod windows_tests;
+
+/// A link to the live root.
+#[cfg(unix)]
+fn live_alias(directory: &Path) -> PathBuf {
+    let alias = directory.join("live-alias");
+    std::os::unix::fs::symlink("/", &alias).expect("root alias");
+    alias
+}
+
+/// The live root with its drive. A junction to a whole drive stays out of a directory that
+/// the test removes with its content.
+#[cfg(windows)]
+fn live_alias(_directory: &Path) -> PathBuf {
+    PathBuf::from(r"C:\")
+}
+
 const MAP_ROOT: &str = "/srv/example/example-user/harness";
 const COPY_FIXTURE: &str = include_str!("../tests/fixtures/maps/copy.toml");
 const RENDER_FIXTURE: &str = include_str!("../tests/fixtures/maps/render.toml");
+#[cfg(unix)]
+const REGISTRY_FIXTURE: &str = include_str!("../tests/fixtures/registry.toml");
+/// A row names the loop's separation in the place of a uid, which Windows refuses.
+#[cfg(windows)]
+const REGISTRY_FIXTURE: &str = r#"namespace = "org.superloop-tools.loophome.registry"
+version = [1, 0, 0]
+loops = [
+  { name = "alpha", boundary = "owner", launch = "work/alpha" },
+  { name = "beta", boundary = "owner", launch = "work/beta" },
+]
+"#;
 
 /// ´test:unit:root-check-rejects-nonabsolute-and-unnormalized-inputs´
 #[test]
@@ -35,8 +66,7 @@ fn root_check_rejects_nonabsolute_and_unnormalized_inputs() {
         }
     }
     let fixture = Fixture::new();
-    let alias = fixture.temporary.path().join("live-alias");
-    std::os::unix::fs::symlink("/", &alias).expect("root alias");
+    let alias = live_alias(fixture.temporary.path());
     fixture.source("source.md", COPY_BYTES);
     fs::write(&fixture.map, copy_map("source.md", "target.md", "0644")).expect("map");
     for stage in [
@@ -250,8 +280,7 @@ fn ordered_parts_render_through_registry_map() {
     fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n");
     fixture.source("two.md", b"# Two \xc2\xb7 `spec:part:two`\n");
     let registry = fixture.temporary.path().join("registry.toml");
-    fs::write(&registry, include_str!("../tests/fixtures/registry.toml"))
-        .expect("registry fixture");
+    fs::write(&registry, REGISTRY_FIXTURE).expect("registry fixture");
     let roots = fixture.temporary.path().join("registry-roots");
     fs::create_dir_all(roots.join("alpha")).expect("alpha root");
     fs::create_dir_all(roots.join("beta")).expect("beta root");
@@ -423,15 +452,88 @@ fn parts_refuse_invalid_bytes_newlines_and_duplicate_heads() {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set fixture mode");
 }
 
+/// A private mode is a rule that a file has from its creation, so the fixture is
+/// created anew. A fresh file already has the shared mode.
+#[cfg(windows)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::io::Write as _;
+    use superloop_cli_common::platform::{access, identity::Principal};
+
+    match mode {
+        0o600 => {
+            let bytes = fs::read(path).expect("fixture bytes");
+            fs::remove_file(path).expect("shared fixture");
+            let (dir, name) =
+                super::hold_parent(path, super::Access::Write).expect("fixture folder");
+            let owner = Principal::current().expect("fixture owner");
+            let policy = access::AccessPolicy::owner_only(owner);
+            access::create_new_with(&dir, name.as_os_str(), &policy)
+                .expect("private fixture")
+                .write_all(&bytes)
+                .expect("private fixture bytes");
+        }
+        0o644 => {}
+        _ => panic!("no fixture rule stands for mode {mode:04o}"),
+    }
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("directory symlink");
+}
+
+/// A junction is the directory link that needs no privilege.
+#[cfg(windows)]
+pub fn link_directory(target: &Path, link: &Path) {
+    // `mklink` reads a slash as the start of a switch.
+    let plain = |path: &Path| path.components().collect::<PathBuf>();
+    let linked = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(plain(link))
+        .arg(plain(target))
+        .output()
+        .expect("junction command");
+    assert!(linked.status.success(), "{linked:?}");
+}
+
+#[cfg(windows)]
+fn identity(path: &Path) -> super::FileKey {
+    stamp(path).0
+}
+
+/// Identity, number of names, mode, mtime and bytes.
+#[cfg(windows)]
+fn stamp(path: &Path) -> (super::FileKey, u32, u32, i64, i64, Vec<u8>) {
+    use std::os::windows::io::AsHandle as _;
+
+    let file = File::open(path).expect("fixture file");
+    let links = superloop_cli_common::platform::dir::link_count(file.as_handle())
+        .expect("fixture link count");
+    let snapshot =
+        super::capture_file(path, super::FileRole::Destination).expect("fixture evidence");
+    let evidence = snapshot.evidence;
+    (
+        evidence.identity,
+        links,
+        evidence.mode,
+        evidence.mtime_seconds,
+        evidence.mtime_nanoseconds,
+        snapshot.bytes,
+    )
+}
+
+#[cfg(unix)]
 fn identity(path: &Path) -> (u64, u64) {
     let metadata = fs::symlink_metadata(path).expect("fixture metadata");
     (metadata.dev(), metadata.ino())
 }
 
+#[cfg(unix)]
 fn stamp(path: &Path) -> (u64, u64, u32, i64, i64, Vec<u8>) {
     let metadata = fs::symlink_metadata(path).expect("fixture metadata");
     (
@@ -455,6 +557,7 @@ fn pin_mtime(path: &Path, seconds: u64, nanoseconds: u32) {
 }
 
 /// ´test:unit:absent-target-becomes-independent-copy-with-declared-mode´
+#[cfg(unix)]
 #[test]
 fn absent_target_becomes_independent_copy_with_declared_mode() {
     let fixture = Fixture::new();
@@ -664,8 +767,7 @@ fn symlinked_destination_component_refuses_before_mutation() {
     fixture.source("source.md", b"new\n");
     let outside = fixture.root.join("outside");
     fs::create_dir(&outside).expect("outside fixture directory");
-    std::os::unix::fs::symlink(&outside, fixture.root.join("linked"))
-        .expect("destination component symlink");
+    link_directory(&outside, &fixture.root.join("linked"));
 
     let error = fixture
         .run(&copy_map("source.md", "linked/target.md", "0644"), false)
@@ -687,7 +789,7 @@ fn symlinked_root_component_refuses_before_mutation() {
     fs::create_dir(&real_parent).expect("real root parent");
     fs::create_dir(&real_root).expect("real destination root");
     let linked_parent = fixture_parent.join("linked-root-parent");
-    std::os::unix::fs::symlink(&real_parent, &linked_parent).expect("root component symlink");
+    link_directory(&real_parent, &linked_parent);
     let linked_root = linked_parent.join("destination-root");
     fs::write(&fixture.map, copy_map("source.md", "target.md", "0644")).expect("fixture map");
 
@@ -711,6 +813,7 @@ fn symlinked_root_component_refuses_before_mutation() {
 }
 
 /// ´test:unit:symlinked-destination-file-refuses-without-replacement´
+#[cfg(unix)]
 #[test]
 fn symlinked_destination_file_refuses_without_replacement() {
     let fixture = Fixture::new();
@@ -734,6 +837,7 @@ fn symlinked_destination_file_refuses_without_replacement() {
 }
 
 /// ´test:unit:symlinked-backup-destination-refuses-before-target-mutation´
+#[cfg(unix)]
 #[test]
 fn symlinked_backup_destination_refuses_before_target_mutation() {
     let fixture = Fixture::new();
@@ -1122,7 +1226,7 @@ fn build_fixture(fixture: &Fixture, record_domain: &str) -> PathBuf {
 
 fn build_map(root: &Path, domain: &str) -> String {
     format!(
-        "root = \"{}\"\n\n[[targets]]\nkind = \"build\"\noutput = \"bin/tool\"\ndestination = \"tool\"\nmode = \"0755\"\ndomain = \"{domain}\"\n",
+        "root = '{}'\n\n[[targets]]\nkind = \"build\"\noutput = \"bin/tool\"\ndestination = \"tool\"\nmode = \"0755\"\ndomain = \"{domain}\"\n",
         root.display()
     )
 }
@@ -1250,8 +1354,10 @@ fn release_pair_requires_tag_head_and_clean_tree() {
     fixture.git(&["tag", "fixture-tag"]);
     fs::write(
         &fixture.map,
-        copy_map("source.md", "target.md", "0644")
-            .replace(MAP_ROOT, &fixture.root.to_string_lossy()),
+        copy_map("source.md", "target.md", "0644").replace(
+            &format!("\"{MAP_ROOT}\""),
+            &format!("'{}'", fixture.root.display()),
+        ),
     )
     .expect("map");
     let mut request = fixture.request(false);
@@ -1311,8 +1417,7 @@ fn registry_roots_install_in_file_order_and_name_missing_loop() {
     let fixture = Fixture::new();
     fixture.source("source.md", b"charter\n");
     let registry = fixture.temporary.path().join("registry.toml");
-    fs::write(&registry, include_str!("../tests/fixtures/registry.toml"))
-        .expect("registry fixture");
+    fs::write(&registry, REGISTRY_FIXTURE).expect("registry fixture");
     let roots = fixture.temporary.path().join("registry-roots");
     fs::create_dir_all(roots.join("alpha")).expect("alpha root");
     fs::create_dir_all(roots.join("beta")).expect("beta root");

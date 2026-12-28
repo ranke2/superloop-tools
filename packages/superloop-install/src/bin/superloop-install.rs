@@ -230,6 +230,38 @@ fn run_retained_install_verify(
     }
 }
 
+/// The home that the entry accepts from HOME, or the reason for its refusal.
+#[cfg(unix)]
+fn owner_home() -> Result<PathBuf, String> {
+    loop_home::app::caller_home(std::env::var_os("HOME").as_deref())
+        .map_err(|error| format!("invalid HOME: {error}"))
+}
+
+/// The user's profile folder, or the reason for its refusal; HOME is not read.
+#[cfg(windows)]
+fn owner_home() -> Result<PathBuf, String> {
+    std::env::home_dir().ok_or_else(|| "the profile folder is unknown".into())
+}
+
+#[cfg(unix)]
+const HOME_DIRECTION: &str = "ask the deployment owner to correct HOME before trying again";
+#[cfg(windows)]
+const HOME_DIRECTION: &str =
+    "ask the deployment owner to correct the profile folder before trying again";
+
+/// The observed owner and mode of the established directory.
+#[cfg(unix)]
+fn selection_custody(report: &superloop_install::retirement::SelectionDirectoryReport) -> String {
+    format!("owner={} mode={:04o}", report.owner, report.mode)
+}
+
+/// The owner's role and the name of the exact rule. A directory with another owner or
+/// rule yields no report.
+#[cfg(windows)]
+fn selection_custody(_report: &superloop_install::retirement::SelectionDirectoryReport) -> String {
+    "owner=caller rule=public-read".into()
+}
+
 fn run_selection_root_establish(
     arguments: impl Iterator<Item = std::ffi::OsString>,
     started: Instant,
@@ -238,12 +270,12 @@ fn run_selection_root_establish(
         arguments,
     ) {
         Ok(_args) => {
-            let home = match loop_home::app::caller_home(std::env::var_os("HOME").as_deref()) {
+            let home = match owner_home() {
                 Ok(home) => home,
                 Err(error) => {
                     return publish_control_text(
                         format!(
-                            "superloop-install: selection_root_establish_refused: invalid HOME: {error}; ask the deployment owner to correct HOME before trying again\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                            "superloop-install: selection_root_establish_refused: {error}; {HOME_DIRECTION}\nlimits: no store selection, lock file or participant registration was created or changed\n"
                         )
                         .as_bytes(),
                         started.elapsed(),
@@ -272,8 +304,8 @@ fn run_selection_root_establish(
                     };
                     publish_control_text(
                         format!(
-                            "selection-root-establish path={path} owner={} mode={:04o} outcome={outcome}\nlimits: no store selection, lock file or participant registration was created or changed\n",
-                            report.owner, report.mode
+                            "selection-root-establish path={path} {} outcome={outcome}\nlimits: no store selection, lock file or participant registration was created or changed\n",
+                            selection_custody(&report)
                         )
                         .as_bytes(),
                         started.elapsed(),
@@ -284,7 +316,7 @@ fn run_selection_root_establish(
                 Err(error) => {
                     let direction = match error.kind() {
                         superloop_install::retirement::SelectionDirectoryErrorKind::InvalidHome => {
-                            "ask the deployment owner to correct HOME before trying again"
+                            HOME_DIRECTION
                         }
                         superloop_install::retirement::SelectionDirectoryErrorKind::Custody => {
                             "ask the deployment owner to examine and correct custody before trying again"

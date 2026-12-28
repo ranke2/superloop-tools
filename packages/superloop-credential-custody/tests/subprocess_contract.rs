@@ -1,4 +1,6 @@
 //! Synthetic command-boundary tests; no secret, supervisor or host key.
+#![cfg(unix)]
+
 #[path = "support/campaign_evidence.rs"]
 mod campaign_evidence;
 

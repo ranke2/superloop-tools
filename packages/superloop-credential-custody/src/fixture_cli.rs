@@ -1,6 +1,8 @@
 //! Rehearsal-only fixture. Ordinary installation never publishes this binary.
+#[cfg(unix)]
 use crate::{fixture, process};
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,6 +16,13 @@ struct Cli {
     command: Command,
 }
 #[derive(Subcommand)]
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "the Windows refusal reads the command, not its operand"
+    )
+)]
 enum Command {
     /// Validate the public case, stop for external inspection, then emit.
     Emit {
@@ -21,10 +30,21 @@ enum Command {
         case_record: PathBuf,
     },
 }
+/// Name the failure class with the retained kernel evidence.
+#[cfg(unix)]
+fn failure_message(class: &'static str) -> String {
+    process::diagnostic_message(class)
+}
+/// Name the failure class alone: the refusal makes no kernel call whose
+/// evidence could be retained.
+#[cfg(windows)]
+fn failure_message(class: &'static str) -> String {
+    class.into()
+}
 fn diagnostic(class: &'static str, status: ExitClass) -> ExitCode {
     let _ignored = emit_control_plane_record(&ControlPlaneRecord::diagnostic(
         PROGRAM,
-        &process::diagnostic_message(class),
+        &failure_message(class),
     ));
     status.exit_code()
 }
@@ -33,6 +53,8 @@ pub fn main() -> ExitCode {
     std::panic::catch_unwind(run)
         .unwrap_or_else(|_| diagnostic("internal-error", ExitClass::Failure))
 }
+/// Close inherited descriptors, parse the arguments and emit the public case.
+#[cfg(unix)]
 fn run() -> ExitCode {
     if let Err(class) = process::initialize() {
         return diagnostic(class, ExitClass::Failure);
@@ -55,5 +77,20 @@ fn run() -> ExitCode {
     match fixture::emit(&case_record) {
         Ok(()) => ExitClass::Success.exit_code(),
         Err(class) => diagnostic(class, ExitClass::Failure),
+    }
+}
+/// Parse the arguments as on Unix, then refuse the emission before the
+/// terminal check: nothing is opened, created or started.
+#[cfg(windows)]
+fn run() -> ExitCode {
+    match superloop_machine_output::parse_args_from::<Cli, _, _>(std::env::args_os()) {
+        Ok(cli) => match cli.command {
+            Command::Emit { .. } => diagnostic(
+                "host-unsupported: emit requires supervisor-descriptor-passing",
+                ExitClass::Usage,
+            ),
+        },
+        Err(control) if emit_control_plane_record(&control.record).is_ok() => control.exit_code(),
+        Err(_) => ExitClass::Failure.exit_code(),
     }
 }

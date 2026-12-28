@@ -314,3 +314,15 @@ Client signal scoping and binding the generator to the keeper unit remain owner 
 The sealer filter denies clone/clone3 and, on x86-64, fork/vfork. Parent-death state is not inherited across process creation, so a positive-control promise about one installed image is insufficient for the construction's lifetime guarantee. The installed sealer must work as one direct process without helper processes or threads; that compatibility is a mandatory positive rehearsal control. No weaker fallback is offered. A sealer that requires a denied process/thread creation call receives EPERM and normally exits nonzero; the campaign reports an ordinary sealer exit failure, not a separate diagnosis proving which syscall caused it.
 
 Calibration and comparison envelopes use schema 3 and refuse schema 2, with no compatibility reader. Their campaign evidence records ``admitted_owner_uid`` from the measured campaign admission, never a caller assertion. A real calibration requires the campaign owner to perform observation and the owner to compare ``policy_sha256`` with the independently reviewed policy hash. An ordinary-user synthetic campaign remains visibly ordinary-user evidence; its matching hashes alone are no proof of root custody. The uid field records an admission; it does not authenticate a copied JSON document or replace protected receipt custody. Observation ``evidence_root`` must be disjoint from every campaign root, as the analysis tree already is. The schema-2 calibration-run envelope supplies ``matrix_sha256`` of the exact published matrix bytes alongside matrix; no manual digest transcription is needed. Recovery records remain separate from calibration acceptance.
+
+## Hosts · `sec:credentialcustody:hosts`
+
+The commands observe and drive a systemd sealer on Linux. On Windows both executables build, and help, version and usage errors answer as on Linux. Every valid command is refused with one JSON diagnostic, empty stdout and status 2, before the terminal check of stdout and before any operand is opened; no file, receipt or child process is created.
+
+|Command|Refusal on Windows|
+|-------|------------------|
+|`length-observe`, `format-discover`, `identity-check`|`host-unsupported: COMMAND requires systemd-sealed-files`|
+|`calibration-run`, `descriptors`, `barrier-release`, `completion`|`host-unsupported: COMMAND requires systemd-launcher-confinement`|
+|`credential-fixture emit`|`host-unsupported: emit requires supervisor-descriptor-passing`|
+
+No other sealer takes this one's place. The observations measure the Base64 file form of exactly this sealer, and the launcher's evidence rests on systemd units, Landlock, seccomp, pidfds and Linux capabilities. The Windows data protection service produces a different form and binds data to an account or machine rather than to one unit, so its results would not be calibration evidence for these records.

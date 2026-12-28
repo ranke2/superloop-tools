@@ -2,10 +2,24 @@ use crate::Result;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "the Windows refusal reads the operation, not its operands"
+    )
+)]
 pub struct Config {
     pub store: PathBuf,
     pub operation: Operation,
 }
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "the Windows refusal reads the operation, not its operands"
+    )
+)]
 pub enum Operation {
     Prune,
     Admit {

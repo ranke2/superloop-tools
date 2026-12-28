@@ -1,6 +1,9 @@
 //! Native entry controls are separate from the small manager/control peer.
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 #[allow(
     dead_code,
     clippy::redundant_pub_crate,
@@ -8,6 +11,7 @@ use std::os::fd::AsRawFd as _;
 )]
 #[path = "../../src/launch/startup.rs"]
 mod startup;
+#[cfg(unix)]
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     assert_eq!(std::env::vars_os().count(), 0);
@@ -23,11 +27,13 @@ fn main() {
         std::process::exit(71);
     }
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn unsafe_fd(fd: i32) -> bool {
     // SAFETY: scalar query, never reads inherited bytes.
     unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFD) >= 0 }
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn startup_control(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let fd = args.get(1).ok_or("fd")?.parse::<i32>()?;
@@ -45,6 +51,7 @@ fn startup_control(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     std::io::stdout().write_all(b"resident-descriptors-closed\n")?;
     Ok(())
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn root_control() -> Result<(), Box<dyn std::error::Error>> {
     if nix::unistd::geteuid().as_raw() == 0 {
@@ -58,6 +65,7 @@ fn root_control() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn pidfd_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = std::io::stdin();
     let mut length = [0; 4];
@@ -107,6 +115,7 @@ fn pidfd_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn observer_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     #[repr(C)]
@@ -168,6 +177,7 @@ fn observer_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+#[cfg(unix)]
 fn metadata_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     std::io::stdin().take(4097).read_to_end(&mut bytes)?;
@@ -185,4 +195,11 @@ fn metadata_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     std::io::stdout().write_all(&reply)?;
     Ok(())
+}
+
+/// Always fails with status 2: only the Unix tests start this peer, and its
+/// observations need Linux means.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(2)
 }

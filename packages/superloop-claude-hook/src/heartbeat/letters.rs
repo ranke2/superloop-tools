@@ -1,10 +1,9 @@
 use std::env;
 use std::path::Path;
 
-use loop_home::{load_registry, registry_path};
+use loop_home::{LoopError, entry_listing, load_registry, registry_path};
 
 use super::project_root::project_root;
-use loop_home::entry_listing;
 
 pub use session_core::letters::Listing;
 
@@ -24,14 +23,29 @@ fn failed(reason: &str) -> Listing {
     Listing::Failed(text)
 }
 
+/// A registry that cannot be loaded, refused or absent, names no loop.
+#[cfg(unix)]
+const fn without_registry(_path: &Path, _error: &LoopError) -> Listing {
+    Listing::Empty
+}
+
+/// Only a registry that is proven absent names no loop; any other one was refused,
+/// and the listing reports why.
+#[cfg(windows)]
+fn without_registry(path: &Path, error: &LoopError) -> Listing {
+    match std::fs::symlink_metadata(path) {
+        Err(lookup) if session_core::host::proves_absence(path, &lookup) => Listing::Empty,
+        _ => failed(error.message()),
+    }
+}
+
 #[must_use]
 pub fn inspect(cwd: &str, home: &Path) -> (Option<String>, Listing) {
     let root = project_root(Path::new(cwd), Some(home));
-    let Ok(registry) = load_registry(&registry_path(
-        env::var_os("ENTER_LOOP_REGISTRY").as_deref(),
-        home,
-    )) else {
-        return (None, Listing::Empty);
+    let path = registry_path(env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
+    let registry = match load_registry(&path) {
+        Ok(registry) => registry,
+        Err(error) => return (None, without_registry(&path, &error)),
     };
     let rows = registry.rows(home);
     let mut matching = rows

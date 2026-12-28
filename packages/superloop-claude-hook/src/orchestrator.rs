@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
+use session_core::host::{is_subagent_transcript, user_root};
 pub use session_core::orchestrator::{
     Effect, EventClass, Guard, State, Transition, injection_graph, record_panic,
 };
@@ -67,7 +68,7 @@ fn decode(input: &[u8]) -> Option<SessionInput> {
     let refused_audience = payload.get("agent_id").is_some_and(json_truthy)
         || transcript_path
             .as_deref()
-            .is_some_and(|path| path.contains("/subagents/"));
+            .is_some_and(is_subagent_transcript);
     let prompt_id = payload
         .get("prompt_id")
         .and_then(Value::as_str)
@@ -137,10 +138,12 @@ fn transcript_has_marker(path: &str, digest: &str) -> bool {
 
 fn expand_home(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+    if let Some(rest) = text
+        .strip_prefix('~')
+        .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+        && let Ok(home) = user_root()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     path.to_path_buf()
 }

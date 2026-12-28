@@ -1,4 +1,6 @@
 //! Exercise the production mail launcher and receiver under a real partial UID map.
+#![cfg(unix)]
+
 use loop_home::anchor::{HostVerifier, Kind, Manifest, ModePolicy, Owner, Policy, Transport};
 use std::ffi::OsString;
 use std::fs;

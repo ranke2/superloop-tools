@@ -1,9 +1,21 @@
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::dispatch;
+
+/// Install executable per-loop copies of this program.
+#[cfg(unix)]
 pub fn dispatch(args: &[OsString]) -> Option<u8> {
     if args.first().is_none_or(|arg| arg != "_install-bridges") {
         return None;
@@ -18,6 +30,7 @@ pub fn dispatch(args: &[OsString]) -> Option<u8> {
     })
 }
 
+#[cfg(unix)]
 fn same(source: &Path, destination: &Path) -> std::io::Result<bool> {
     let mut input = fs::File::open(source)?;
     let mut output = fs::File::open(destination)?;
@@ -38,6 +51,7 @@ fn same(source: &Path, destination: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn install(args: &[OsString]) -> Result<serde_json::Value, String> {
     let [registry, destination] = args else {
         return Err("expected REGISTRY PRIVATE-DIRECTORY".into());

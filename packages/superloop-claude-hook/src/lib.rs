@@ -9,6 +9,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 
 use serde_json::Value;
+use session_core::host::user_root;
 
 #[derive(Default)]
 struct Reply {
@@ -100,8 +101,7 @@ fn failure(event: &str, reason: &str, panic: bool) -> Reply {
     if event == "PreToolUse" {
         return Reply::refusal(reason);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let state = PathBuf::from(home).join(".local/state/superloop-tools/hook");
+    if let Some(state) = state_dir() {
         if panic {
             if event == "Stop" {
                 heartbeat::machine::record_panic(&state);
@@ -115,14 +115,19 @@ fn failure(event: &str, reason: &str, panic: bool) -> Reply {
     Reply::default()
 }
 
+fn state_dir() -> Option<PathBuf> {
+    user_root()
+        .ok()
+        .map(|home| session_core::Harness::Claude.state_dir(&home))
+}
+
 fn evaluate(event: &str, input: &[u8]) -> Reply {
     #[cfg(debug_assertions)]
     assert!(
         std::env::var_os("SUPERLOOP_CLAUDE_HOOK_TEST_PANIC").is_none(),
         "injected adapter panic"
     );
-    let state = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/state/superloop-tools/hook"));
+    let state = state_dir();
     match event {
         "Stop" => state.map_or_else(Reply::default, |state| {
             let result =

@@ -3,7 +3,7 @@
 use super::letters::{self, Listing};
 use super::machine;
 use serde_json::{Value, json};
-use std::env;
+use session_core::host::user_root;
 use std::path::Path;
 
 #[must_use]
@@ -11,8 +11,8 @@ pub fn run(input: &[u8], state_dir: &Path) -> Option<Vec<u8>> {
     let payload: Value = serde_json::from_slice(input).ok()?;
     let event = payload["hook_event_name"].as_str()?;
     let cwd = payload["cwd"].as_str()?;
-    let home = env::var_os("HOME")?;
-    let (owner, listing) = letters::inspect(cwd, Path::new(&home));
+    let home = user_root().ok()?;
+    let (owner, listing) = letters::inspect(cwd, &home);
     if matches!(listing, Listing::Failed(_)) {
         machine::record_letters_listing_failure(state_dir);
     }
@@ -29,7 +29,7 @@ pub fn run(input: &[u8], state_dir: &Path) -> Option<Vec<u8>> {
         && !matches!(listing, Listing::Failed(_))
         && let Some(owner) = owner
     {
-        let line = loop_home::entry_listing::wait_summary(Path::new(&home), &owner)
+        let line = loop_home::entry_listing::wait_summary(&home, &owner)
             .and_then(|output| {
                 String::from_utf8(output.stdout).map_err(|_| "invalid host text".into())
             })

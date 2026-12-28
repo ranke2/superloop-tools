@@ -9,10 +9,10 @@
 //! A payload carrying no usable session identity fails open without hook
 //! output or marker access and records the payload failure internally.
 
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
+use session_core::host::user_root;
 
 use super::machine;
 
@@ -47,6 +47,7 @@ pub fn dispatch(input: &[u8]) -> Dispatch {
     }
 }
 
+#[must_use]
 pub fn schedule_wakeup(input: &[u8], state_dir: &Path) -> ScheduleDecision {
     let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(input) else {
         return ScheduleDecision::Allow;
@@ -70,6 +71,6 @@ pub fn schedule_wakeup(input: &[u8], state_dir: &Path) -> ScheduleDecision {
         Some(Value::String(cwd)) => cwd,
         Some(_) => return ScheduleDecision::Allow,
     };
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = user_root().ok();
     session_core::pre_tool::schedule_wakeup(state_dir, session, cwd, home.as_deref())
 }

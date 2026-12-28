@@ -1,9 +1,14 @@
 #![allow(dead_code)]
 
+#[path = "../../host_support/mod.rs"]
+pub mod host;
+
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Output, Stdio};
+use std::process::{ChildStdin, Command};
+#[cfg(unix)]
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -28,7 +33,9 @@ impl TestDir {
                 NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
             ));
         fs::create_dir_all(&root).expect("create isolated fixture root");
-        Self { path: root }
+        // Host programs name roots in their resolved spelling.
+        let path = session_core::host::resolved(&root).expect("resolve fixture root");
+        Self { path }
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -88,6 +95,8 @@ impl TestDir {
         })
     }
 
+    /// Run the retired Python guard, which knows only Unix paths and `HOME`.
+    #[cfg(unix)]
     pub fn run_python(&self, payload: &Value) -> Output {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("reference/heartbeat/heartbeat-guard.py");
@@ -201,7 +210,7 @@ pub fn write_payload(mut stdin: ChildStdin, payload: &[u8], context: &str) {
 }
 
 pub fn fold(cwd: &str) -> String {
-    cwd.replace('/', "-")
+    host::project_key(std::path::Path::new(cwd))
 }
 
 // Model the harness contract: transcript timestamps are ISO 8601 UTC with a

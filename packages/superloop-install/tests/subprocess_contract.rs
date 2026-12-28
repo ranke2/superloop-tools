@@ -6,8 +6,96 @@
 //! | Install paths | 2 | Successful copy and source refusal publish target lines, summaries, and matching statuses |
 //! | Staging | 1 | Home roots resolve through HOME and DESTDIR stages without live mutation |
 //! | Registry | 9 | Missing, unsafe, inaccessible and invalid roots retain their causes; release identity precedes root checks; owner-owned 0700 roots admit ACLs |
+//! | Windows | 4 | Incomplete retirement arguments leave no trace; the profile folder is the home; a root name that Windows cannot store is invalid; a registry row with a uid is refused |
 
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+
+/// The variable that names the invoking user's home on this host.
+#[cfg(unix)]
+const HOME_VARIABLE: &str = "HOME";
+#[cfg(windows)]
+const HOME_VARIABLE: &str = "USERPROFILE";
+
+/// An absolute home whose names repeat below the fixture's staging directory.
+#[cfg(unix)]
+const FIXTURE_HOME: &str = "/fixture-owner";
+#[cfg(windows)]
+const FIXTURE_HOME: &str = r"C:\fixture-owner";
+
+/// The registry field that separates one loop from the others: a distinct uid.
+#[cfg(unix)]
+fn separation(index: usize) -> String {
+    format!("uid = {}", 41001 + index)
+}
+
+/// The registry field that separates one loop from the others: the declared
+/// boundary, which rows may share. Windows refuses a uid as an unknown key.
+#[cfg(windows)]
+fn separation(_index: usize) -> String {
+    "boundary = \"owner\"".to_owned()
+}
+
+/// Write a registry with one row for each name, in the form that this host reads.
+fn registry_source(names: &[&str]) -> String {
+    let rows = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let separation = separation(index);
+            format!("{{ name = \"{name}\", {separation}, launch = \"work/{name}\" }}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{rows}]\n"
+    )
+}
+
+/// Place an absolute path below a staging directory by its names alone.
+fn below(stage: &Path, path: &Path) -> PathBuf {
+    let names = path
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)));
+    stage.join(names.collect::<PathBuf>())
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("directory symlink");
+}
+
+/// A junction is the directory link that needs no privilege.
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) {
+    let linked = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("junction command");
+    assert!(linked.status.success(), "{linked:?}");
+}
+
+#[cfg(unix)]
+fn create_private_directory(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path).expect("prepared home");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("private home");
+}
+
+/// Files created below the folder inherit its owner-only rule.
+#[cfg(windows)]
+fn create_private_directory(path: &Path) {
+    use superloop_cli_common::platform::{access, dir::Dir, identity::Principal};
+    let parent = path.parent().expect("home parent");
+    std::fs::create_dir_all(parent).expect("prepared home");
+    let owner = Principal::current().expect("fixture owner");
+    let policy = access::AccessPolicy::owner_only(owner).for_subtree();
+    let parent = Dir::open_root(parent).expect("held parent");
+    access::create_dir_with(&parent, path.file_name().expect("home name"), &policy)
+        .expect("private home");
+}
 
 /// # Panics
 /// Panics only if fixture setup or the owned charter-map contract fails.
@@ -15,22 +103,20 @@ use std::process::{Command, Output};
 #[test]
 fn charter_map_installs_every_prepared_registered_claude_home() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     let fixture = tempfile::tempdir().expect("charter fixture");
     let home = fixture.path().join("fixture-owner");
     for name in ["alpha", "beta"] {
         let path = home.join(".config/loops").join(name).join("claude");
-        fs::create_dir_all(&path).expect("prepared home");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("private home");
+        create_private_directory(&path);
     }
     let registry = home.join(".config/loops/registry.toml");
-    fs::write(&registry, "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{name = \"alpha\", uid = 41001, launch = \"dev/alpha\"}, {name = \"beta\", uid = 41002, launch = \"dev/beta\"}]\n").expect("registry");
+    fs::write(&registry, registry_source(&["alpha", "beta"])).expect("registry");
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let repository = fixtures.join("repository");
     for repeated in [false, true] {
         let output = command()
             .current_dir(&repository)
-            .env("HOME", "/fixture-owner")
+            .env(HOME_VARIABLE, FIXTURE_HOME)
             .arg("--map")
             .arg(fixtures.join("maps/charter.toml"))
             .arg("--registry")
@@ -71,11 +157,11 @@ struct RootFixture {
 impl RootFixture {
     fn new() -> Self {
         let temporary = tempfile::tempdir().expect("root fixture");
-        let root = temporary.path().join("roots/alpha");
+        let root = temporary.path().join("roots").join("alpha");
         std::fs::create_dir_all(&root).expect("root");
         std::fs::write(temporary.path().join("source.md"), "charter\n").expect("source");
         let registry = temporary.path().join("registry.toml");
-        std::fs::write(&registry, "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{ name = \"alpha\", uid = 41001, launch = \"work/alpha\" }]\n").expect("registry");
+        std::fs::write(&registry, registry_source(&["alpha"])).expect("registry");
         let map = temporary.path().join("map.toml");
         std::fs::write(&map, "[registry]\npath = \"~/.config/loops/registry.toml\"\nroot = \"~/roots/{name}\"\nmissing_root = \"skip\"\n[[targets]]\nkind = \"copy\"\nsource = \"source.md\"\ndestination = \"CLAUDE.md\"\nmode = \"0644\"\n").expect("map");
         Self {
@@ -90,7 +176,7 @@ impl RootFixture {
         let mut command = command();
         command
             .current_dir(self.temporary.path())
-            .env("HOME", self.temporary.path())
+            .env(HOME_VARIABLE, self.temporary.path())
             .args(["--map"])
             .arg(&self.map)
             .arg("--registry")
@@ -145,7 +231,7 @@ impl RootFixture {
 fn registry_root_symlink_retains_cause() {
     let fixture = RootFixture::new();
     std::fs::remove_dir(&fixture.root).expect("remove root");
-    std::os::unix::fs::symlink(fixture.temporary.path(), &fixture.root).expect("symlink");
+    link_directory(fixture.temporary.path(), &fixture.root);
     fixture.assert_refusal(
         &fixture.staged().output().expect("install"),
         &fixture.root,
@@ -153,9 +239,7 @@ fn registry_root_symlink_retains_cause() {
     );
     let mut staged = fixture.command();
     staged.arg("--destdir").arg(&fixture.root);
-    let destination = fixture
-        .root
-        .join(fixture.root.strip_prefix("/").expect("absolute root"));
+    let destination = below(&fixture.root, &fixture.root);
     fixture.assert_refusal(
         &staged.output().expect("prefix install"),
         &destination,
@@ -177,6 +261,7 @@ fn registry_root_nondirectory_retains_cause() {
 }
 
 /// ´test:integration:registry-root-inaccessible-retains-cause´
+#[cfg(unix)]
 #[test]
 fn registry_root_inaccessible_retains_cause() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -190,6 +275,7 @@ fn registry_root_inaccessible_retains_cause() {
 }
 
 /// ´test:integration:registry-root-metadata-error-retains-cause´
+#[cfg(unix)]
 #[test]
 fn registry_root_metadata_error_retains_cause() {
     let fixture = RootFixture::new();
@@ -218,7 +304,7 @@ fn registry_root_relative_path_retains_cause() {
     );
     fixture.assert_refusal(
         &output,
-        std::path::Path::new("relative/alpha"),
+        &Path::new("relative").join("alpha"),
         "invalid_root",
     );
 }
@@ -290,6 +376,7 @@ fn registry_resolution_failure_preserves_release_identity() {
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn add_masked_acl(root: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt as _;
@@ -325,6 +412,7 @@ fn add_masked_acl(root: &std::path::Path) {
 }
 
 /// ´test:integration:registry-owner-root-admits-masked-acl´
+#[cfg(unix)]
 #[test]
 fn registry_owner_root_admits_masked_acl() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -358,7 +446,6 @@ fn command() -> Command {
 #[test]
 fn registry_missing_root_policy_reports_every_loop() {
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     let fixture = tempfile::tempdir().expect("registry fixture");
     let repository = fixture.path().join("repository");
@@ -368,7 +455,7 @@ fn registry_missing_root_policy_reports_every_loop() {
     fs::create_dir_all(roots.join("gamma")).expect("gamma");
     fs::write(repository.join("source.md"), "charter\n").expect("source");
     let registry = fixture.path().join("registry.toml");
-    fs::write(&registry, "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{ name = \"alpha\", uid = 41001, launch = \"work/alpha\" }, { name = \"beta\", uid = 41002, launch = \"work/beta\" }, { name = \"gamma\", uid = 41003, launch = \"work/gamma\" }]\n").expect("registry");
+    fs::write(&registry, registry_source(&["alpha", "beta", "gamma"])).expect("registry");
     let map = fixture.path().join("map.toml");
     let run = |policy: &str| {
         fs::write(&map, format!("[registry]\npath = \"~/.config/loops/registry.toml\"\nroot = \"~/.claude-{{name}}\"\n{policy}\n[[targets]]\nkind = \"copy\"\nsource = \"source.md\"\ndestination = \"CLAUDE.md\"\nmode = \"0644\"\n")).expect("map");
@@ -422,7 +509,7 @@ fn registry_missing_root_policy_reports_every_loop() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert_eq!(text.matches("reason=root-unavailable").count(), 2);
     assert!(text.contains("loop=gamma root="));
-    symlink(roots.join("alpha"), roots.join("beta")).expect("unsafe root");
+    link_directory(&roots.join("alpha"), &roots.join("beta"));
     let output = run("missing_root = \"skip\"");
     assert_eq!(output.status.code(), Some(6));
     let text = String::from_utf8_lossy(&output.stdout);
@@ -574,7 +661,7 @@ fn home_root_and_destdir_stage_without_live_mutation() {
     let run = || {
         command()
             .current_dir(&repository)
-            .env("HOME", &home)
+            .env(HOME_VARIABLE, &home)
             .arg("--map")
             .arg(&map)
             .arg("--shape-root")
@@ -587,9 +674,7 @@ fn home_root_and_destdir_stage_without_live_mutation() {
     let first = run();
     assert_eq!(first.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&first.stdout).contains("identity=untagged"));
-    let staged = stage
-        .join(home.strip_prefix("/").expect("absolute home"))
-        .join(".local/bin/tool");
+    let staged = below(&stage, &home).join(".local/bin/tool");
     let rendered = std::fs::read(&staged).expect("staged output");
     let expected = superloop_install::render(
         include_bytes!("fixtures/repository/base.md"),
@@ -604,4 +689,90 @@ fn home_root_and_destdir_stage_without_live_mutation() {
     assert_eq!(std::fs::read(staged).expect("second install"), rendered);
     assert!(!home.join(".local/bin/tool").exists());
     assert!(String::from_utf8_lossy(&second.stdout).contains("new=0 changed=0"));
+}
+
+/// ´test:integration:windows-refuses-incomplete-retirement-without-a-trace´
+#[cfg(windows)]
+#[test]
+fn windows_refuses_incomplete_retirement_without_a_trace() {
+    let fixture = tempfile::tempdir().expect("custody fixture");
+    let output = command()
+        .current_dir(fixture.path())
+        .env(HOME_VARIABLE, fixture.path())
+        .args(["retire", "--report", "report.json"])
+        .output()
+        .expect("custody command");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(
+        text.starts_with("superloop-install: usage_error: "),
+        "{text}"
+    );
+    assert!(text.ends_with("verdict=FAILED\n"), "{text}");
+    assert_eq!(report_count(&output), 1);
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    let left = std::fs::read_dir(fixture.path()).expect("fixture").count();
+    assert_eq!(left, 0);
+}
+
+/// ´test:integration:windows-home-is-the-profile-and-not-home-variable´
+#[cfg(windows)]
+#[test]
+fn windows_home_is_the_profile_and_not_home_variable() {
+    let fixture = tempfile::tempdir().expect("home fixture");
+    let profile = fixture.path().join("profile");
+    let other = fixture.path().join("other");
+    let stage = fixture.path().join("stage");
+    std::fs::write(fixture.path().join("source.md"), b"staged\n").expect("source");
+    let map = fixture.path().join("map.toml");
+    std::fs::write(&map, "root = \"~/tools\"\n\n[[targets]]\nkind = \"copy\"\nsource = \"source.md\"\ndestination = \"tool\"\nmode = \"0755\"\n").expect("map");
+    let output = command()
+        .current_dir(fixture.path())
+        .env("HOME", &other)
+        .env(HOME_VARIABLE, &profile)
+        .arg("--map")
+        .arg(&map)
+        .arg("--destdir")
+        .arg(&stage)
+        .output()
+        .expect("staged install");
+    assert!(output.status.success(), "{output:?}");
+    assert!(below(&stage, &profile).join("tools").join("tool").is_file());
+    assert!(!below(&stage, &other).exists());
+}
+
+/// ´test:integration:windows-registry-row-with-a-uid-is-refused´
+#[cfg(windows)]
+#[test]
+fn windows_registry_row_with_a_uid_is_refused() {
+    let fixture = RootFixture::new();
+    let accepted = fixture.staged().output().expect("install");
+    assert!(accepted.status.success(), "{accepted:?}");
+    let source = registry_source(&["alpha"]).replace(&separation(0), "uid = 41001");
+    std::fs::write(&fixture.registry, source).expect("registry with a uid");
+    let output = fixture.staged().output().expect("install");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(
+        text.contains("target=map outcome=refused class=map reason=registry_read touched=no"),
+        "{text}"
+    );
+    assert_eq!(report_count(&output), 1);
+}
+
+/// ´test:integration:windows-root-name-without-a-stored-form-is-invalid´
+#[cfg(windows)]
+#[test]
+fn windows_root_name_without_a_stored_form_is_invalid() {
+    let fixture = RootFixture::new();
+    for name in ["x".repeat(256), "nul".to_owned(), "roots:stream".to_owned()] {
+        let parent = fixture.temporary.path().join(name);
+        let output = fixture
+            .command()
+            .arg("--root")
+            .arg(&parent)
+            .output()
+            .expect("install");
+        fixture.assert_refusal(&output, &parent.join("alpha"), "invalid_root");
+    }
 }

@@ -7,6 +7,7 @@ use session_core::Harness;
 use session_core::heartbeat::{
     self, Entry, FailureClass, Observations, StopFields, StopInput, Timer,
 };
+use session_core::host::user_root;
 use session_core::letters::Listing;
 
 pub fn dispatch(args: &[OsString]) -> Option<u8> {
@@ -127,14 +128,22 @@ fn run_toggle(
         };
         execute(command, global, harness, &orchestrator_state_dir(harness)?)
     };
-    result.map_err(|_| "cannot access the selected session state".into())
+    result.map_err(|error| error.to_string())
 }
 
+/// Refusal of a host that names no user root.
+#[cfg(unix)]
+const USER_ROOT_REQUIRED: &str = "HOME is required";
+/// Refusal of a host that names no user root.
+#[cfg(windows)]
+const USER_ROOT_REQUIRED: &str = "the user profile directory is required";
+
 fn state_dir(harness: Harness) -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| harness.state_dir(Path::new(&home)))
-        .ok_or_else(|| "HOME is required".into())
+    user_root()
+        .ok()
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| harness.state_dir(&home))
+        .ok_or_else(|| USER_ROOT_REQUIRED.into())
 }
 
 fn orchestrator_state_dir(harness: Harness) -> Result<PathBuf, String> {
@@ -143,10 +152,13 @@ fn orchestrator_state_dir(harness: Harness) -> Result<PathBuf, String> {
             std::env::var_os("ORCHESTRATOR_STATE_DIR").filter(|value| !value.is_empty())
     {
         let selected = PathBuf::from(path);
-        if let Some(rest) = selected.to_str().and_then(|text| text.strip_prefix("~/"))
-            && let Some(home) = std::env::var_os("HOME")
+        if let Some(rest) = selected
+            .to_str()
+            .and_then(|text| text.strip_prefix('~'))
+            .and_then(|text| text.strip_prefix(std::path::is_separator))
+            && let Ok(home) = user_root()
         {
-            return Ok(PathBuf::from(home).join(rest));
+            return Ok(home.join(rest));
         }
         return Ok(selected);
     }

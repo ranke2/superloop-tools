@@ -126,9 +126,9 @@ fn allow(event: &str) -> String {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+    session_core::host::user_root()
+        .ok()
+        .filter(|home| !home.as_os_str().is_empty())
 }
 
 fn pre_invocation(

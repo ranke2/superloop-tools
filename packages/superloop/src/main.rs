@@ -3,11 +3,16 @@ use std::process::ExitCode;
 mod bridges;
 mod command;
 mod dispatch;
+#[cfg(windows)]
+mod host_refusal;
 mod session;
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os();
     let argv0 = arguments.next().unwrap_or_default();
+    // Windows starts a bridge under any letter case; loop names have only lower case.
+    #[cfg(windows)]
+    let argv0 = argv0.to_ascii_lowercase();
     if loop_home::app::argv0_bridge(&argv0).is_none() {
         superloop_machine_output::version_or_exit("superloop", env!("CARGO_PKG_VERSION"), None);
     }

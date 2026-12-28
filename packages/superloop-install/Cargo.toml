@@ -19,13 +19,18 @@ tracing = { workspace = true }
 clap = { workspace = true }
 superloop-source-identity = { workspace = true }
 loop-home = { workspace = true }
-nix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+superloop-cli-common = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

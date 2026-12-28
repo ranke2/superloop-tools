@@ -1,11 +1,15 @@
 //! Observation command routing and metadata publication.
+#[cfg(unix)]
 use crate::{Envelope, identity, launch::entry, observe, process, receipt, record};
 
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use record::Result;
+#[cfg(unix)]
 use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Instant;
 use superloop_machine_output::{ControlPlaneRecord, ExitClass, emit_control_plane_record};
 
@@ -19,6 +23,13 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "the Windows refusal reads the command, not its operands"
+    )
+)]
 enum Command {
     /// Validate completed sealed files with the reviewed isolated parser.
     LengthObserve {
@@ -86,11 +97,26 @@ pub fn main() -> ExitCode {
 fn diagnostic(class: &'static str, exit: ExitClass) -> ExitCode {
     let _ignored = emit_control_plane_record(&ControlPlaneRecord::diagnostic(
         PROGRAM,
-        &entry::failure_message(class),
+        &failure_message(class),
     ));
     exit.exit_code()
 }
 
+/// Name the failure class with the retained campaign and kernel evidence.
+#[cfg(unix)]
+fn failure_message(class: &'static str) -> String {
+    entry::failure_message(class)
+}
+
+/// Name the failure class alone: no command here reaches a campaign or a kernel
+/// call whose evidence could be retained.
+#[cfg(windows)]
+fn failure_message(class: &'static str) -> String {
+    class.into()
+}
+
+/// Close inherited descriptors, parse the arguments and execute the command.
+#[cfg(unix)]
 fn run() -> ExitCode {
     if let Err(class) = process::initialize() {
         return diagnostic(class, ExitClass::Failure);
@@ -116,6 +142,46 @@ fn run() -> ExitCode {
     }
 }
 
+/// Parse the arguments as on Unix, then refuse every command before the
+/// terminal check: nothing is opened, created or started.
+#[cfg(windows)]
+fn run() -> ExitCode {
+    match superloop_machine_output::parse_args_from::<Cli, _, _>(std::env::args_os()) {
+        Ok(cli) => diagnostic(refusal(&cli.command), ExitClass::Usage),
+        Err(control) if emit_control_plane_record(&control.record).is_ok() => control.exit_code(),
+        Err(_) => ExitClass::Failure.exit_code(),
+    }
+}
+
+/// Name the property each command requires and no Windows host provides.
+#[cfg(windows)]
+const fn refusal(command: &Command) -> &'static str {
+    match command {
+        Command::LengthObserve { .. } => {
+            "host-unsupported: length-observe requires systemd-sealed-files"
+        }
+        Command::FormatDiscover { .. } => {
+            "host-unsupported: format-discover requires systemd-sealed-files"
+        }
+        Command::IdentityCheck { .. } => {
+            "host-unsupported: identity-check requires systemd-sealed-files"
+        }
+        Command::CalibrationRun { .. } => {
+            "host-unsupported: calibration-run requires systemd-launcher-confinement"
+        }
+        Command::Completion { .. } => {
+            "host-unsupported: completion requires systemd-launcher-confinement"
+        }
+        Command::Descriptors { .. } => {
+            "host-unsupported: descriptors requires systemd-launcher-confinement"
+        }
+        Command::BarrierRelease { .. } => {
+            "host-unsupported: barrier-release requires systemd-launcher-confinement"
+        }
+    }
+}
+
+#[cfg(unix)]
 fn launcher(command: &Command) -> Option<(entry::Command, &std::path::Path, &str)> {
     match command {
         Command::CalibrationRun {
@@ -135,6 +201,7 @@ fn launcher(command: &Command) -> Option<(entry::Command, &std::path::Path, &str
     }
 }
 
+#[cfg(unix)]
 fn execute(command: &Command, start: Instant) -> Result<()> {
     let launch = launcher(command);
     if let Some((operation, parameters, case)) = launch {
@@ -155,6 +222,7 @@ fn execute(command: &Command, start: Instant) -> Result<()> {
     }
     execute_observation(command, start)
 }
+#[cfg(unix)]
 fn execute_observation(command: &Command, start: Instant) -> Result<()> {
     let (Command::LengthObserve {
         parameters,
@@ -228,6 +296,7 @@ fn execute_observation(command: &Command, start: Instant) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn publish(
     label: &'static str,
     outcome: &'static str,
@@ -251,7 +320,7 @@ fn publish(
     superloop_machine_output::emit_result(&envelope).map_err(|_| "output-write")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod launch_routing_tests {
     use super::*;
     /// ´test:unit:launcher-routing-preserves-role-and-case´

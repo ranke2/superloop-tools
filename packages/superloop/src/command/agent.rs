@@ -1,14 +1,24 @@
 //! Invoke the door's bounded profile directly under the entered loop identity.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{Error, Path, PolicyObservations, Request, Scope, Text, VerdictStatus, text};
 use execute_command::request::Verdict;
 use execute_command::triage::{Profile, RunnerOutcome};
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, fcntl};
+#[cfg(unix)]
 use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 fn failure(request: &Request, status: VerdictStatus, reason: &str) -> Result<Verdict, Error> {
     Ok(execute_command::triage::judge(
@@ -22,6 +32,7 @@ fn failure(request: &Request, status: VerdictStatus, reason: &str) -> Result<Ver
     ))
 }
 
+#[cfg(unix)]
 fn drain(
     reader: &mut impl std::io::Read,
     target: &mut Vec<u8>,
@@ -44,6 +55,7 @@ fn drain(
     }
 }
 
+#[cfg(unix)]
 fn rubric_text(policy: &PolicyObservations<'_>) -> Result<String, Error> {
     let rubric = &policy.rubric.value;
     let bytes = if let Some(text) = rubric["text"].as_str() {
@@ -93,6 +105,7 @@ fn rubric_text(policy: &PolicyObservations<'_>) -> Result<String, Error> {
         .map_err(|_| Error::named("door-rubric-unavailable", "published rubric is not UTF-8"))
 }
 
+#[cfg(any(unix, test))]
 pub(super) fn agent_input(
     request: &Request,
     class: &str,
@@ -108,8 +121,10 @@ pub(super) fn agent_input(
 }
 
 // Every transport error retains cleanup ownership until the profile has exited.
+#[cfg(unix)]
 struct Reap(Child);
 
+#[cfg(unix)]
 impl Drop for Reap {
     fn drop(&mut self) {
         if self.0.try_wait().is_ok_and(|status| status.is_some()) {
@@ -130,6 +145,7 @@ impl Drop for Reap {
     }
 }
 
+#[cfg(unix)]
 fn capture(child: Child, input: &[u8], budget: Duration) -> Result<Option<Vec<u8>>, Error> {
     let mut child = Reap(child);
     let started = Instant::now();
@@ -219,6 +235,8 @@ pub(super) fn judge(
     Ok(verdict)
 }
 
+/// Run the configured agent through the door's bounded profile.
+#[cfg(unix)]
 fn judge_profile(
     policy: &PolicyObservations<'_>,
     request: &Request,
@@ -306,6 +324,35 @@ fn judge_profile(
     verdict(request, rubric, &output, started.elapsed())
 }
 
+/// Refuse a configured agent, because this host has no door agent that runs
+/// under an entered loop's identity. The refusal is no verdict and files nothing.
+#[cfg(windows)]
+fn judge_profile(
+    policy: &PolicyObservations<'_>,
+    request: &Request,
+    _class: &str,
+) -> Result<Verdict, Error> {
+    let config = &policy.rubric.value["agent"];
+    if config["executable"]
+        .as_str()
+        .is_some_and(|program| Path::new(program).is_absolute())
+        && config["model"]
+            .as_str()
+            .is_some_and(|model| !model.trim().is_empty())
+    {
+        return Err(Error::named(
+            "host-unsupported",
+            "command requires door-agent",
+        ));
+    }
+    failure(
+        request,
+        VerdictStatus::AgentFailure,
+        "door-agent-unconfigured",
+    )
+}
+
+#[cfg(unix)]
 fn verdict(
     request: &Request,
     rubric: &Value,

@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 mod cli;
+#[cfg(unix)]
 mod copy;
+#[cfg(unix)]
 mod manifest;
+#[cfg(unix)]
 mod store;
 
 use std::io::{self, Write as _};
@@ -22,16 +25,7 @@ fn main() -> ExitCode {
         );
         cli::parse()
             .map_err(|error| (2, "usage-error", error))
-            .and_then(|config| {
-                store::run(config).map_err(|error| {
-                    let class = if error.downcast_ref::<copy::InputPathRefusal>().is_some() {
-                        "input-path-refused"
-                    } else {
-                        "runtime-error"
-                    };
-                    (1, class, error)
-                })
-            })
+            .and_then(operate)
     });
     let status = match result {
         Ok(report) => {
@@ -59,6 +53,31 @@ fn main() -> ExitCode {
     )
     .and_then(|()| output.flush());
     ExitCode::from(if report.is_ok() { status } else { 1 })
+}
+
+/// Runs the operation on the store and classes its failure.
+#[cfg(unix)]
+fn operate(config: cli::Config) -> OperationResult {
+    store::run(config).map_err(|error| {
+        let class = if error.downcast_ref::<copy::InputPathRefusal>().is_some() {
+            "input-path-refused"
+        } else {
+            "runtime-error"
+        };
+        (1, class, error)
+    })
+}
+
+/// Refuses the operation before any operand is opened: the store account, its reader group and
+/// the owner and mode checks that confine a store exist only on the Linux node.
+#[cfg(windows)]
+fn operate(config: cli::Config) -> OperationResult {
+    let cli::Config { operation, .. } = config;
+    let refusal = match operation {
+        cli::Operation::Prune => "prune requires store-account-confinement",
+        cli::Operation::Admit { .. } => "admit requires store-account-confinement",
+    };
+    Err((2, "host-unsupported", refusal.into()))
 }
 
 fn catch_operation(

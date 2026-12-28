@@ -3,11 +3,15 @@
 use super::*;
 use execute_command::policy::DoorMode;
 use execute_command::request::{LearnedGroup, MatchEvaluation, MatchKey, Verdict};
-use execute_command::snapshot::{PolicySnapshot, SelectedLearned, SelectedPolicy};
+#[cfg(unix)]
+use execute_command::snapshot::SelectedPolicy;
+use execute_command::snapshot::{PolicySnapshot, SelectedLearned};
 
+#[cfg(unix)]
 use super::policy::objects::{PolicyObjects, PolicySelectionRefusal};
 
 /// A selected judgement retains the exact admitted snapshot identity.
+#[cfg(unix)]
 #[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
 #[derive(Debug)]
 pub(super) struct JudgedPolicy {
@@ -16,6 +20,7 @@ pub(super) struct JudgedPolicy {
 }
 
 /// Selection refusals cross the handoff without losing their typed custody cause.
+#[cfg(unix)]
 #[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
 #[derive(Debug)]
 pub(super) enum HandoffError {
@@ -88,6 +93,7 @@ pub(super) fn judge(policy: &PolicySnapshot, request: &Request) -> Result<Verdic
 }
 
 /// Judge one selected observation without rebuilding the inline learned map.
+#[cfg(unix)]
 #[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
 pub(super) fn judge_selected(
     reader: &PolicyObjects,

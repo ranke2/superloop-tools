@@ -1,3 +1,6 @@
+//! Mail notice through an executable loop entry and its process group.
+#![cfg(unix)]
+
 mod support;
 
 use serde_json::{Value, json};

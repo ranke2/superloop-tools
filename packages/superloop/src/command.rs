@@ -2,15 +2,25 @@
 
 mod agent;
 mod judgement;
+#[cfg(unix)]
+mod policy;
+#[cfg(windows)]
+#[path = "command/policy/windows.rs"]
 mod policy;
 mod store;
 
+#[cfg(unix)]
 #[cfg(test)]
 mod protocol_tests;
+#[cfg(windows)]
+#[cfg(test)]
+mod windows_tests;
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,8 +34,11 @@ use execute_command::request::{
     Binding, HygieneObservation, Judgement, Request, Rung, Text, VerdictStatus,
 };
 use execute_command::triage::{Scope, referral};
+#[cfg(unix)]
 use nix::fcntl::{OFlag, open};
+#[cfg(unix)]
 use nix::sys::stat::Mode;
+use request_core::Directory;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,6 +46,7 @@ use store::Store;
 
 /// Shared, already validated policy observations used by direct judgement.
 struct PolicyObservations<'a> {
+    #[cfg_attr(windows, allow(dead_code))] // Only the Unix agent call names the loop.
     loop_name: &'a str,
     registry: &'a execute_command::snapshot::Source,
     modes: &'a execute_command::snapshot::Source,
@@ -49,6 +63,7 @@ impl<'a> PolicyObservations<'a> {
         }
     }
 
+    #[cfg(unix)]
     fn selected(policy: &'a execute_command::snapshot::SmallPolicySnapshot) -> Self {
         Self {
             loop_name: &policy.loop_name,
@@ -99,7 +114,9 @@ struct Authority {
     schema: u32,
     loop_name: String,
     root: PathBuf,
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
     principal: String,
     registration: String,
@@ -228,7 +245,7 @@ fn execute(
     request: Option<Request>,
     authority: &Authority,
     policy: &execute_command::snapshot::PolicySnapshot,
-    directory: &File,
+    directory: &Directory,
 ) -> Result<Value, Error> {
     execute_with(action, input, request, authority, directory, |request| {
         judgement::judge(policy, request)
@@ -236,7 +253,8 @@ fn execute(
 }
 
 /// Exercise the selected reader through the existing direct journal without
-/// changing the installed command dispatch.
+/// changing the installed command dispatch. Its object reader exists on Unix.
+#[cfg(unix)]
 #[allow(dead_code)] // The selected reader remains an inactive command seam.
 fn execute_selected(
     action: &str,
@@ -244,7 +262,7 @@ fn execute_selected(
     request: Option<Request>,
     authority: &Authority,
     reader: &policy::objects::PolicyObjects,
-    directory: &File,
+    directory: &Directory,
 ) -> Result<Value, Error> {
     let (_, digest) = reader
         .admitted_snapshot()
@@ -275,7 +293,7 @@ fn execute_with(
     input: &Value,
     request: Option<Request>,
     authority: &Authority,
-    directory: &File,
+    directory: &Directory,
     decide: impl FnOnce(&Request) -> Result<execute_command::request::Verdict, Error>,
 ) -> Result<Value, Error> {
     if action == "status" && input["binding"].is_null() {

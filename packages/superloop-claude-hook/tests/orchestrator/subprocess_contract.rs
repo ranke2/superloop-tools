@@ -7,6 +7,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 
+use support::host::HostRoots as _;
 use support::{
     NEW_MTIME_NS, NEW_RULEBOOK, OLD_MTIME_NS, OLD_RULEBOOK, TestDir, hook_payload,
     response_context, run_cli, run_hook, run_hook_bytes, run_hook_with_deployed_defaults,
@@ -88,8 +89,117 @@ fn internal_persistence_error_logs_only_a_class_and_fails_open() {
     assert!(log.contains("\"action\":\"internal_error\""));
     assert!(log.contains("\"error\":\"Io\""));
     assert!(!log.contains(OLD_RULEBOOK));
-    assert!(!log.contains(directory.path().to_string_lossy().as_ref()));
+    let fixture = directory.path().file_name().expect("fixture name");
+    assert!(!log.contains(fixture.to_string_lossy().as_ref()));
     assert!(!log.contains("traceback"));
+}
+
+/// ´test:integration:refused-replacement-is-logged-and-the-session-continues´
+#[cfg(windows)]
+#[test]
+fn refused_replacement_is_logged_and_the_session_continues() {
+    let directory = TestDir::new("contract-held-snapshot");
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    directory.mkdir("state");
+    let snapshot = "state/orchestration-snapshot-held-current.md";
+    directory.write(snapshot, b"earlier snapshot");
+    let holder = support::host::hold_against_replacement(&directory.path().join(snapshot));
+
+    let output = run_hook(&directory, &startup(&directory, "held"));
+
+    drop(holder);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    assert_eq!(directory.read(snapshot), b"earlier snapshot");
+    assert!(!directory.exists("state/orchestrator-scope-held.json"));
+    let log = directory.read_string("state/orchestrator.log");
+    let records = support::host::diagnostics(&log);
+    assert_eq!(records.len(), 1, "{log}");
+    assert_eq!(records[0]["action"], "internal_error");
+    assert_eq!(records[0]["error"], "Io");
+    let retried = run_hook(&directory, &startup(&directory, "held"));
+    assert!(response_context(&retried).contains(OLD_RULEBOOK));
+}
+
+/// A held state file stops a change notice after its snapshots are rotated. The
+/// repeated notice leaves the earlier rulebook in the previous snapshot.
+///
+/// ´test:integration:held-state-file-keeps-the-record-while-the-snapshots-advance´
+#[cfg(windows)]
+#[test]
+fn held_state_file_keeps_the_record_while_the_snapshots_advance() {
+    let directory = TestDir::new("contract-held-state");
+    let state = "state/orchestrator-scope-held-state.json";
+    let current = "state/orchestration-snapshot-held-state-current.md";
+    let previous = "state/orchestration-snapshot-held-state-prev.md";
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    let first = run_hook(&directory, &startup(&directory, "held-state"));
+    assert!(response_context(&first).contains(OLD_RULEBOOK));
+    let record = directory.read(state);
+    write_rulebook(&directory.rulebook(), NEW_RULEBOOK, NEW_MTIME_NS);
+    let mut prompt = hook_payload(&directory, "UserPromptSubmit", "held-state");
+    prompt["prompt_id"] = json!("held-prompt");
+    let holder = support::host::hold_against_replacement(&directory.path().join(state));
+
+    let output = run_hook(&directory, &prompt);
+
+    drop(holder);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    assert_eq!(directory.read(state), record);
+    assert_eq!(directory.read(current), NEW_RULEBOOK.as_bytes());
+    assert_eq!(directory.read(previous), OLD_RULEBOOK.as_bytes());
+    let log = directory.read_string("state/orchestrator.log");
+    let records = support::host::diagnostics(&log);
+    assert_eq!(records.len(), 2, "{log}");
+    assert_eq!(records[0]["action"], "injection");
+    assert_eq!(records[1]["action"], "internal_error");
+    assert_eq!(records[1]["error"], "Io");
+
+    let repeated = run_hook(&directory, &prompt);
+
+    assert!(response_context(&repeated).starts_with(&format!(
+        "ORCHESTRATION.md changed (mtime {OLD_MTIME_NS} -> {NEW_MTIME_NS})."
+    )));
+    assert_eq!(directory.state("held-state")["mtime"], NEW_MTIME_NS);
+    assert_eq!(directory.read(current), NEW_RULEBOOK.as_bytes());
+    assert_eq!(directory.read(previous), OLD_RULEBOOK.as_bytes());
+}
+
+/// A colon would name an alternate data stream, and a root without a drive has
+/// no key of its own. Both leave nothing but the diagnostic record.
+///
+/// ´test:integration:refused-host-names-are-logged-and-the-session-continues´
+#[cfg(windows)]
+#[test]
+fn refused_host_names_are_logged_and_the_session_continues() {
+    for (index, (field, value, word)) in [
+        ("session_id", "held:stream", "name-not-representable"),
+        ("cwd", "/c/invented/project", "project-key-unrepresentable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let directory = TestDir::new(&format!("contract-refused-name-{index}"));
+        write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+        let mut payload = startup(&directory, "ordinary");
+        payload[field] = json!(value);
+
+        let output = run_hook_bytes(&directory, payload.to_string().as_bytes(), []);
+
+        assert_eq!(output.status.code(), Some(0), "{value}");
+        assert_eq!(output.stdout, [] as [u8; 0], "{value}");
+        assert_eq!(output.stderr, [] as [u8; 0], "{value}");
+        let log = directory.read_string("state/orchestrator.log");
+        let records = support::host::diagnostics(&log);
+        assert_eq!(records.len(), 1, "{log}");
+        assert_eq!(records[0]["action"], "internal_error");
+        assert_eq!(records[0]["error"], word);
+        let entries = fs::read_dir(directory.state_dir()).expect("state directory");
+        assert_eq!(entries.count(), 1, "{value}");
+    }
 }
 
 /// ´test:integration:unknown-state-field-refuses-without-rewriting-the-record´
@@ -124,8 +234,8 @@ fn unknown_state_field_refuses_without_rewriting_the_record() {
         OLD_RULEBOOK.as_bytes()
     );
     let log = directory.read_string("state/orchestrator.log");
-    let refusal: Value = serde_json::from_str(log.lines().last().expect("refusal log line"))
-        .expect("parse refusal diagnostic");
+    let records = support::host::diagnostics(&log);
+    let refusal = records.last().expect("refusal diagnostic");
     assert_eq!(refusal["action"], "internal_error");
     assert_eq!(refusal["error"], "UnknownStateField");
 }
@@ -193,8 +303,9 @@ fn refusal_log_is_structured_and_omits_configured_path_and_content() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stdout, [] as [u8; 0]);
     assert_eq!(output.stderr, [] as [u8; 0]);
-    let line = directory.read_string("state/orchestrator.log");
-    let value: Value = serde_json::from_str(line.trim_end()).expect("structured log line");
+    let records = support::host::diagnostics(&directory.read_string("state/orchestrator.log"));
+    assert_eq!(records.len(), 1);
+    let value = &records[0];
     assert_eq!(value["action"], "guard4_refusal");
     assert_eq!(value["reason"], "rulebook_missing");
     assert_eq!(value["event"], "SessionStart");
@@ -235,10 +346,10 @@ fn toggle_usage_returns_two_and_never_creates_state() {
         )
         .args(["orchestrator", "--harness", "claude"])
         .args(&arguments)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(project)
         .output()
         .expect("run invalid toggle command");
@@ -264,13 +375,13 @@ fn no_arguments_preserves_shell_toggle_default_status() {
         std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),
     )
     .arg("orchestrator")
-    .env("HOME", directory.home())
+    .user_root(&directory.home())
     .env_remove("ORCHESTRATOR_STATE_DIR")
     .env_remove("CLAUDECODE")
     .env_remove("ANTIGRAVITY_AGENT")
     .env_remove("ANTIGRAVITY_LS_VERSION")
     .env("ORCHESTRATION_FILE", directory.rulebook())
-    .env("PWD", &project)
+    .working_root(&project)
     .current_dir(&project)
     .output()
     .expect("run default status");
@@ -297,10 +408,10 @@ fn no_arguments_preserves_shell_toggle_default_status() {
         )
         .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(&project)
         .output()
         .expect("run explicit status");
@@ -313,9 +424,9 @@ fn no_arguments_preserves_shell_toggle_default_status() {
         )
         .args(["orchestrator", "--harness", "claude"])
         .arg(argument)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
-        .env("PWD", &project)
+        .working_root(&project)
         .output()
         .expect("run changing toggle");
         assert_eq!(output.status.code(), Some(0));
@@ -341,10 +452,10 @@ fn deployed_rulebook_and_state_defaults_derive_from_home() {
     )
     .args(["orchestrator", "--harness", "claude"])
     .arg("status")
-    .env("HOME", &home)
+    .user_root(&home)
     .env_remove("ORCHESTRATOR_STATE_DIR")
     .env_remove("ORCHESTRATION_FILE")
-    .env("PWD", &project)
+    .working_root(&project)
     .current_dir(&project)
     .output()
     .expect("run status with deployed defaults");
@@ -368,8 +479,11 @@ fn hook_uses_deployed_rulebook_and_state_defaults_from_home() {
         .expect("create deployed rulebook directory");
     write_rulebook(&rulebook, OLD_RULEBOOK, OLD_MTIME_NS);
 
-    let output =
-        run_hook_with_deployed_defaults(&directory, &startup(&directory, "deployed-hook-defaults"));
+    let output = run_hook_with_deployed_defaults(
+        &directory,
+        &startup(&directory, "deployed-hook-defaults"),
+        [],
+    );
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr, [] as [u8; 0]);
@@ -380,6 +494,44 @@ fn hook_uses_deployed_rulebook_and_state_defaults_from_home() {
             .is_file()
     );
     assert!(!directory.state_dir().exists());
+}
+
+/// Without a working directory in the payload the process directory counts;
+/// `HOME` and `PWD` select neither a rulebook nor a state directory.
+///
+/// ´test:integration:hook-reads-the-profile-and-ignores-unix-root-variables´
+#[cfg(windows)]
+#[test]
+fn hook_reads_the_profile_and_ignores_unix_root_variables() {
+    let directory = TestDir::new("hook-profile-root");
+    let home = directory.home();
+    let foreign = directory.path().join("foreign");
+    let default_rulebook = ".local/share/orchestration-instance/ORCHESTRATION.md";
+    for (root, text) in [(&home, OLD_RULEBOOK), (&foreign, NEW_RULEBOOK)] {
+        let rulebook = root.join(default_rulebook);
+        fs::create_dir_all(rulebook.parent().expect("rulebook parent"))
+            .expect("create rulebook directory");
+        write_rulebook(&rulebook, text, OLD_MTIME_NS);
+    }
+    let payload =
+        json!({"hook_event_name": "SessionStart", "session_id": "profile", "source": "startup"});
+
+    let output = run_hook_with_deployed_defaults(
+        &directory,
+        &payload,
+        ["HOME", "PWD"].map(|name| (OsString::from(name), foreign.clone().into_os_string())),
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    assert!(response_context(&output).contains(OLD_RULEBOOK));
+    let state = home
+        .join(".local/state/superloop-tools/hook")
+        .join("orchestrator-scope-profile.json");
+    let state: Value =
+        serde_json::from_slice(&fs::read(state).expect("read state")).expect("parse state");
+    assert_eq!(state["cwd"], support::host::spelled(&directory.project()));
+    assert!(!foreign.join(".local/state").exists());
 }
 
 /// ´test:integration:unsupported-event-returns-before-rulebook-or-state-access´

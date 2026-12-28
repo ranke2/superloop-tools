@@ -14,6 +14,8 @@
 //! | Driver launch | 6 | Exact positional argv and child status, ordinary command dispatch, byte-stable prelaunch refusals and the side-effect-free interface query |
 //! | Host priority | 2 | The engine-side relay corrects a stale marker, and the host-side relay establishes one from a stale or absent marker |
 
+#![cfg(unix)]
+
 mod support;
 #[path = "subprocess_contract/termination.rs"]
 mod termination;

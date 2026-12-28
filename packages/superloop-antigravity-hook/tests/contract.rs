@@ -1,6 +1,31 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+/// A cleared Windows environment still names the real profile, so tests bind an invented one.
+const ISOLATED_PROFILE: &[(&str, &str)] = if cfg!(windows) {
+    &[("USERPROFILE", "/fictional/home")]
+} else {
+    &[]
+};
+
+/// Unix names the user root and the working directory in `HOME` and `PWD`.
+#[cfg(unix)]
+fn host_environment(home: &str, cwd: &str) -> [(&'static str, std::ffi::OsString); 2] {
+    [("HOME", home.into()), ("PWD", cwd.into())]
+}
+
+/// Windows names the user root in `USERPROFILE`; the hook takes the project from its payload.
+#[cfg(windows)]
+fn host_environment(home: &str, _cwd: &str) -> [(&'static str, std::ffi::OsString); 2] {
+    [
+        ("USERPROFILE", home.into()),
+        (
+            "SystemRoot",
+            std::env::var_os("SystemRoot").expect("SystemRoot"),
+        ),
+    ]
+}
+
 fn run(input: &serde_json::Value, command: &str) -> std::process::Output {
     run_at(input, command, "/fictional/home", "/fictional/project")
 }
@@ -59,8 +84,7 @@ fn run_bytes_at_env(
     let mut child = Command::new(env!("CARGO_BIN_EXE_superloop-antigravity-hook"))
         .arg(command)
         .env_clear()
-        .env("HOME", home)
-        .env("PWD", cwd)
+        .envs(host_environment(home, cwd))
         .envs(environment.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -99,6 +123,11 @@ impl Drop for Fixture {
     }
 }
 
+fn heartbeat_flag(state: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    let key = session_core::host::project_key(cwd).expect("project key");
+    state.join(format!("heartbeat{key}"))
+}
+
 fn enabled_fixture() -> (
     Fixture,
     std::path::PathBuf,
@@ -111,14 +140,7 @@ fn enabled_fixture() -> (
     std::fs::create_dir_all(&cwd).expect("project");
     let state = home.join(".local/state/superloop-tools/hook/antigravity");
     std::fs::create_dir_all(&state).expect("state");
-    std::fs::write(
-        state.join(format!(
-            "heartbeat{}",
-            cwd.to_string_lossy().replace('/', "-")
-        )),
-        [],
-    )
-    .expect("enabled flag");
+    std::fs::write(heartbeat_flag(&state, &cwd), []).expect("enabled flag");
     (fixture, home, cwd, state)
 }
 
@@ -1079,6 +1101,7 @@ fn antigravity_meson_binds_built_adapter() {
     let mut child = Command::new(adapter)
         .arg("pre-tool-use")
         .env_clear()
+        .envs(ISOLATED_PROFILE.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1107,14 +1130,7 @@ fn antigravity_prompt_authorizes_schedule() {
     std::fs::create_dir_all(&cwd).expect("project");
     let state = home.join(".local/state/superloop-tools/hook/antigravity");
     std::fs::create_dir_all(&state).expect("state");
-    std::fs::write(
-        state.join(format!(
-            "heartbeat{}",
-            cwd.to_string_lossy().replace('/', "-")
-        )),
-        [],
-    )
-    .expect("enabled flag");
+    std::fs::write(heartbeat_flag(&state, &cwd), []).expect("enabled flag");
     let transcript = cwd.join("transcript.jsonl");
     std::fs::write(
         &transcript,
@@ -1152,14 +1168,7 @@ fn antigravity_unreadable_stop_input_fails_open() {
     std::fs::create_dir_all(&cwd).expect("project");
     let state = home.join(".local/state/superloop-tools/hook/antigravity");
     std::fs::create_dir_all(&state).expect("state");
-    std::fs::write(
-        state.join(format!(
-            "heartbeat{}",
-            cwd.to_string_lossy().replace('/', "-")
-        )),
-        [],
-    )
-    .expect("enabled flag");
+    std::fs::write(heartbeat_flag(&state, &cwd), []).expect("enabled flag");
     let home = home.to_str().expect("home UTF-8");
     let cwd = cwd.to_str().expect("cwd UTF-8");
     for retry in [serde_json::json!(false), serde_json::json!("bad")] {
@@ -1199,6 +1208,19 @@ fn antigravity_state_fault_matrix() {
         assert_eq!(result.status.code(), Some(0));
         assert_eq!(result.stdout, b"{}\n");
     }
+    assert_state_occupants_fail_open();
+}
+
+/// Directories in the place of per-session guard files do not trap a Stop event.
+/// (´claim:superloopantigravityhook:unreadable-stop-input-fails-open´)
+/// ´test:integration:antigravity-windows-state-occupants-fail-open´
+#[cfg(windows)]
+#[test]
+fn antigravity_windows_state_occupants_fail_open() {
+    assert_state_occupants_fail_open();
+}
+
+fn assert_state_occupants_fail_open() {
     for occupant in ["guard-count-session", "guard-warn-session"] {
         let (_fixture, home, cwd, state) = enabled_fixture();
         let transcript = cwd.join("transcript.jsonl");
@@ -1281,6 +1303,7 @@ fn antigravity_internal_failure_allows() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_superloop-antigravity-hook"))
         .arg("stop")
         .env_clear()
+        .envs(ISOLATED_PROFILE.iter().copied())
         .env("SUPERLOOP_ANTIGRAVITY_HOOK_TEST_PANIC", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1413,11 +1436,7 @@ fn antigravity_headless_and_off_guard_allow() {
         .stdout,
         b"{\"decision\":\"allow\"}\n"
     );
-    std::fs::remove_file(state.join(format!(
-        "heartbeat{}",
-        cwd.to_string_lossy().replace('/', "-")
-    )))
-    .expect("disable");
+    std::fs::remove_file(heartbeat_flag(&state, &cwd)).expect("disable");
     assert_eq!(
         run_at(&tool, "pre-tool-use", home_text, cwd_text).stdout,
         b"{\"decision\":\"allow\"}\n"
@@ -1553,6 +1572,7 @@ fn antigravity_violation_feedback_and_cap_notice() {
 /// ´claim:superloopantigravityhook:inbox-presence-notice´
 /// (´claim:superloopantigravityhook:turn-start-mail-independent´)
 /// ´test:integration:antigravity-inbox-presence-notice´
+#[cfg(unix)]
 #[test]
 fn antigravity_inbox_presence_notice() {
     let (fixture, home, cwd, state) = enabled_fixture();
@@ -1646,4 +1666,45 @@ fn antigravity_inbox_presence_notice() {
     assert_eq!(failed.stdout, b"{}\n");
     let log = std::fs::read_to_string(state.join("orchestrator.log")).expect("listing failure log");
     assert!(log.contains("LettersListingFailed"));
+}
+
+/// Letter case, separators and the verbatim prefix select the same project flag.
+/// ´test:integration:antigravity-windows-project-spellings-share-one-flag´
+#[cfg(windows)]
+#[test]
+fn antigravity_windows_project_spellings_share_one_flag() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let home = home.to_str().expect("home");
+    let cwd = cwd.to_str().expect("cwd");
+    for spelling in [
+        cwd.to_ascii_uppercase(),
+        cwd.replace('\\', "/"),
+        format!(r"\\?\{cwd}"),
+    ] {
+        let tool = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":"transcript.jsonl","cwd":spelling,"toolCall":{"name":"schedule"}});
+        let denied = run_at(&tool, "pre-tool-use", home, cwd);
+        let decision: serde_json::Value = serde_json::from_slice(&denied.stdout).expect("decision");
+        assert_eq!(decision["decision"], "deny", "{spelling}");
+    }
+}
+
+/// Derived sessions are recognized through either host separator.
+/// ´test:integration:antigravity-windows-derived-transcripts-are-filtered´
+#[cfg(windows)]
+#[test]
+fn antigravity_windows_derived_transcripts_are_filtered() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let home = home.to_str().expect("home");
+    let cwd = cwd.to_str().expect("cwd");
+    for (transcript, expected) in [
+        (format!(r"{cwd}\transcript.jsonl"), "deny"),
+        (format!(r"{cwd}\subagents\transcript.jsonl"), "allow"),
+        (format!("{cwd}/subagents/transcript.jsonl"), "allow"),
+        (format!(r"{cwd}/antigravity-cli\transcript.jsonl"), "allow"),
+    ] {
+        let tool = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule"}});
+        let output = run_at(&tool, "pre-tool-use", home, cwd);
+        let decision: serde_json::Value = serde_json::from_slice(&output.stdout).expect("decision");
+        assert_eq!(decision["decision"], expected, "{transcript}");
+    }
 }

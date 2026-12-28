@@ -2,13 +2,25 @@ use std::fs;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+/// Clear the environment and name the fixture as user and working root.
+#[cfg(unix)]
+fn isolate<'a>(command: &'a mut Command, home: &std::path::Path) -> &'a mut Command {
+    command.env_clear().env("HOME", home).env("PWD", home)
+}
+
+/// Clear the environment and name the fixture as profile directory. Without
+/// `USERPROFILE` the child would write into the profile of the account.
+#[cfg(windows)]
+fn isolate<'a>(command: &'a mut Command, home: &std::path::Path) -> &'a mut Command {
+    command.env_clear().env("USERPROFILE", home).env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("SystemRoot"),
+    )
+}
+
 fn command(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_superloop"));
-    command
-        .env_clear()
-        .env("HOME", home)
-        .env("PWD", home)
-        .current_dir(home);
+    isolate(&mut command, home).current_dir(home);
     command
 }
 
@@ -262,11 +274,7 @@ fn neutral_heartbeat_decisions_agree_with_adapter_verdicts() {
         if !enabled {
             assert_eq!(terminal, "AllowSilent");
         }
-        let mut hook = Command::new(&adapter)
-            .arg("stop")
-            .env_clear()
-            .env("HOME", home.path())
-            .env("PWD", home.path())
+        let mut hook = isolate(Command::new(&adapter).arg("stop"), home.path())
             .current_dir(home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -310,13 +318,13 @@ fn neutral_orchestrator_and_adapter_publish_the_same_rulebook_decision() {
         .expect("neutral decision");
     assert!(output.status.success(), "{output:?}");
     let neutral: serde_json::Value = serde_json::from_slice(&output.stdout).expect("decision");
-    let mut child = Command::new(
-        std::env::var_os("SUPERLOOP_TEST_CLAUDE_HOOK").expect("SUPERLOOP_TEST_CLAUDE_HOOK"),
+    let mut child = isolate(
+        Command::new(
+            std::env::var_os("SUPERLOOP_TEST_CLAUDE_HOOK").expect("SUPERLOOP_TEST_CLAUDE_HOOK"),
+        )
+        .arg("session-start"),
+        home.path(),
     )
-    .arg("session-start")
-    .env_clear()
-    .env("HOME", home.path())
-    .env("PWD", home.path())
     .env("ORCHESTRATION_FILE", &rulebook)
     .env("ORCHESTRATOR_STATE_DIR", home.path().join("adapter-state"))
     .env("ENTER_LOOP_REGISTRY", home.path().join("absent-registry"))
@@ -373,6 +381,7 @@ fn neutral_session_rejects_harness_payload_and_help_lists_subjects() {
 /// Private bridges copy the root bytes, repeat unchanged and select bridge dispatch before version handling.
 /// ´claim:session:bridges-copy-root-and-dispatch-by-name´
 /// ´test:integration:bridge-install-copies-the-root-and-repeats-without-changes´
+#[cfg(unix)]
 #[test]
 fn bridge_install_copies_the_root_and_repeats_without_changes() {
     let home = tempfile::tempdir().expect("fixture");
@@ -411,4 +420,195 @@ fn bridge_install_copies_the_root_and_repeats_without_changes() {
         !String::from_utf8_lossy(&output.stderr).contains("\"kind\":\"version\""),
         "bridge must dispatch before root version handling"
     );
+}
+
+/// Names in a state directory as the filesystem stores them. Opening a file
+/// ignores letter case, so only the listed name shows which key was derived.
+#[cfg(windows)]
+fn stored_names(state: &std::path::Path) -> Vec<String> {
+    fs::read_dir(state)
+        .expect("state")
+        .map(|entry| {
+            let name = entry.expect("state entry").file_name();
+            name.into_string().expect("Unicode name")
+        })
+        .collect()
+}
+
+/// Every spelling of one directory switches and reads the same flag.
+/// ´claim:session:windows-spellings-of-one-directory-share-one-flag´
+/// ´test:integration:windows-session-switches-share-one-flag-per-directory´
+#[cfg(windows)]
+#[test]
+fn windows_session_switches_share_one_flag_per_directory() {
+    let home = tempfile::tempdir().expect("fixture");
+    let project = home.path().join("Project Folder");
+    fs::create_dir(&project).expect("project");
+    let text = project.to_str().expect("Unicode fixture");
+    let spellings = [
+        text.to_owned(),
+        text.to_ascii_uppercase(),
+        text.replace('\\', "/"),
+        format!("{text}\\"),
+    ];
+    let state = home.path().join(".local/state/superloop-tools/hook");
+    let run = |subject: &str, action: &str, spelling: &str| {
+        let output = command(home.path())
+            .args([subject, action, "--harness", "claude"])
+            .current_dir(spelling)
+            .output()
+            .expect("toggle");
+        assert!(output.status.success(), "{subject} {action}: {output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    for (subject, set, clear, status) in [
+        ("heartbeat", "on", "off", "ON [claude]"),
+        ("orchestrator", "off", "on", "OFF [claude]"),
+    ] {
+        run(subject, set, text);
+        let expected = stored_names(&state);
+        assert_eq!(expected.len(), 1, "{expected:?}");
+        assert!(expected[0].ends_with("-Project Folder"), "{expected:?}");
+        for writer in &spellings {
+            // An existing file would keep its name whatever key the writer derives.
+            run(subject, clear, text);
+            assert!(stored_names(&state).is_empty(), "{writer}");
+            run(subject, set, writer);
+            assert_eq!(stored_names(&state), expected, "{writer}");
+            for reader in &spellings {
+                let shown = run(subject, "status", reader);
+                assert!(shown.starts_with(status), "{writer} {reader}: {shown}");
+            }
+        }
+        for writer in &spellings {
+            run(subject, set, text);
+            run(subject, clear, writer);
+            assert!(stored_names(&state).is_empty(), "{writer}");
+        }
+    }
+}
+
+/// A directory whose key exceeds one file name refuses by name without state.
+/// ´claim:session:windows-overlong-project-key-refuses-without-state´
+/// ´test:integration:windows-session-refuses-an-unrepresentable-directory´
+#[cfg(windows)]
+#[test]
+fn windows_session_refuses_an_unrepresentable_directory() {
+    // Longer than a key may be, yet short enough for a working directory.
+    const LENGTH: usize = 240;
+    let home = tempfile::tempdir().expect("fixture");
+    let base = home.path().to_str().expect("Unicode fixture");
+    let project = home
+        .path()
+        .join("p".repeat(LENGTH - 1 - base.encode_utf16().count()));
+    fs::create_dir(&project).expect("project");
+    for (subject, action) in [
+        ("heartbeat", "on"),
+        ("heartbeat", "off"),
+        ("heartbeat", "status"),
+        ("orchestrator", "on"),
+        ("orchestrator", "off"),
+    ] {
+        let output = command(home.path())
+            .args([subject, action, "--harness", "claude"])
+            .current_dir(&project)
+            .output()
+            .expect("toggle");
+        assert_eq!(output.status.code(), Some(2), "{subject} {action}");
+        assert_eq!(output.stdout, b"", "{subject} {action}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("superloop {subject}: project-key-unrepresentable\n")
+        );
+        assert!(!home.path().join(".local").exists(), "{subject} {action}");
+    }
+}
+
+/// The profile directory is the user root, also behind a leading tilde; `HOME`
+/// and `PWD` select nothing.
+/// ´claim:session:windows-state-follows-the-profile-and-not-home-or-pwd´
+/// ´test:integration:windows-session-state-lies-below-the-profile´
+#[cfg(windows)]
+#[test]
+fn windows_session_state_lies_below_the_profile() {
+    let home = tempfile::tempdir().expect("fixture");
+    let foreign = tempfile::tempdir().expect("foreign root");
+    for (configured, directory) in [
+        (None, ".local/state/superloop-tools/hook"),
+        (Some("~/slash"), "slash"),
+        (Some(r"~\backslash"), "backslash"),
+    ] {
+        let mut switch = command(home.path());
+        switch
+            .args(["orchestrator", "off", "--global", "--harness", "claude"])
+            .env("HOME", foreign.path())
+            .env("PWD", foreign.path());
+        if let Some(configured) = configured {
+            switch.env("ORCHESTRATOR_STATE_DIR", configured);
+        }
+        let output = switch.output().expect("toggle");
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            home.path()
+                .join(directory)
+                .join("orchestrator-disabled-GLOBAL")
+                .is_file(),
+            "{directory}"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(foreign.path()).expect("foreign root").count(),
+        0
+    );
+}
+
+/// The adapter sees a switch that was set from another spelling of its project.
+/// ´claim:session:windows-adapter-reads-a-switch-set-under-another-spelling´
+/// ´test:integration:windows-switch-and-adapter-share-one-project-state´
+#[cfg(windows)]
+#[test]
+fn windows_switch_and_adapter_share_one_project_state() {
+    let adapter = std::env::var_os("SUPERLOOP_TEST_CLAUDE_HOOK")
+        .expect("SUPERLOOP_TEST_CLAUDE_HOOK must bind the built adapter");
+    let home = tempfile::tempdir().expect("fixture");
+    let project = home.path().join("Project Folder");
+    fs::create_dir(&project).expect("project");
+    let transcript = home.path().join("transcript.jsonl");
+    fs::write(&transcript, b"").expect("empty transcript");
+    let switched = project
+        .to_str()
+        .expect("Unicode fixture")
+        .to_ascii_uppercase();
+    for (action, blocks) in [("on", true), ("off", false)] {
+        let toggle = command(home.path())
+            .args(["heartbeat", action, "--harness", "claude"])
+            .current_dir(&switched)
+            .output()
+            .expect("toggle");
+        assert!(toggle.status.success(), "{toggle:?}");
+        if blocks {
+            let names = stored_names(&home.path().join(".local/state/superloop-tools/hook"));
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert!(names[0].ends_with("-Project Folder"), "{names:?}");
+        }
+        let mut hook = isolate(Command::new(&adapter).arg("stop"), home.path())
+            .current_dir(&project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("adapter");
+        let payload = serde_json::json!({"hook_event_name":"Stop","cwd":project,"session_id":"adapter","transcript_path":transcript});
+        hook.stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("payload");
+        let reply = hook.wait_with_output().expect("reply");
+        assert_eq!(
+            reply.status.code() == Some(2),
+            blocks,
+            "{action}: {reply:?}"
+        );
+    }
 }

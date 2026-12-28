@@ -1,4 +1,6 @@
 //! A small synthetic supervisor proves only the fixture side of the protocol.
+#![cfg(unix)]
+
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};

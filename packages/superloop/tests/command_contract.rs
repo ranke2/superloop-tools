@@ -1,3 +1,5 @@
+//! Refusals of the direct command entry.
+
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -40,8 +42,10 @@ fn direct_command_unknown_envelope_refuses_before_identity_lookup() {
     );
 }
 
+/// Windows has the same case in `windows_command.rs`.
 /// ´claim:command:direct-command-caller-environment-cannot-select-loop-identity´
 /// ´test:integration:direct-command-caller-environment-cannot-select-loop-identity´
+#[cfg(unix)]
 #[test]
 fn direct_command_caller_environment_cannot_select_loop_identity() {
     let caller = nix::unistd::User::from_uid(nix::unistd::geteuid())

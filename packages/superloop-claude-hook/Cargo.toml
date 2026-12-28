@@ -15,12 +15,13 @@ release-group = "claude-hook"
 [dependencies]
 superloop-machine-output.workspace = true
 tracing = { workspace = true }
-superloop-cli-common.workspace = true
 loop-home.workspace = true
 session-core.workspace = true
-nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+superloop-cli-common.workspace = true
 
 [lints]
 workspace = true
@@ -33,6 +34,12 @@ harness = false
 [dev-dependencies]
 petgraph.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+superloop-test-support.workspace = true
+
 [[test]]
 name = "heartbeat_graph_contract"
 path = "tests/heartbeat/graph_contract.rs"
@@ -40,6 +47,10 @@ path = "tests/heartbeat/graph_contract.rs"
 [[test]]
 name = "heartbeat_letters_contract"
 path = "tests/heartbeat/letters_contract.rs"
+
+[[test]]
+name = "heartbeat_letters_windows_contract"
+path = "tests/heartbeat/letters_windows_contract.rs"
 
 [[test]]
 name = "heartbeat_oracle_fixtures"
@@ -81,3 +92,7 @@ path = "tests/orchestrator/project_root_identity.rs"
 [[test]]
 name = "orchestrator_subprocess_contract"
 path = "tests/orchestrator/subprocess_contract.rs"
+
+[[test]]
+name = "windows_permission"
+path = "tests/windows_permission.rs"

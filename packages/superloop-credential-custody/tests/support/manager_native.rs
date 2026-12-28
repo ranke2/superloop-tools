@@ -1,11 +1,15 @@
 //! Test-only manager CLI peer: records vectors and supplies synthetic metadata.
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 fn main() {
     if run().is_err() {
         std::process::exit(71);
     }
 }
+#[cfg(unix)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let image = std::env::current_exe()?;
     let root = image.parent().ok_or("parent")?;
@@ -107,12 +111,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn unsafe_fd(fd: i32) -> bool {
     // SAFETY: scalar metadata query; the test peer never reads inherited bytes.
     unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFD) >= 0 }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn signal_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 2 {
@@ -135,6 +141,7 @@ fn signal_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn stopped_fixture(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::fd::FromRawFd as _;
@@ -160,6 +167,7 @@ fn stopped_fixture(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn control_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
@@ -176,4 +184,11 @@ fn control_client(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     stream.read_to_end(&mut response)?;
     std::io::stdout().write_all(&response)?;
     Ok(())
+}
+
+/// Always fails with status 2: only the Unix tests start this peer, and its
+/// observations need Linux means.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(2)
 }

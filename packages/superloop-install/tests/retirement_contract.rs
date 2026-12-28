@@ -1,3 +1,7 @@
+//! Retirement and retained sets under POSIX owners, modes and symlinks. The Windows
+//! contract of these commands has its own file.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};

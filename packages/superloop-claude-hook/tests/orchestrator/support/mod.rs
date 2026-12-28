@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "../../host_support/mod.rs"]
+pub mod host;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -8,13 +11,14 @@ use std::process::{ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use host::{HostRoots as _, stored_nanos};
 use serde_json::Value;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-pub const OLD_MTIME_NS: u64 = 1_700_000_000_123_456_789;
-pub const NEW_MTIME_NS: u64 = 1_700_000_010_987_654_321;
-pub const THIRD_MTIME_NS: u64 = 1_700_000_020_333_222_111;
+pub const OLD_MTIME_NS: u64 = stored_nanos(1_700_000_000_123_456_789);
+pub const NEW_MTIME_NS: u64 = stored_nanos(1_700_000_010_987_654_321);
+pub const THIRD_MTIME_NS: u64 = stored_nanos(1_700_000_020_333_222_111);
 pub const OLD_RULEBOOK: &str = "# Fixture rules\n\nKeep evidence exact.\n";
 pub const NEW_RULEBOOK: &str = "# Fixture rules\n\nKeep evidence exact and bounded.\n";
 
@@ -31,6 +35,8 @@ impl TestDir {
             std::process::id()
         ));
         fs::create_dir(&path).expect("create isolated test directory");
+        // Host programs name roots in their resolved spelling.
+        let path = session_core::host::resolved(&path).expect("resolve fixture root");
         Self { path }
     }
 
@@ -164,16 +170,21 @@ pub fn run_hook(directory: &TestDir, payload: &Value) -> Output {
 #[must_use]
 // Only retained-binary scenarios call this helper; the adapter shares the module.
 #[allow(clippy::option_env_unwrap)]
-pub fn run_hook_with_deployed_defaults(directory: &TestDir, payload: &Value) -> Output {
+pub fn run_hook_with_deployed_defaults<const N: usize>(
+    directory: &TestDir,
+    payload: &Value,
+    environment: [(OsString, OsString); N],
+) -> Output {
     let payload = localized_fixture_payload(directory, payload);
     let project = directory.project();
     let mut child = Command::new(env!("CARGO_BIN_EXE_superloop-claude-hook"))
         .arg("session-start")
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env_remove("ORCHESTRATOR_STATE_DIR")
         .env_remove("ORCHESTRATION_FILE")
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(&project)
+        .envs(environment)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -247,10 +258,10 @@ pub fn run_hook_bytes<const N: usize>(
     let mut command = Command::new(binary);
     command
         .arg(argument)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(&project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -273,10 +284,10 @@ pub fn run_cli<const N: usize>(directory: &TestDir, arguments: [&str; N]) -> Out
     Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"))
         .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(&project)
         .output()
         .expect("run toggle command")
@@ -290,11 +301,11 @@ pub fn run_cli_at<const N: usize>(directory: &TestDir, arguments: [&str; N], cwd
     Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"))
         .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", cwd)
         .current_dir(project)
+        .working_root(cwd)
         .output()
         .expect("run toggle command at fixture cwd")
 }

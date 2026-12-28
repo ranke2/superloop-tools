@@ -15,21 +15,24 @@ release-group = "superloop"
 
 [dependencies]
 superloop-machine-output.workspace = true
-tracing = { workspace = true }
-execute-command.workspace = true
-request-core.workspace = true
-nix.workspace = true
 loop-home.workspace = true
 session-core.workspace = true
 superloop-cli-common.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-tempfile.workspace = true
+execute-command.workspace = true
+request-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tracing = { workspace = true }
+nix.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 toml.workspace = true
 libc.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

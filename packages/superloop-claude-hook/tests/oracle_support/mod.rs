@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "../host_support/mod.rs"]
+pub mod host;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -8,13 +11,14 @@ use std::process::{ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use host::{HostRoots as _, stored_nanos};
 use serde_json::Value;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-pub const OLD_MTIME_NS: u64 = 1_700_000_000_123_456_789;
-pub const NEW_MTIME_NS: u64 = 1_700_000_010_987_654_321;
-pub const THIRD_MTIME_NS: u64 = 1_700_000_020_333_222_111;
+pub const OLD_MTIME_NS: u64 = stored_nanos(1_700_000_000_123_456_789);
+pub const NEW_MTIME_NS: u64 = stored_nanos(1_700_000_010_987_654_321);
+pub const THIRD_MTIME_NS: u64 = stored_nanos(1_700_000_020_333_222_111);
 pub const OLD_RULEBOOK: &str = "# Fixture rules\n\nKeep evidence exact.\n";
 pub const NEW_RULEBOOK: &str = "# Fixture rules\n\nKeep evidence exact and bounded.\n";
 
@@ -31,6 +35,8 @@ impl TestDir {
             std::process::id()
         ));
         fs::create_dir(&path).expect("create isolated test directory");
+        // Host programs name roots in their resolved spelling.
+        let path = session_core::host::resolved(&path).expect("resolve fixture root");
         Self { path }
     }
 
@@ -199,10 +205,10 @@ pub fn run_hook_bytes<const N: usize>(
     let mut command = Command::new(binary);
     command
         .arg(argument)
-        .env("HOME", directory.home())
+        .user_root(&directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
         .env("ORCHESTRATION_FILE", directory.rulebook())
-        .env("PWD", &project)
+        .working_root(&project)
         .current_dir(&project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -991,16 +991,17 @@ pub(super) fn verify(file: &File, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::needless_pass_by_value)] // The Windows form closes the source for the move.
 pub(super) fn move_verified(
     parent: &File,
     leaf: &Path,
-    source: &File,
+    source: File,
     recovery: &File,
     destination: &Path,
     entry: &Entry,
 ) -> Result<()> {
-    verify(source, entry)?;
-    let opened = owned_file(source)?;
+    verify(&source, entry)?;
+    let opened = owned_file(&source)?;
     let named = fstatat(parent, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|cause| error("inspect retirement source name", cause))?;
     if named.st_dev != opened.dev() || named.st_ino != opened.ino() {

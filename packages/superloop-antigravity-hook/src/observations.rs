@@ -501,11 +501,43 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
     entries
 }
 
+/// Ask for inbox presence through the public loop entry.
+///
+/// A refusal of the host keeps its name; only the Windows entry returns one. Every
+/// other failure can carry paths and foreign output and is reduced to one phrase.
+fn inbox_presence(home: &Path, loop_name: &str, inbox: &Path) -> Result<Vec<u8>, String> {
+    loop_home::entry_listing::run(home, loop_name, inbox)
+        .map(|output| output.stdout)
+        .map_err(|error| {
+            if error.starts_with("host-unsupported: ") {
+                error
+            } else {
+                "entry failed".to_owned()
+            }
+        })
+}
+
+/// A registry that cannot be loaded, refused or absent, names no loop.
+#[cfg(unix)]
+const fn without_registry(_path: &Path) -> Listing {
+    Listing::Empty
+}
+
+/// Only a registry that is proven absent names no loop. Any other one was refused; the
+/// refusal can carry paths and file content and is reduced to one phrase.
+#[cfg(windows)]
+fn without_registry(path: &Path) -> Listing {
+    match std::fs::symlink_metadata(path) {
+        Err(lookup) if session_core::host::proves_absence(path, &lookup) => Listing::Empty,
+        _ => listing_failure("loop registry refused"),
+    }
+}
+
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn inspect_letters(cwd: &str, home: &Path) -> Listing {
     let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
     let Ok(registry) = loop_home::load_registry(&path) else {
-        return Listing::Empty;
+        return without_registry(&path);
     };
     let root = session_core::project_root::project_root(Path::new(cwd), Some(home));
     let rows = registry.rows(home);
@@ -518,11 +550,20 @@ pub(crate) fn inspect_letters(cwd: &str, home: &Path) -> Listing {
     if matching.next().is_some() {
         return listing_failure("ambiguous project");
     }
+    // The mail of such a loop lies in its private area; a folder left at the profile path
+    // would answer for the wrong inbox.
+    #[cfg(windows)]
+    if row.boundary == loop_home::registry::Boundary::EntryService {
+        return listing_failure(
+            "host-unsupported: inbox listing requires the inbox inside the area",
+        );
+    }
     let inbox = row.home.join("mail/inbox");
-    let Ok(output) = loop_home::entry_listing::run(home, &row.name, &inbox) else {
-        return listing_failure("entry failed");
+    let presence = match inbox_presence(home, &row.name, &inbox) {
+        Ok(presence) => presence,
+        Err(reason) => return listing_failure(&reason),
     };
-    match output.stdout.as_slice() {
+    match presence.as_slice() {
         b"1\n" => Listing::Notice,
         b"" => Listing::Empty,
         b"unavailable\n" => listing_failure("mail inbox unavailable"),

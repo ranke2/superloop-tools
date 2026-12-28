@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use support::host::{self, spelled};
 use support::{OLD_MTIME_NS, OLD_RULEBOOK, TestDir, run_cli_at, run_hook_bytes, write_rulebook};
 
 fn create_git_directory(root: &Path) {
@@ -14,10 +15,9 @@ fn create_git_directory(root: &Path) {
 }
 
 fn project_flag(directory: &TestDir, cwd: &Path) -> PathBuf {
-    directory.state_dir().join(format!(
-        "orchestrator-disabled{}",
-        cwd.to_string_lossy().replace('/', "-")
-    ))
+    directory
+        .state_dir()
+        .join(format!("orchestrator-disabled{}", host::project_key(cwd)))
 }
 
 fn startup(cwd: &Path, session: &str) -> Value {
@@ -85,10 +85,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     create_git_directory(&root);
 
     let toggle = run_cli_at(&directory, ["off"], &root);
-    let expected_name = format!(
-        "orchestrator-disabled{}",
-        root.to_string_lossy().replace('/', "-")
-    );
+    let expected_name = format!("orchestrator-disabled{}", host::project_key(&root));
     let expected = directory.state_dir().join(&expected_name);
 
     assert_eq!(toggle.status.code(), Some(0));
@@ -163,11 +160,7 @@ fn cwd_outside_home_walks_unbounded_to_nearest_project() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!(
-            "orchestrator OFF [claude] for {}\n",
-            project.to_string_lossy()
-        )
-        .into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", spelled(&project)).into_bytes()
     );
     assert!(project_flag(&directory, &project).exists());
 }
@@ -202,6 +195,7 @@ fn empty_hook_cwd_is_returned_without_filesystem_probe() {
 }
 
 /// ´test:integration:empty-pwd-falls-back-to-marked-process-directory´
+#[cfg(unix)]
 #[test]
 fn empty_pwd_falls_back_to_marked_process_directory() {
     let directory = TestDir::new("empty-cwd");
@@ -219,6 +213,51 @@ fn empty_pwd_falls_back_to_marked_process_directory() {
     );
     assert!(project_flag(&directory, &project).exists());
     assert!(!directory.state_dir().join("orchestrator-disabled").exists());
+}
+
+/// A switch set from another letter case silences every spelling of its project
+/// and no other project.
+///
+/// ´test:integration:spellings-of-one-directory-share-one-injection-switch´
+#[cfg(windows)]
+#[test]
+fn spellings_of_one_directory_share_one_injection_switch() {
+    let directory = TestDir::new("switch-spellings");
+    let root = directory.home().join("Project");
+    let other = directory.home().join("Other");
+    create_git_directory(&root);
+    create_git_directory(&other);
+    write_rulebook(&directory.rulebook(), OLD_RULEBOOK, OLD_MTIME_NS);
+    let stored = spelled(&root);
+    let upper = stored.to_ascii_uppercase();
+
+    let off = run_cli_at(&directory, ["off"], Path::new(&upper));
+
+    assert_eq!(off.status.code(), Some(0));
+    assert_eq!(
+        off.stdout,
+        format!("orchestrator OFF [claude] for {stored}\n").into_bytes()
+    );
+    for (cwd, silent) in [
+        (stored.clone(), true),
+        (upper, true),
+        (stored.replace('\\', "/"), true),
+        (format!("{stored}\\"), true),
+        (spelled(&other), false),
+    ] {
+        let hook = run_fixture_hook(&directory, &startup(Path::new(&cwd), "spellings"));
+        assert_eq!(hook.status.code(), Some(0), "{cwd}");
+        assert_eq!(hook.stdout.is_empty(), silent, "{cwd}");
+        assert_eq!(
+            directory.exists("state/orchestrator-scope-spellings.json"),
+            !silent,
+            "{cwd}"
+        );
+        // A refused spelling is silent as well, but it leaves a record.
+        let log = std::fs::read_to_string(directory.state_dir().join("orchestrator.log"))
+            .unwrap_or_default();
+        assert_eq!(host::diagnostics(&log).is_empty(), silent, "{cwd}: {log}");
+    }
 }
 
 /// ´test:integration:session-record-keeps-raw-subdirectory-working-directory´

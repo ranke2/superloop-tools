@@ -1,5 +1,7 @@
 # Ordinary inbox waiting · `guide:superloopclaudehook:ordinary-inbox-waiting`
 
+This recipe is for Linux: it needs Bash, the loop entry and, for prompt notices, `inotifywait`. Windows has a loop entry and no watcher recipe; there the notices at the three hook events report mail.
+
 At session start the loop starts or resumes its Sonnet inbox watcher independently of heartbeat and lane watchers. Stop a dead watcher before replacing it. Run the recipe below through the ordinary loop entry, with the loop inbox as the first argument and a bounded listing interval of 30 seconds as the second: `superloop enter LOOP -- /bin/bash -s -- HOST_LOOP_HOME/mail/inbox 30`. Supply the recipe on standard input. A worker uses its own `/mail/inbox` instead. The entry supplies the actor's identity and mailbox group.
 
 The watcher hands back only `You've got mail.` and waits for the session to resume it. On that resume it runs the recipe again; a repeated notice is harmless. The session chooses whether to use ordinary `ls`, `cat` and `mv` to read or move a letter into `read`. A notice does not authorize a lane resume, provide sender authority, or create a HOLD/RELEASE queue. Journal verification remains required for steering.
