@@ -1,14 +1,20 @@
 //! The four commands of `worker-run`, in the order and with the messages of the Unix
 //! launcher.
 //!
-//! The commands run inside their loop. The program that the owner calls
-//! reads the registry and starts itself again through the installed `superloop-entry.exe`,
-//! which alone asks the entry service. The started copy carries [`ENTERED`], never enters
-//! again, and works only with the loop's marker in its own token. A foreign program in the
-//! place of the entry program therefore yields a refusal and no unseparated worker.
+//! The entry service is not offered, so every command that enters refuses: the entry program
+//! of this tree refuses the service strength, and behind an older one the question for the
+//! loop home refuses. The rest of this text describes the code behind those refusals.
 //!
-//! `watch` only reads what `launch` published. In a loop with an entry service it enters all
-//! the same, because the folders above that record are closed to every other process.
+//! The commands run inside their loop. The program that the owner calls reads the registry and
+//! starts itself again through the configured `superloop-entry.exe`, which alone asks the
+//! entry service. The started copy carries [`ENTERED`], never enters again, and works only
+//! with the loop's marker in its own token. A foreign program in the place of the entry
+//! program therefore starts no unseparated worker through this copy. Its status is passed on
+//! like that of the entry program, so a success from it proves no work.
+//!
+//! `watch` only reads what `launch` published. In a loop with the boundary `entry-service` it
+//! enters all the same, because the folders above that record are closed to every other
+//! process.
 //!
 //! The process of `launch` is the monitor. After an orderly launch a free lifetime lock
 //! shows that every process seen in the worker's unit has ended. The unit of a launcher
@@ -59,7 +65,7 @@ use crate::watch::{Child, Outcome, child_state, evaluate, lock_child, snapshot};
 
 /// First word of the copy that runs inside the loop.
 pub const ENTERED: &str = "_entered";
-/// File name of the installed entry program.
+/// File name that the configured entry program must have.
 const ENTRY_PROGRAM: &str = "superloop-entry.exe";
 /// Any clock stamp has as many digits, so a name that fits with this one fits every claim.
 const STAMP_FORM: &str = "1000000000000000000";
@@ -81,7 +87,7 @@ pub struct Environment {
     pub caller_home: PathBuf,
     /// The one registry file named by the entry's variable or default.
     pub registry: PathBuf,
-    /// The installed entry program, once `RUN_WORKER_ENTRY_BIN` names it.
+    /// The configured entry program, once `RUN_WORKER_ENTRY_BIN` names it.
     pub entry: Option<PathBuf>,
     /// The git program, once `RUN_WORKER_GIT_BIN` names it.
     pub git: Option<PathBuf>,
@@ -151,7 +157,7 @@ pub trait Host {
     /// Name the home of the loop, whose mark is given, with the way to open it.
     ///
     /// # Errors
-    /// The refusal of the installed entry program, or its absence.
+    /// The refusal of [`private_home`], which names no home for the boundary `entry-service`.
     fn home(&mut self, selected: &LoopRecord, mark: &Principal) -> Result<Place, WorkerError>;
 
     /// Supply the sign-in of a worker.
@@ -425,7 +431,8 @@ fn command(label: &str, argv: Vec<String>, io: IoMode) -> Result<CommandSpec, Wo
     })
 }
 
-/// Name the installed entry program.
+/// Name the configured entry program. Its file name and who can replace it are checked, not
+/// that it was installed.
 fn entry_program<'a>(lane: &Lane<'a>) -> Result<&'a Path, WorkerError> {
     let entry = lane.environment.entry.as_deref();
     if entry.is_some_and(|path| {
@@ -448,8 +455,9 @@ fn entry_program<'a>(lane: &Lane<'a>) -> Result<&'a Path, WorkerError> {
 /// Run the command line inside its loop and pass its status on.
 ///
 /// Only the service strength gives a process the mark of its loop, so no other strength is
-/// requested and none replaces it. A registry row cannot name the lock strength. The entry
-/// program writes its own refusal line and ends with status two.
+/// requested and none replaces it. A row with the boundary lock refuses, because its area
+/// would stay open for the whole run. The entry program writes its own refusal line and ends
+/// with status two.
 fn enter<H: Host>(
     lane: &Lane<'_>,
     arguments: &[OsString],
@@ -492,8 +500,9 @@ fn enter<H: Host>(
 /// therefore takes the area's rule, which has no entry for the owner's account, and a row of
 /// a worker adds the entry of that worker alone.
 ///
-/// The entry program names the area, because the platform layer does not. The configured
-/// program and the installed one must name the same folder.
+/// [`private_home`] refuses the boundary `entry-service`, so the steps after that question
+/// are reached only with a [`Host`] that names an area, as in the tests. The configured entry
+/// program must then name the same folder, because the platform layer names none.
 fn enter_area<H: Host>(lane: &mut Lane<'_>, host: &mut H) -> Result<LoopPrincipals, WorkerError> {
     let loop_name = &lane.selected.name;
     let common = host.enter(&lane.command, loop_name)?;

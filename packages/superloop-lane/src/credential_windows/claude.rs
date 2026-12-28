@@ -104,7 +104,10 @@ fn entry_refusal(command: &str, loop_name: &str, error: &IdentityError) -> LaneE
 }
 
 /// Answer one request of the private word `_claude-provider`, which a loop's entry
-/// starts. The profile folder of the entered process is the loop's private home.
+/// starts.
+///
+/// The home is the profile directory that the environment of the process names; nothing
+/// here checks that it is the loop's private home.
 ///
 /// # Errors
 ///

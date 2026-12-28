@@ -14,9 +14,7 @@ use std::process::{Command, Output};
 use superloop_cli_common::platform::access::{AccessPolicy, create_dir_with, create_new_with};
 use superloop_cli_common::platform::dir::Dir;
 use superloop_cli_common::platform::identity::Principal;
-use superloop_cli_common::platform::process::{
-    CommandLine, all_processes, program_files_directory,
-};
+use superloop_cli_common::platform::process::{CommandLine, all_processes};
 use windows_refusal::{assert_refusal, assert_refused};
 
 const LANE: &str = env!("CARGO_BIN_EXE_superloop-lane");
@@ -29,15 +27,6 @@ fn command(words: &[&str]) -> Command {
 
 fn lane(words: &[&str]) -> Output {
     command(words).output().expect("lane entry")
-}
-
-/// Whether this machine has the installed entry program. The host names the program folder,
-/// and no environment hides it, so a case that rests on its absence is left out here.
-fn installed() -> bool {
-    let programs = program_files_directory().expect("program folder");
-    programs
-        .join(r"superloop-entry\superloop-entry.exe")
-        .exists()
 }
 
 /// Every path below a folder.
@@ -384,9 +373,6 @@ fn windows_door_installation_checks_operands_then_the_loop() {
         .expect("content");
     drop(held);
     for (loop_name, boundary) in [("alpha", "entry-service"), ("beta", "owner")] {
-        if boundary == "entry-service" && installed() {
-            continue;
-        }
         for words in [
             &["install-door", loop_name][..],
             &["install-door", loop_name, "--dry-run"],
@@ -1027,9 +1013,6 @@ fn windows_door_service_refuses_without_an_installed_loop() {
 fn windows_door_service_creates_nothing_without_the_marker() {
     let private = AccessPolicy::owner_only(Principal::current().expect("own identity"));
     for boundary in ["owner", "entry-service"] {
-        if boundary == "entry-service" && installed() {
-            continue;
-        }
         let profile = tempfile::tempdir().expect("profile");
         let loops = profile.path().join(".config").join("loops");
         std::fs::create_dir_all(&loops).expect("configuration");

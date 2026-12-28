@@ -81,8 +81,8 @@ pub const STALL_WINDOW_SECONDS: u64 = 120;
 pub const RUNAWAY_MULTIPLIER: u64 = 4;
 
 /// How long each replacement of a driver waits for the end of a hold on the old file.
-/// Windows 11 build 26300 held a freshly published file for almost twenty-two minutes in
-/// the longest case met. A stop request ends the wait.
+/// Windows 11 build 26300 can hold a freshly published file for almost twenty-two minutes,
+/// and no upper limit is known. A stop request ends the wait.
 const DRIVER_HOLD_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// The same wait for a record whose loss changes no result. Evidence that a step requires

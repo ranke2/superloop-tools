@@ -11,16 +11,6 @@ use superloop_cli_common::host_priority::MARKER_ENV;
 use superloop_cli_common::platform::access::{AccessPolicy, create_dir_with, create_new_with};
 use superloop_cli_common::platform::dir::Dir;
 use superloop_cli_common::platform::identity::Principal;
-use superloop_cli_common::platform::process::program_files_directory;
-
-/// Whether this machine has the installed entry program. The host names the program folder,
-/// and no environment hides it, so a case that rests on its absence is left out here.
-fn installed() -> bool {
-    let programs = program_files_directory().expect("program folder");
-    programs
-        .join(r"superloop-entry\superloop-entry.exe")
-        .exists()
-}
 
 /// Run one built program with `root` as profile and working directory.
 fn run(program: &mut Command, root: &Path, arguments: &[&str]) -> Output {
@@ -194,18 +184,17 @@ fn windows_loop_entry_refuses_through_the_built_program() {
     }
     assert_untouched(root.path());
     register(root.path(), "entry-service");
-    // With the program installed, these commands would enter through the host's service.
-    if !installed() {
-        for (command, arguments) in [
-            ("enter", &["enter", "alpha", "--", "program"][..]),
-            ("provision", &["provision", "alpha"]),
-            ("verify", &["verify", "alpha"]),
-        ] {
-            assert_eq!(
-                refused_for_alpha(&superloop(root.path(), arguments)),
-                format!("host-unsupported: {command} requires the entry service\n")
-            );
-        }
+    // The entry service is not offered, so these commands refuse whether or not a program
+    // is installed.
+    for (command, arguments) in [
+        ("enter", &["enter", "alpha", "--", "program"][..]),
+        ("provision", &["provision", "alpha"]),
+        ("verify", &["verify", "alpha"]),
+    ] {
+        assert_eq!(
+            refused_for_alpha(&superloop(root.path(), arguments)),
+            format!("host-unsupported: {command} requires the entry service\n")
+        );
     }
     assert_only_registered(root.path());
 }

@@ -22,9 +22,7 @@ use superloop_cli_common::platform::channel::{
 use superloop_cli_common::platform::identity::{
     Principal, Role, Strength, TokenIdentity, require_strength,
 };
-use superloop_cli_common::platform::process::{
-    ProcessState, process_identity, program_files_directory,
-};
+use superloop_cli_common::platform::process::{ProcessState, process_identity};
 use superloop_lane::door_peer::PeerStream;
 use superloop_lane::route_child::{RouteChild, RouteCommand};
 
@@ -44,15 +42,6 @@ fn in_turn<T>(start: impl FnOnce() -> T) -> T {
     static STARTS: Mutex<()> = Mutex::new(());
     let _turn = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
     start()
-}
-
-/// Whether this machine has the installed entry program. The host names the program folder,
-/// and no environment hides it, so a case that rests on its absence is left out here.
-fn installed() -> bool {
-    let programs = program_files_directory().expect("program folder");
-    programs
-        .join(r"superloop-entry\superloop-entry.exe")
-        .exists()
 }
 
 /// A folder with a channel name of its own, and the test's end of that channel.
@@ -335,16 +324,14 @@ fn windows_door_programs_refuse_beside_a_foreign_server() {
         );
         assert_eq!(listing(home), before, "{refusal}");
     };
-    if !installed() {
-        refuses(
-            Command::new(DOOR).arg(&name),
-            "identity-strength-insufficient: door-service requires the entry service",
-        );
-        assert!(matches!(
-            fixture.listener.accept(Duration::ZERO),
-            Err(ChannelError::Timeout(_))
-        ));
-    }
+    refuses(
+        Command::new(DOOR).arg(&name),
+        "identity-strength-insufficient: door-service requires the entry service",
+    );
+    assert!(matches!(
+        fixture.listener.accept(Duration::ZERO),
+        Err(ChannelError::Timeout(_))
+    ));
     refuses(
         Command::new(DOOR_SSH).args(["node", "true"]),
         "host-unsupported: ",

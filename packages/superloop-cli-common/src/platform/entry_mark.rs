@@ -27,13 +27,13 @@ pub enum MarkForm {
 
 /// The form that a measured host accepted, or none.
 ///
-/// The layer selects a form here and nowhere else. With `None`, every operation that
-/// would name or confirm an entry refuses. A form says how a mark is written, not that an
-/// entry service is set up.
+/// The layer selects a form here alone. With `None`, every operation that would name or
+/// confirm an entry refuses. A form says how a mark is written, not that a service exists.
 ///
-/// Measured on Windows 11 build 26300 with a linked account: the logon takes a mark of
-/// the form `K1`, and the token of the entered process carries it as an active group.
-/// Whether a logon takes `K2` or `K3` is unmeasured.
+/// Measured on Windows 11 build 26300, for an account with an elevated half: the logon
+/// takes a mark of the form `K1`, which the entered token carries as an active group.
+/// Whether a logon takes `K2` or `K3` is unmeasured. The logon that took `K1` is not
+/// offered: a measurement found administrator rights behind it.
 pub const ISSUED_FORM: Option<MarkForm> = Some(MarkForm::K1);
 
 /// Whether the entry service accepts the name of a loop or a helper: lower-case ASCII

@@ -35,7 +35,7 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_gateway-service");
 const NODE_CHECKOUT: &str = "/srv/lane";
 const LANE_REF: &str = "refs/lanes/gateway/lane-a";
 /// Ends a hung test and measures nothing. A push starts more than twenty processes one after
-/// another, and on a host with every core busy it has taken almost three minutes.
+/// another, which can take almost three minutes while every processor is occupied.
 const PATIENCE: Duration = Duration::from_secs(600);
 /// Wall budget of the registered commands: enough for a busy host, below [`PATIENCE`].
 const BUDGET_SECONDS: u64 = 300;

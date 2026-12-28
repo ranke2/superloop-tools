@@ -44,7 +44,7 @@ const STEPS: [&str; 7] = [
 struct FakeHost<'a> {
     /// The area that the configured entry program names.
     area: PathBuf,
-    /// The area that the installed entry program names.
+    /// The area that the question for the loop home names.
     home: PathBuf,
     /// The home as the place in an area, and the mark of its loop.
     place: Option<Place>,
@@ -551,15 +551,20 @@ fn windows_worker_commands_enter_their_loop_through_the_entry_program() {
     }
 }
 
-/// A loop without the service boundary, and an entry program that is not the installed one,
-/// start nothing.
+/// A loop without the service boundary, and an entry program that is absent or has another
+/// name, start nothing.
 ///
 /// ´claim:runworker:a-windows-worker-command-without-the-service-boundary-or-installed-entry-starts-nothing´
 /// ´test:unit:windows-worker-commands-refuse-a-missing-entry-before-any-start´
 #[test]
 fn windows_worker_commands_refuse_a_missing_entry_before_any_start() {
-    let owner = Estate::new("owner-boundary", "owner");
-    let mut host = FakeHost::new(&owner);
+    let open = ["owner", "lock"].map(|boundary| {
+        (
+            Estate::new(&format!("{boundary}-boundary"), boundary),
+            boundary,
+        )
+    });
+    let mut host = FakeHost::new(&open[0].0);
     let mut refused = |estate: &Estate, commands: &[&str], text: &str| {
         for command in commands {
             let (status, output, error) = estate.run(&mut host, estate.words(command));
@@ -570,11 +575,14 @@ fn windows_worker_commands_refuse_a_missing_entry_before_any_start() {
         }
         estate.assert_untouched();
     };
-    refused(
-        &owner,
-        &["prepare", "launch", "close"],
-        "identity-strength-insufficient: worker-run ",
-    );
+    for (estate, boundary) in &open {
+        for command in ["prepare", "launch", "close"] {
+            let text = format!(
+                "identity-strength-insufficient: worker-run {command} requires the boundary entry-service, and loop alpha has {boundary}"
+            );
+            refused(estate, &[command], &text);
+        }
+    }
     let mut estate = Estate::new("no-entry", "entry-service");
     let tools = estate.fixture.home.join("tools");
     for (entry, text) in [
@@ -593,10 +601,12 @@ fn windows_worker_commands_refuse_a_missing_entry_before_any_start() {
         refused(&estate, &["prepare", "launch", "close", "watch"], text);
     }
     // Without the service boundary no folder is closed to the watch, which enters nothing.
-    let (status, _, error) = owner.run(&mut host, owner.words("watch"));
-    assert_eq!(status, 4);
-    assert!(error.contains("lane rw1 has no prepared row"), "{error}");
-    assert_eq!(host.labels(), [] as [&str; 0]);
+    for (estate, _) in &open {
+        let (status, _, error) = estate.run(&mut host, estate.words("watch"));
+        assert_eq!(status, 4);
+        assert!(error.contains("lane rw1 has no prepared row"), "{error}");
+        assert_eq!(host.labels(), [] as [&str; 0]);
+    }
 }
 
 /// The inner word alone opens nothing: the process must carry the loop's marker.
@@ -625,7 +635,7 @@ fn windows_inner_commands_refuse_a_process_outside_the_loop() {
 fn windows_commands_refuse_a_home_outside_the_entry_area() {
     let estate = Estate::new("outside-area", "entry-service");
     // The configured program names a foreign folder or the place in the profile, or the
-    // installed one names that place.
+    // question for the loop home names that place.
     for (area, home) in [
         (PathBuf::from(r"D:\fixture\loops\alpha"), estate.loop_home()),
         (estate.profile_home(), estate.loop_home()),
@@ -649,8 +659,8 @@ fn windows_commands_refuse_a_home_outside_the_entry_area() {
 }
 
 /// The real host opens the stated home as an area, with the mark of the loop, and passes the
-/// status of a refusal on. The home of a loop with the service is never the place in the
-/// profile, whether this machine has an entry program or not.
+/// status of a refusal on. The home of a loop with the boundary `entry-service` is never the
+/// place in the profile, whether this machine has an entry program or not.
 ///
 /// ´claim:runworker:the-windows-host-opens-the-stated-loop-home-by-the-way-of-an-area´
 /// ´test:unit:windows-host-opens-the-stated-home-as-an-area´
@@ -669,7 +679,7 @@ fn windows_host_opens_the_stated_home_as_an_area() {
         assert_eq!((refusal.status(), refusal.message()), (status, failure));
     }
 
-    // Without the service no program is asked for the home.
+    // Without the service boundary the home is the place in the profile.
     let owner = Estate::new("host-owner", "owner").record();
     let stated = Place::area(owner.home.clone(), mark.clone());
     assert_eq!(ProcessHost.home(&owner, &mark), Ok(stated));

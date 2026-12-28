@@ -105,7 +105,8 @@ fn publish_door_with(
 /// Ask for `command` whether the entry service can be relied on, and name the reason if not.
 pub type ServiceQuestion = fn(command: &str) -> Result<(), String>;
 
-/// Ask the installed entry service.
+/// Ask `loop-home` for the entry service, which refuses every command because the service is
+/// not offered.
 pub fn ask_service(command: &str) -> Result<(), String> {
     loop_home::require_entry_service(command).map_err(|refusal| {
         let refusal = refusal.message();
