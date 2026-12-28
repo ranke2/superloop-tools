@@ -1,6 +1,7 @@
 //! Shared interpretation of a durable driver's option words and effective root.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,7 @@ fn scan(arguments: &[OsString], selected: u8) -> Option<(Option<&OsStr>, usize)>
     let mut words = arguments.iter();
     let mut found = None;
     while let Some(word) = words.next() {
-        let bytes = word.as_bytes();
+        let bytes = word.as_encoded_bytes();
         match bytes {
             b"--ignore-pool" => continue,
             b"--pool-threshold"
@@ -54,7 +55,7 @@ fn scan(arguments: &[OsString], selected: u8) -> Option<(Option<&OsStr>, usize)>
             return None;
         }
         let value = if index + 1 < bytes.len() {
-            OsStr::from_bytes(&bytes[index + 1..])
+            attached_value(word, index + 1)
         } else {
             words.next()?.as_os_str()
         };
@@ -63,6 +64,22 @@ fn scan(arguments: &[OsString], selected: u8) -> Option<(Option<&OsStr>, usize)>
         }
     }
     Some((found, arguments.len()))
+}
+
+/// The value attached to a short option, as the bytes after the option letter.
+#[cfg(unix)]
+fn attached_value(word: &OsStr, start: usize) -> &OsStr {
+    OsStr::from_bytes(&word.as_bytes()[start..])
+}
+
+/// The value attached to a short option. A value that is not well-formed UTF-16
+/// passes through unchanged, as a non-UTF-8 value does on Unix.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attached_value(word: &OsStr, start: usize) -> &OsStr {
+    // SAFETY: the caller matched the byte before `start` as an ASCII option
+    // letter, and an encoded string may be split directly after such a character.
+    unsafe { OsStr::from_encoded_bytes_unchecked(&word.as_encoded_bytes()[start..]) }
 }
 
 /// Read a continuation directory's parent as the effective root.
@@ -78,4 +95,27 @@ pub fn selected_runs_root(runs: Option<&Path>, arguments: &[OsString]) -> Option
         .or(runs)
         .filter(|path| path.is_absolute())
         .map(Path::to_path_buf)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::option_value;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    /// ´test:unit:attached-windows-values-pass-through-unchanged´
+    #[test]
+    fn attached_windows_values_pass_through_unchanged() {
+        let root = [OsString::from("-PdC:\\runs\\one")];
+        assert_eq!(option_value(&root, b'd'), Some(OsStr::new("C:\\runs\\one")));
+        let digest = ["--step-letter-sha256", "0a", "-dC:\\runs\\two"].map(OsString::from);
+        assert_eq!(
+            option_value(&digest, b'd'),
+            Some(OsStr::new("C:\\runs\\two"))
+        );
+        let units = [u16::from(b'-'), u16::from(b'd'), 0xd800, u16::from(b'x')];
+        let unpaired = [OsString::from_wide(&units)];
+        let value = option_value(&unpaired, b'd').expect("attached value");
+        assert!(value.encode_wide().eq([0xd800, u16::from(b'x')]));
+    }
 }

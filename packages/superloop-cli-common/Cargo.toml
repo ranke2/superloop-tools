@@ -14,9 +14,16 @@ tier = 0
 release-group = "superloop-cli-common"
 
 [dependencies]
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true }
-serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,11 +1,31 @@
 //! One additive host scheduling adjustment per inherited chain.
+//!
+//! Windows has priority classes and no additive scale. Two values stand for them
+//! there: 0 for every class above below-normal and 10 for below-normal or lower.
+//! An entry lowers the class once, by either addition; the entry of another loop
+//! records its name and finds the class already lowered.
+//!
+//! The two hosts treat a lowered process differently under load. A niceness of 10 keeps a
+//! share of the processors on Linux. The below-normal class on Windows can get none while
+//! programs of the normal class occupy every processor, so a time limit on a lowered
+//! process measures the load as well. `platform::process::lower_priority` states the
+//! measurement and what a caller with a time limit does.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
 
+#[cfg(windows)]
+use crate::platform::{detail, process, unit::Priority};
+
 /// Environment name carrying the validated addition through a host chain.
 pub const MARKER_ENV: &str = "HOST_NICENESS_CHAIN";
+#[cfg(unix)]
 const MARKER_KEY: &[u8] = b"HOST_NICENESS_CHAIN\0";
+
+/// Niceness that stands for the below-normal class, the lowest that is requested.
+#[cfg(windows)]
+const LOWERED: i32 = 10;
 
 /// Apply the host-selected absolute niceness inside an existing container.
 ///
@@ -113,6 +133,7 @@ fn adopt_with(
     }
 }
 
+#[cfg(unix)]
 fn report_failure(delta: i32, error: &io::Error, report: &mut dyn io::Write) {
     drop(writeln!(
         report,
@@ -120,6 +141,7 @@ fn report_failure(delta: i32, error: &io::Error, report: &mut dyn io::Write) {
     ));
 }
 
+#[cfg(unix)]
 fn apply_with(
     loop_name: Option<&str>,
     role: ChainRole,
@@ -160,6 +182,52 @@ fn apply_with(
     Some(value)
 }
 
+/// Lower the class unless the inherited chain covers this entry. The marker
+/// records the value that [`current_priority`] then reads, not the addition.
+#[cfg(windows)]
+fn apply_with(
+    loop_name: Option<&str>,
+    role: ChainRole,
+    raw_marker: Option<&str>,
+    current: io::Result<i32>,
+    set: impl FnOnce(i32) -> io::Result<()>,
+    remember: impl FnOnce(&str) -> io::Result<()>,
+    report: &mut dyn io::Write,
+) -> Option<String> {
+    let lowered = current.and_then(|current| {
+        if let Some((name, recorded)) = marker(raw_marker, current)
+            && (role == ChainRole::Descendant || name == identity(loop_name))
+        {
+            return Ok(Some(format!("1:{name}:{recorded}")));
+        }
+        if current < LOWERED {
+            set(LOWERED)?;
+        }
+        Ok(None)
+    });
+    match lowered {
+        Ok(Some(covered)) => return Some(covered),
+        Ok(None) => {}
+        Err(error) => {
+            drop(writeln!(
+                report,
+                "host priority: could not lower the priority class: {error}; continuing"
+            ));
+            return None;
+        }
+    }
+    let value = format!("1:{}:{LOWERED}", identity(loop_name));
+    if let Err(error) = remember(&value) {
+        drop(writeln!(
+            report,
+            "host priority: could not record niceness {LOWERED}: {error}; continuing"
+        ));
+        return None;
+    }
+    Some(value)
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn current_priority() -> io::Result<i32> {
     // SAFETY: Linux keeps errno in the calling thread. Clearing it distinguishes
@@ -175,6 +243,17 @@ fn current_priority() -> io::Result<i32> {
     }
 }
 
+/// Read the priority class as the niceness that stands for it.
+#[cfg(windows)]
+fn current_priority() -> io::Result<i32> {
+    match process::priority() {
+        Ok(Priority::Normal) => Ok(0),
+        Ok(Priority::BelowNormal) => Ok(LOWERED),
+        Err(error) => Err(io::Error::other(detail(&error))),
+    }
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn set_priority(selected: i32) -> io::Result<()> {
     // SAFETY: the target is this process, and the request only increases
@@ -186,6 +265,20 @@ fn set_priority(selected: i32) -> io::Result<()> {
     }
 }
 
+/// Lower the class for a request that it satisfies. A higher value has no class
+/// here and is refused rather than reported as reached.
+#[cfg(windows)]
+fn set_priority(selected: i32) -> io::Result<()> {
+    if selected > LOWERED {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("host-unsupported: host priority requires niceness {selected}"),
+        ));
+    }
+    process::lower_priority().map_err(|error| io::Error::other(detail(&error)))
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn remember_marker(value: &str) -> io::Result<()> {
     let value =
@@ -197,6 +290,23 @@ fn remember_marker(value: &str) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Write the marker to this process's environment block, which children inherit.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn remember_marker(value: &str) -> io::Result<()> {
+    if value.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "marker contains NUL",
+        ));
+    }
+    // SAFETY: callers of apply establish that no other thread can read or
+    // modify the process environment while this startup call writes it. The
+    // name is fixed and the value has no NUL, so the call does not panic.
+    unsafe { std::env::set_var(MARKER_ENV, value) };
+    Ok(())
 }
 
 /// Add the host value once before starting descendants and report a refusal.
@@ -238,7 +348,7 @@ fn apply_inner(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{
         ChainRole, adopt_with, apply_with, canonical_marker, current_priority, increment, marker,
@@ -475,5 +585,130 @@ mod tests {
             .parse::<i32>()
             .expect("numeric priority");
         assert_eq!(observed, (before + 1).min(19));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{
+        ChainRole, LOWERED, adopt_with, apply_with, current_priority, inherited_marker,
+        remember_marker, set_priority,
+    };
+    use std::cell::Cell;
+    use std::io;
+
+    /// Run one entry against a counted class change and marker store.
+    fn enter(
+        loop_name: &str,
+        role: ChainRole,
+        marker: Option<&str>,
+        current: i32,
+    ) -> (Option<String>, u32, u32) {
+        let (lowered, remembered) = (Cell::new(0), Cell::new(0));
+        let mut report = Vec::new();
+        let made = apply_with(
+            Some(loop_name),
+            role,
+            marker,
+            Ok(current),
+            |value| {
+                assert_eq!(value, LOWERED);
+                lowered.set(lowered.get() + 1);
+                Ok(())
+            },
+            |_| {
+                remembered.set(remembered.get() + 1);
+                Ok(())
+            },
+            &mut report,
+        );
+        assert_eq!(report, [] as [u8; 0]);
+        (made, lowered.get(), remembered.get())
+    }
+
+    /// ´test:unit:host-class-lowers-once-per-chain´
+    #[test]
+    fn host_class_lowers_once_per_chain() {
+        let alpha = Some(String::from("1:alpha:10"));
+        let entry = ChainRole::Entry;
+        assert_eq!(enter("alpha", entry, None, 0), (alpha.clone(), 1, 1));
+        assert_eq!(
+            enter("alpha", entry, Some("1:alpha:+10"), LOWERED),
+            (alpha.clone(), 0, 0)
+        );
+        assert_eq!(
+            enter("orchestration", entry, Some("1:alpha:10"), LOWERED),
+            (Some(String::from("1:orchestration:10")), 0, 1)
+        );
+        assert_eq!(
+            enter("beta", ChainRole::Descendant, Some("1:alpha:10"), LOWERED),
+            (alpha.clone(), 0, 0)
+        );
+        // The class was raised again, so the inherited marker proves nothing.
+        assert_eq!(enter("alpha", entry, Some("1:alpha:10"), 0), (alpha, 1, 1));
+    }
+
+    /// ´test:unit:refused-class-change-leaves-no-marker´
+    #[test]
+    fn refused_class_change_leaves_no_marker() {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        for (current, set, expected) in [
+            (Err(denied()), Ok(()), "could not lower"),
+            (Ok(0), Err(denied()), "could not lower"),
+        ] {
+            let mut report = Vec::new();
+            let made = apply_with(
+                Some("alpha"),
+                ChainRole::Entry,
+                None,
+                current,
+                |_| set,
+                |_| panic!("a failed request must not mark the chain"),
+                &mut report,
+            );
+            assert_eq!(made, None);
+            assert!(String::from_utf8_lossy(&report).contains(expected));
+        }
+        let mut report = Vec::new();
+        let unrecorded = apply_with(
+            Some("alpha"),
+            ChainRole::Entry,
+            None,
+            Ok(0),
+            |_| Ok(()),
+            |_| Err(denied()),
+            &mut report,
+        );
+        assert_eq!(unrecorded, None);
+        assert!(String::from_utf8_lossy(&report).contains("could not record niceness 10"));
+    }
+
+    /// Without the refusal a driver's target above the scale would read as met.
+    /// ´test:unit:niceness-above-class-scale-is-refused´
+    #[test]
+    fn niceness_above_class_scale_is_refused() {
+        let error = adopt_with(LOWERED + 1, LOWERED, set_priority).expect_err("no such class");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().starts_with("host-unsupported: "));
+        assert_eq!(
+            adopt_with(20, 0, set_priority).expect_err("range").kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    /// ´test:unit:adopted-niceness-reads-back-from-class´
+    #[test]
+    fn adopted_niceness_reads_back_from_class() {
+        super::adopt_niceness(5).expect("lower class");
+        assert_eq!(current_priority().expect("class"), LOWERED);
+    }
+
+    /// The refusal comes before the environment is touched.
+    /// ´test:unit:marker-with-nul-is-refused´
+    #[test]
+    fn marker_with_nul_is_refused() {
+        let before = inherited_marker();
+        assert!(remember_marker("1:a\0b:10").is_err());
+        assert_eq!(inherited_marker(), before);
     }
 }
