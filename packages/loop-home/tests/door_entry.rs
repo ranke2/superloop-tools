@@ -1,4 +1,5 @@
 //! Dedicated receiver through the actual package image, with parent-owned namespace cleanup.
+#![cfg(unix)]
 use loop_home::anchor::{self, HostPin, HostVerifier, Manifest, Owner, Transport};
 use loop_home::door_entry::Invocation;
 use loop_home::door_frame::{self, Operation};

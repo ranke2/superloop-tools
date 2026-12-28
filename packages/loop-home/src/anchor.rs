@@ -4,25 +4,41 @@
 //! Legacy readers are not switched by this module.
 
 /// Read-only private invocation mode, shared by retention and receipt.
+#[cfg(unix)]
 pub const READONLY_PRIVATE_MODE: u32 = 0o400;
 
 use std::collections::BTreeSet;
 use std::fmt;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use std::path::{Component, Path};
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag, OpenHow, ResolveFlag, fcntl, open, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, SFlag, fstat};
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use crate::ancestor::Owners;
 
+#[cfg(unix)]
 pub mod transport;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{
+    Anchor, HostPin, HostVerifier, ModePolicy, Object, Owner, OwnerRole, Receiver, Record,
+};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 /// Maximum records in a single private manifest.
@@ -49,6 +65,7 @@ impl Error {
             detail: kind.strip_prefix("anchor-").unwrap_or(kind).into(),
         }
     }
+    #[cfg(unix)]
     pub(crate) fn purpose(&self) -> &str {
         &self.purpose
     }
@@ -95,6 +112,7 @@ pub enum Kind {
 }
 
 /// Identity measured on a held host descriptor.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -105,6 +123,25 @@ pub struct Record {
     pub inode: u64,
     pub verifier_uid: u32,
     pub owner_uid: u32,
+}
+
+/// Declaration form whose records carry devices, inodes and user numbers.
+#[cfg(unix)]
+const MANIFEST_VERSION: u32 = 1;
+/// Declaration form whose records carry volumes, file identities and owner roles.
+#[cfg(windows)]
+const MANIFEST_VERSION: u32 = 2;
+
+/// An inherited slot is a descriptor number above the standard streams.
+#[cfg(unix)]
+const fn inherited_slot(slot: u32, _records: usize) -> bool {
+    slot >= 3
+}
+/// An inherited slot is a position in the passed handle list, because a handle's
+/// value is known only after the start.
+#[cfg(windows)]
+const fn inherited_slot(slot: u32, records: usize) -> bool {
+    (slot as usize) < records
 }
 
 /// The bounded declaration on the private command vector.
@@ -143,7 +180,7 @@ impl Manifest {
 
     fn check(&self) -> Result<()> {
         let error = || Error::new("anchor-declaration", "manifest", "manifest");
-        if self.version != 1
+        if self.version != MANIFEST_VERSION
             || self.records.len() > MAX_ANCHORS
             || !identifier(&self.operation)
             || (!self.loop_name.is_empty() && !identifier(&self.loop_name))
@@ -158,16 +195,23 @@ impl Manifest {
                 || !purposes.insert(&r.purpose)
                 || !slots.insert(r.slot)
                 || (self.transport == Transport::Rights && r.slot as usize >= self.records.len())
-                || (self.transport == Transport::Inherit && r.slot < 3)
+                || (self.transport == Transport::Inherit
+                    && !inherited_slot(r.slot, self.records.len()))
             {
                 return Err(error());
             }
+        }
+        #[cfg(windows)]
+        if self.transport == Transport::Rights {
+            return Err(Error::new("anchor-transport", "manifest", "manifest")
+                .because("rights", "a socket carries no handles"));
         }
         Ok(())
     }
 }
 
 /// Ownership selected by the receiver's operation and protected grants.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     /// The initial owner whose UID is namespace uid zero after entry.
@@ -178,6 +222,7 @@ pub enum Owner {
     RootFile,
 }
 /// Mode policy selected by the operation, not by the declaration.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModePolicy {
     /// Complete mode including any exact named read/search ACL mask.
@@ -200,11 +245,13 @@ pub struct Requirement {
     pub alias_group: Option<String>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct View {
     owners: Owners,
     host_uid: u32,
 }
+#[cfg(unix)]
 impl View {
     fn current() -> Result<Self> {
         let uid = nix::unistd::Uid::effective().as_raw();
@@ -237,6 +284,7 @@ impl View {
     }
 }
 
+#[cfg(unix)]
 fn inspect_kind(
     fd: &OwnedFd,
     policy: Policy,
@@ -286,6 +334,7 @@ fn inspect_kind(
     Ok(stat)
 }
 
+#[cfg(unix)]
 fn check_mode(
     fd: &OwnedFd,
     stat: &nix::sys::stat::FileStat,
@@ -315,6 +364,7 @@ fn check_mode(
     }
     Ok(())
 }
+#[cfg(unix)]
 fn check_kind_mode(
     fd: &OwnedFd,
     policy: Policy,
@@ -326,6 +376,7 @@ fn check_kind_mode(
     Ok(stat)
 }
 
+#[cfg(unix)]
 fn check_owner(
     view: &View,
     stat: &nix::sys::stat::FileStat,
@@ -359,6 +410,7 @@ fn check_owner(
     Ok(())
 }
 
+#[cfg(unix)]
 fn flags(policy: Policy) -> OFlag {
     let access = if policy.kind == Kind::Directory || policy.mode == ModePolicy::Executable {
         OFlag::O_PATH
@@ -368,6 +420,7 @@ fn flags(policy: Policy) -> OFlag {
     access | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW
 }
 
+#[cfg(unix)]
 fn system_error(cause: nix::errno::Errno, operation: &str, purpose: &str, check: &str) -> Error {
     let kind = match cause {
         nix::errno::Errno::ENOENT | nix::errno::Errno::EBADF => "anchor-missing",
@@ -379,6 +432,7 @@ fn system_error(cause: nix::errno::Errno, operation: &str, purpose: &str, check:
     Error::new(kind, operation, purpose).because(check, cause)
 }
 
+#[cfg(unix)]
 fn open_component(
     parent: &OwnedFd,
     name: &Path,
@@ -398,6 +452,7 @@ fn open_component(
     .map_err(|cause| system_error(cause, operation, purpose, "openat2"))
 }
 
+#[cfg(unix)]
 fn relative_parts(path: &Path, operation: &str, purpose: &str) -> Result<Vec<std::ffi::OsString>> {
     if path.as_os_str().is_empty()
         || path.is_absolute()
@@ -418,17 +473,20 @@ fn relative_parts(path: &Path, operation: &str, purpose: &str) -> Result<Vec<std
 }
 
 /// Host verifier admitted only under the verified initial identity map.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct HostVerifier {
     view: View,
     operation: String,
 }
 /// Held host object and its measured declaration record.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct HostPin {
     record: Record,
     fd: OwnedFd,
 }
+#[cfg(unix)]
 impl HostPin {
     #[must_use]
     pub fn record(&self) -> Record {
@@ -439,11 +497,13 @@ impl HostPin {
         self.fd
     }
 }
+#[cfg(unix)]
 impl AsFd for HostPin {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 }
+#[cfg(unix)]
 impl HostVerifier {
     /// Establish the verifier's map through verified procfs.
     ///
@@ -642,10 +702,12 @@ pub struct Configuration {
 }
 
 /// Receiver map snapshot; a declaration cannot select this map.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct Receiver {
     view: Arc<View>,
 }
+#[cfg(unix)]
 impl Receiver {
     /// Read and validate this receiver's own procfs map.
     ///
@@ -824,6 +886,7 @@ impl Receiver {
 }
 
 /// A validated capability; dropping it closes the held descriptor.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct Anchor {
     fd: OwnedFd,
@@ -832,11 +895,13 @@ pub struct Anchor {
     operation: String,
     view: Arc<View>,
 }
+#[cfg(unix)]
 impl AsFd for Anchor {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 }
+#[cfg(unix)]
 impl Anchor {
     /// Read this directory's current kernel path from verified procfs.
     /// The result is an identity word; callers must bind any subsequent pathname use.

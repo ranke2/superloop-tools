@@ -1,14 +1,41 @@
+#[cfg(unix)]
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fstat};
 
 use self::run_paths::{PinnedRunPath, pin_run_directory, pin_runs_root};
+#[cfg(windows)]
+use self::windows::check_driver_program;
 use crate::{LoopError, LoopRecord};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(all(test, windows))]
+pub(crate) use windows::tests;
+#[cfg(windows)]
+pub use windows::{
+    read_driver_setting, read_explicit_host_setting, read_host_setting, run_paths, runs_root_rule,
+    validate_driver_launch,
+};
+
+/// Owner and group of a declared runs root, whose mode is 0711.
+#[cfg(unix)]
+type RunsRootOwner<'a> = (u32, u32);
+/// The complete access rule of a declared runs root.
+#[cfg(windows)]
+type RunsRootOwner<'a> = &'a superloop_cli_common::platform::access::AccessPolicy;
 
 /// Backend selected for a host driver or private boxed entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +125,7 @@ fn select_backend(argv: &[String], backend: DriverBackend) -> Result<Vec<String>
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod selector_tests {
     use super::{DriverBackend, select_driver_backend, select_host_driver_backend};
 
@@ -122,6 +150,8 @@ mod selector_tests {
     }
 }
 
+/// Render a path for a message without control characters.
+#[must_use]
 pub fn one_line_path(path: &Path) -> String {
     path.to_string_lossy().escape_debug().to_string()
 }
@@ -136,7 +166,15 @@ fn run_directory_reason(reason: &str) -> &str {
 
 /// A run name is 1–64 ASCII bytes, starts with a letter or digit, and then
 /// contains only letters, digits, hyphens, underscores, or dots.
+///
+/// Windows also refuses a name of that grammar that its file system redirects to a
+/// device or stores without its final dot, because the name becomes a directory.
+#[must_use]
 pub fn valid_run_name(run: &str) -> bool {
+    #[cfg(windows)]
+    if superloop_cli_common::platform::validate_component(run.as_ref()).is_err() {
+        return false;
+    }
     let bytes = run.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
@@ -145,6 +183,8 @@ pub fn valid_run_name(run: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte))
 }
 
+/// Derive a loop's workers settings file from the session user's home.
+#[must_use]
 pub fn settings_path(caller_home: &Path, name: &str) -> PathBuf {
     caller_home
         .join(".config/loops")
@@ -152,6 +192,8 @@ pub fn settings_path(caller_home: &Path, name: &str) -> PathBuf {
         .join("workers.toml")
 }
 
+/// Derive the owner-wide host settings file from the session user's home.
+#[must_use]
 pub fn host_settings_path(caller_home: &Path) -> PathBuf {
     caller_home.join(".config/loops/host-workers.toml")
 }
@@ -176,6 +218,7 @@ fn missing_host_settings(path: &Path, choice: HostSettingsChoice) -> LoopError {
     }
 }
 
+#[cfg(unix)]
 fn pin_settings_parent(
     path: &Path,
     owner: u32,
@@ -250,10 +293,12 @@ fn pin_settings_parent(
     Ok(fd)
 }
 
+#[cfg(unix)]
 pub fn read_driver_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
     read_setting(path, owner, "workers settings", None)
 }
 
+#[cfg(unix)]
 pub fn read_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
     read_setting(
         path,
@@ -263,6 +308,7 @@ pub fn read_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
     )
 }
 
+#[cfg(unix)]
 pub fn read_explicit_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
     read_setting(
         path,
@@ -272,6 +318,7 @@ pub fn read_explicit_host_setting(path: &Path, owner: u32) -> Result<String, Loo
     )
 }
 
+#[cfg(unix)]
 fn read_setting(
     path: &Path,
     owner: u32,
@@ -397,6 +444,7 @@ fn parse_driver_setting(
 /// # Errors
 ///
 /// Returns a status-two refusal naming the first invalid input.
+#[cfg(unix)]
 pub fn validate_driver_launch(
     caller_home: &Path,
     record: &LoopRecord,
@@ -422,6 +470,7 @@ pub fn validate_driver_launch(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub fn validate_driver_launch_for_owner(
     caller_home: &Path,
@@ -450,6 +499,7 @@ pub fn validate_driver_launch_for_owner(
 ///
 /// # Errors
 /// Refuses a mismatched driver, run, registry grant or unsafe path.
+#[cfg(unix)]
 pub fn validate_driver_publication(
     caller_home: &Path,
     record: &LoopRecord,
@@ -475,6 +525,24 @@ pub fn validate_driver_publication(
     )
 }
 
+/// Require a regular driver file with an execute bit.
+#[cfg(unix)]
+fn check_driver_program(driver_bin: &Path) -> Result<(), LoopError> {
+    let metadata = fs::metadata(driver_bin).map_err(|error| {
+        LoopError::refusal(format!(
+            "could not inspect driver {}: {error}",
+            one_line_path(driver_bin)
+        ))
+    })?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(LoopError::refusal(format!(
+            "driver is not a regular executable file: {}",
+            one_line_path(driver_bin)
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_driver_launch_for_owner_inner(
     caller_home: &Path,
@@ -483,7 +551,7 @@ fn validate_driver_launch_for_owner_inner(
     run: &str,
     driver_bin: &Path,
     run_dir: &Path,
-    owner: (u32, u32),
+    owner: RunsRootOwner<'_>,
     backend: DriverBackend,
     require_backend_argv: bool,
 ) -> Result<PinnedRunPath, LoopError> {
@@ -507,7 +575,7 @@ fn validate_driver_launch_for_owner_inner(
     crate::allocations::Allocations::read(&crate::allocations::allocations_path(caller_home))?
         .require(&record.name)?;
     let settings = settings_path(caller_home, &record.name);
-    let source = read_driver_setting(&settings, nix::unistd::Uid::effective().as_raw())?;
+    let source = read_driver_setting(&settings, crate::workers_settings::settings_owner()?)?;
     let (configured, configured_root) = parse_driver_setting(
         &source,
         &settings,
@@ -522,18 +590,7 @@ fn validate_driver_launch_for_owner_inner(
             one_line_path(&settings)
         )));
     }
-    let metadata = fs::metadata(driver_bin).map_err(|error| {
-        LoopError::refusal(format!(
-            "could not inspect driver {}: {error}",
-            one_line_path(driver_bin)
-        ))
-    })?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        return Err(LoopError::refusal(format!(
-            "driver is not a regular executable file: {}",
-            one_line_path(driver_bin)
-        )));
-    }
+    check_driver_program(driver_bin)?;
     let expected = configured_root.join(run);
     if run_dir.as_os_str() != expected.as_os_str() || !run_dir.is_absolute() {
         return Err(LoopError::refusal(format!(
@@ -541,7 +598,11 @@ fn validate_driver_launch_for_owner_inner(
             one_line_path(run_dir)
         )));
     }
-    let pinned = pin_runs_root(&configured_root, owner, true).map_err(|failure| {
+    #[cfg(unix)]
+    let pinned = pin_runs_root(&configured_root, owner, true);
+    #[cfg(windows)]
+    let pinned = pin_runs_root(&configured_root, owner);
+    let pinned = pinned.map_err(|failure| {
         LoopError::refusal(format!(
             "runs_root for loop {} {}: {}",
             record.name,
@@ -558,6 +619,7 @@ fn validate_driver_launch_for_owner_inner(
     })
 }
 
+#[cfg(unix)]
 pub mod run_paths {
     //! Descriptor-pinned checks for durable run paths.
 

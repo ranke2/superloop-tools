@@ -14,14 +14,16 @@ tier = 1
 release-group = "loop-home"
 
 [dependencies]
-superloop-cli-common.workspace = true
-tracing = { workspace = true }
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+superloop-cli-common.workspace = true
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 nix.workspace = true
-serde_json.workspace = true
-toml = { workspace = true }
 
 [lints]
 workspace = true
@@ -32,4 +34,5 @@ superloop-test-support.workspace = true
 
 [[test]]
 name = "reply_custody"
+path = "tests/reply_custody/main.rs"
 harness = false

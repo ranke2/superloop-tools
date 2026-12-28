@@ -1,11 +1,37 @@
 use super::*;
+#[cfg(windows)]
+use crate::mail::configuration_store::tests::{lose_grant, private_directory, service};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// # Panics
+/// Panics if the private directory cannot be created.
+#[cfg(unix)]
+fn private_directory(path: &Path) {
+    fs::create_dir(path).expect("fixture");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("fixture mode");
+}
+/// # Panics
+/// Panics if the mode cannot be reset.
+#[cfg(unix)]
+fn lose_grant(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("lost traversal grant");
+}
+
+#[cfg(unix)]
+fn open(private: &Path) -> Result<ConfigurationStore> {
+    ConfigurationStore::open(private, nix::unistd::Uid::effective().as_raw() + 1)
+}
+#[cfg(windows)]
+fn open(private: &Path) -> Result<ConfigurationStore> {
+    ConfigurationStore::open(private, &service())
+}
+
 struct Fixture {
     root: PathBuf,
-    service: u32,
 }
 impl Fixture {
     fn new() -> Self {
@@ -15,19 +41,12 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).expect("fixture");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("fixture mode");
-        let private = root.join("private");
-        fs::create_dir(&private).expect("private");
-        fs::set_permissions(private, fs::Permissions::from_mode(0o700)).expect("private mode");
-        Self {
-            root,
-            service: nix::unistd::Uid::effective().as_raw() + 1,
-        }
+        private_directory(&root);
+        private_directory(&root.join("private"));
+        Self { root }
     }
     fn open(&self) -> ConfigurationStore {
-        ConfigurationStore::open(&self.root.join("private"), self.service)
-            .expect("loop-owned configuration")
+        open(&self.root.join("private")).expect("loop-owned configuration")
     }
 }
 impl Drop for Fixture {
@@ -93,11 +112,10 @@ fn worker_birth_reservation_serializes_concurrent_uid_claims() {
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let workers: [std::thread::JoinHandle<bool>; 2] = std::array::from_fn(|index| {
         let private = fixture.root.join("private");
-        let service = fixture.service;
         let barrier = barrier.clone();
         std::thread::spawn(move || {
             barrier.wait();
-            let mut store = ConfigurationStore::open(&private, service).expect("writer lock");
+            let mut store = open(&private).expect("writer lock");
             let mut candidate = identity(&format!("worker-{index}"), 3000);
             candidate.reservation = format!("fixture:concurrent-{index}");
             reserve(&mut store, &candidate).is_ok()
@@ -117,6 +135,7 @@ fn worker_birth_reservation_serializes_concurrent_uid_claims() {
 /// ´test:unit:worker-birth-uses-the-mail-identity-production´
 #[test]
 fn worker_birth_uses_the_mail_identity_production() {
+    #[cfg(unix)]
     let long = "a".repeat(512);
     for (name, expected) in [
         ("0", true),
@@ -125,6 +144,7 @@ fn worker_birth_uses_the_mail_identity_production() {
         ("a--b", true),
         ("enter", true),
         ("letters-private", true),
+        #[cfg(unix)]
         (long.as_str(), true),
         ("", false),
         ("-a", false),
@@ -154,6 +174,40 @@ fn worker_birth_uses_the_mail_identity_production() {
     }
 }
 
+/// The production sets no length, but the host stores no component above 255 units.
+/// ´claim:loophome:windows-worker-birth-refuses-names-the-host-cannot-store´
+/// ´test:unit:windows-worker-birth-refuses-names-the-host-cannot-store´
+#[cfg(windows)]
+#[test]
+fn windows_worker_birth_refuses_names_the_host_cannot_store() {
+    const ERROR_INVALID_NAME: i32 = 123;
+    let fixture = Fixture::new();
+    let longest = "a".repeat(255);
+    fs::create_dir(fixture.root.join(&longest)).expect("longest component");
+    for length in [256, 512] {
+        let error = fs::create_dir(fixture.root.join("a".repeat(length))).expect_err("host limit");
+        assert_eq!(error.raw_os_error(), Some(ERROR_INVALID_NAME), "{error}");
+    }
+    let mut store = fixture.open();
+    for (name, reason) in [
+        ("a".repeat(256), "the name exceeds 255 UTF-16 units"),
+        ("a".repeat(512), "the name exceeds 255 UTF-16 units"),
+        ("nul".into(), "the name is reserved for a device"),
+    ] {
+        let refused = identity(&name, 3000);
+        for result in [reserve(&mut store, &refused), unreserved(&store, &refused)] {
+            assert_eq!(
+                result.expect_err("host refusal").to_string(),
+                format!("name-not-representable: {reason}")
+            );
+        }
+    }
+    drop(store);
+    let mut store = fixture.open();
+    assert!(store.configuration.workers.is_empty());
+    reserve(&mut store, &identity(&longest, 3000)).expect("longest name");
+}
+
 /// ´claim:loophome:worker-birth-never-acknowledges-an-unwritten-in-memory-reservation´
 /// ´test:unit:worker-birth-never-acknowledges-an-unwritten-in-memory-reservation´
 #[test]
@@ -161,11 +215,7 @@ fn worker_birth_never_acknowledges_an_unwritten_in_memory_reservation() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
     let worker = identity("pending", 3000);
-    fs::set_permissions(
-        fixture.root.join("private"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .expect("lost traversal grant");
+    lose_grant(&fixture.root.join("private"));
     assert!(reserve(&mut store, &worker).is_err());
     assert!(reserve(&mut store, &worker).is_err());
     assert!(activate(&mut store, &worker).is_err());
@@ -208,7 +258,7 @@ fn missing_configuration_never_resets_protected_birth_history() {
         fs::create_dir(fixture.root.join(history)).expect("retained history");
         let primary = ConfigurationStore::path(&fixture.root.join("private"));
         fs::remove_file(&primary).expect("primary lost before a backup exists");
-        assert!(ConfigurationStore::open(&fixture.root.join("private"), fixture.service).is_err());
+        assert!(open(&fixture.root.join("private")).is_err());
         assert!(
             !primary.exists(),
             "history must not become a fresh empty configuration"

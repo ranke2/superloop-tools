@@ -3,16 +3,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(unix)]
 use std::fs::File;
 use std::io;
 
-use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    SystemError,
+    access::AccessError,
+    dir::{Dir, DirError, FileIdentity},
+    identity::IdentityError,
+    lock::LockError,
+    publish::PublishError,
+};
 
+#[cfg(unix)]
+use super::Outgoing;
 use super::instant::Instant;
 use super::store;
-use super::{Address, AddressDomain, HostAddressDomain, Outgoing};
+use super::{Address, AddressDomain, HostAddressDomain};
+#[cfg(windows)]
+use crate::runner::identity_reason;
+
+/// A held directory from which every journal object is opened.
+#[cfg(unix)]
+pub type Directory = File;
+/// A held directory from which every journal object is opened. It keeps its name
+/// while it is held, and publishing in it needs the platform's write access.
+#[cfg(windows)]
+pub type Directory = Dir;
 
 /// Inclusive opaque payload bound, in bytes.
 pub const MAX_LETTER_BYTES: u64 = 1_048_576;
@@ -70,9 +91,87 @@ impl From<io::Error> for MailError {
         Self::Io(error)
     }
 }
+#[cfg(unix)]
 impl From<nix::errno::Errno> for MailError {
     fn from(error: nix::errno::Errno) -> Self {
         Self::Io(io::Error::from_raw_os_error(error as i32))
+    }
+}
+
+/// The host's own code, as on Unix; recovery compares its kind.
+#[cfg(windows)]
+impl From<SystemError> for MailError {
+    fn from(error: SystemError) -> Self {
+        Self::Io(error.code().map_or_else(
+            || io::Error::other(error.to_string()),
+            |code| io::Error::from_raw_os_error(code.cast_signed()),
+        ))
+    }
+}
+/// A missing or taken name keeps its error kind, because recovery decides by it.
+#[cfg(windows)]
+impl From<DirError> for MailError {
+    fn from(error: DirError) -> Self {
+        match error {
+            DirError::NotFound => Self::Io(io::ErrorKind::NotFound.into()),
+            DirError::AlreadyExists => Self::Io(io::ErrorKind::AlreadyExists.into()),
+            DirError::Busy => Self::Io(io::Error::new(io::ErrorKind::ResourceBusy, error)),
+            DirError::NameRefused(refusal) => Self::Entry(refusal.to_string()),
+            DirError::StorageUnsupported(found) => Self::Entry(format!(
+                "host-unsupported: mail storage requires local NTFS, found {found}"
+            )),
+            DirError::System(error) => error.into(),
+            other => Self::Entry(format!("unsafe-storage: {other}")),
+        }
+    }
+}
+#[cfg(windows)]
+impl From<IdentityError> for MailError {
+    fn from(error: IdentityError) -> Self {
+        match error {
+            IdentityError::System(error) => error.into(),
+            other => Self::Entry(identity_reason("mail", &other)),
+        }
+    }
+}
+#[cfg(windows)]
+impl From<AccessError> for MailError {
+    fn from(error: AccessError) -> Self {
+        match error {
+            AccessError::Dir(error) => error.into(),
+            AccessError::Identity(error) => error.into(),
+            AccessError::System(error) => error.into(),
+            other => Self::Entry(format!("unsafe-storage: {other}")),
+        }
+    }
+}
+#[cfg(windows)]
+impl From<LockError> for MailError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy | LockError::Timeout(_) => {
+                Self::Io(io::Error::new(io::ErrorKind::WouldBlock, error))
+            }
+            LockError::Dir(error) => error.into(),
+            LockError::Identity(error) => error.into(),
+            LockError::System(error) => error.into(),
+            other => Self::Entry(other.to_string()),
+        }
+    }
+}
+#[cfg(windows)]
+impl From<PublishError> for MailError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::Exists => Self::Io(io::ErrorKind::AlreadyExists.into()),
+            PublishError::Busy { .. } => {
+                Self::Io(io::Error::new(io::ErrorKind::ResourceBusy, error))
+            }
+            PublishError::Access(error) => error.into(),
+            PublishError::Dir(error) => error.into(),
+            PublishError::System(error) => error.into(),
+            other => Self::Entry(other.to_string()),
+        }
     }
 }
 
@@ -88,20 +187,80 @@ pub fn digest(bytes: &[u8]) -> String {
     text
 }
 fn valid_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64 && lowercase_hex(value)
+}
+fn lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The file name of one delivery record; the record keeps the canonical instant.
+fn record_name(instant: &Instant) -> String {
+    format!("{}.toml", instant.component())
 }
 
 /// Opened filesystem identity, never a pathname-only assertion.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg(unix)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     /// Device number.
     pub device: u64,
     /// Inode number.
     pub inode: u64,
+}
+
+/// Opened filesystem identity, never a pathname-only assertion.
+///
+/// The 128-bit file number exceeds the integers of the journal format, so both parts are lowercase
+/// hexadecimal text. The host can reuse a file number after deletion; every
+/// comparison therefore includes the byte count and the digest.
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "RawIdentity")]
+pub struct Identity {
+    /// Volume serial number, 16 digits.
+    volume: String,
+    /// File number, 32 digits.
+    file: String,
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentity {
+    volume: String,
+    file: String,
+}
+
+#[cfg(windows)]
+impl TryFrom<RawIdentity> for Identity {
+    type Error = MailError;
+    fn try_from(raw: RawIdentity) -> Result<Self> {
+        if raw.volume.len() != 16
+            || raw.file.len() != 32
+            || !lowercase_hex(&raw.volume)
+            || !lowercase_hex(&raw.file)
+        {
+            return Err(MailError::Invalid("recorded file identity"));
+        }
+        Ok(Self {
+            volume: raw.volume,
+            file: raw.file,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl From<FileIdentity> for Identity {
+    fn from(identity: FileIdentity) -> Self {
+        let (volume, file) = identity.parts();
+        Self {
+            volume: format!("{volume:016x}"),
+            file: format!("{file:032x}"),
+        }
+    }
 }
 
 /// A private payload's exact path and recorded filesystem identity.
@@ -382,11 +541,11 @@ struct ReservationPins {
 /// directory; opening never invents missing recovery state.
 pub struct Journal {
     domain: std::sync::Arc<dyn AddressDomain>,
-    root: File,
-    records: File,
+    root: Directory,
+    records: Directory,
     usage: store::Usage,
     preparations: std::cell::RefCell<Option<super::preparation_index::Index>>,
-    _lock: Flock<File>,
+    _lock: store::Lock,
     state: State,
     checkpoint: Checkpoint,
     uncommitted: BTreeMap<Instant, Record>,
@@ -401,14 +560,14 @@ impl Journal {
 
     pub(super) fn write_private<T: serde::Serialize>(
         &self,
-        parent: &File,
+        parent: &Directory,
         name: &str,
         value: &T,
         replace: bool,
     ) -> Result<()> {
         self.usage.write(&self.root, parent, name, value, replace)
     }
-    pub(super) fn remove_private(&self, parent: &File, name: &str) -> Result<()> {
+    pub(super) fn remove_private(&self, parent: &Directory, name: &str) -> Result<()> {
         self.usage.remove(&self.root, parent, name)
     }
     pub(super) fn journal_bytes(&self) -> Result<u64> {
@@ -426,7 +585,7 @@ impl Journal {
     ///
     /// # Errors
     /// Refuses unsafe/nonempty storage, unsupported sync or concurrent access.
-    pub fn create(root: File) -> Result<Self> {
+    pub fn create(root: Directory) -> Result<Self> {
         Self::create_in(root, std::sync::Arc::new(HostAddressDomain))
     }
 
@@ -434,7 +593,7 @@ impl Journal {
     ///
     /// # Errors
     /// Refuses unsafe/nonempty storage, unsupported sync or concurrent access.
-    pub fn create_in(root: File, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
+    pub fn create_in(root: Directory, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
         store::private(&root, true)?;
         if !store::names(&root)?.is_empty() {
             return Err(MailError::Invalid("journal is not empty"));
@@ -446,11 +605,9 @@ impl Journal {
             &std::collections::BTreeMap::<String, String>::new(),
             false,
         )?;
-        let lock = Flock::lock(
-            store::open(&root, "writer.lock", false)?,
-            FlockArg::LockExclusiveNonblock,
-        )
-        .map_err(|(_, error)| MailError::from(error))?;
+        let lock = store::writer(&root)?;
+        #[cfg(windows)]
+        store::create_admission(&root)?;
         let records = store::directory(&root, "deliveries")?;
         let state = State {
             version: 1,
@@ -501,7 +658,7 @@ impl Journal {
     ///
     /// # Errors
     /// Missing/corrupt state, unsafe objects and a second writer refuse opening.
-    pub fn open(root: File) -> Result<Self> {
+    pub fn open(root: Directory) -> Result<Self> {
         Self::open_in(root, std::sync::Arc::new(HostAddressDomain))
     }
 
@@ -509,14 +666,10 @@ impl Journal {
     ///
     /// # Errors
     /// Refuses missing/corrupt state, unsafe objects and a second writer.
-    pub fn open_in(root: File, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
+    pub fn open_in(root: Directory, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
         store::private(&root, true)?;
-        let lock = Flock::lock(
-            store::open(&root, "writer.lock", false)?,
-            FlockArg::LockExclusiveNonblock,
-        )
-        .map_err(|(_, error)| MailError::from(error))?;
-        let records = store::open(&root, "deliveries", true)?;
+        let lock = store::writer(&root)?;
+        let records = store::open_directory(&root, "deliveries")?;
         let state: State = store::read(&root, "state.toml", SUMMARY_MAX_BYTES)?;
         let checkpoint: Checkpoint = store::read(&root, "checkpoint.toml", SUMMARY_MAX_BYTES)?;
         if state.version != 1
@@ -681,7 +834,7 @@ impl Journal {
                             let record: Record = store::read(directory, &name, RECORD_MAX_BYTES)?;
                             record.validate_in(self.domain.as_ref())?;
                             if record.phase != Phase::Accepted
-                                || target != format!("{}.toml", record.delivery)
+                                || target != record_name(&record.delivery)
                                 || self
                                     .state
                                     .greatest_reserved
@@ -749,12 +902,12 @@ impl Journal {
             return Err(MailError::Invalid("source reconciliation mismatch"));
         }
         self.preparations.borrow_mut().take();
-        self.remove_private(&self.records, &format!(".{instant}.toml.replace"))?;
+        self.remove_private(&self.records, &format!(".{}.replace", record_name(instant)))?;
         self.uncommitted.remove(instant);
         Ok(())
     }
 
-    pub(super) const fn publication_root(&self) -> &File {
+    pub(super) const fn publication_root(&self) -> &Directory {
         &self.root
     }
 
@@ -862,8 +1015,7 @@ impl Journal {
     /// # Errors
     /// Refuses missing, malformed or inconsistent metadata.
     pub fn record(&self, instant: &Instant) -> Result<Record> {
-        let record: Record =
-            store::read(&self.records, &format!("{instant}.toml"), RECORD_MAX_BYTES)?;
+        let record: Record = store::read(&self.records, &record_name(instant), RECORD_MAX_BYTES)?;
         record.validate_in(self.domain.as_ref())?;
         if &record.delivery != instant {
             return Err(MailError::Invalid("journal key mismatch"));
@@ -885,10 +1037,10 @@ impl Journal {
                 !self
                     .uncommitted
                     .keys()
-                    .any(|instant| name == &format!(".{instant}.toml.replace"))
+                    .any(|instant| name == &format!(".{}.replace", record_name(instant)))
             })
             .map(|name| {
-                let instant = Instant::parse(
+                let instant = Instant::from_component(
                     name.strip_suffix(".toml")
                         .ok_or(MailError::Invalid("record filename"))?,
                 )?;
@@ -914,7 +1066,7 @@ impl Journal {
     fn write_record(&self, record: &Record, replace: bool) -> Result<()> {
         let result = self.write_private(
             &self.records,
-            &format!("{}.toml", record.delivery),
+            &record_name(&record.delivery),
             record,
             replace,
         );
@@ -1114,7 +1266,7 @@ impl Journal {
 
     fn finish_compaction(&mut self) -> Result<()> {
         if let Some(removal) = &self.checkpoint.pending {
-            let name = format!("{}.toml", removal.delivery);
+            let name = record_name(&removal.delivery);
             match store::bytes(&self.records, &name, RECORD_MAX_BYTES) {
                 Ok(bytes) => {
                     if digest(&bytes) != removal.digest {
@@ -1195,7 +1347,7 @@ impl Journal {
             }
             let bytes = store::bytes(
                 &self.records,
-                &format!("{}.toml", record.delivery),
+                &record_name(&record.delivery),
                 RECORD_MAX_BYTES,
             )?;
             let record_digest = digest(&bytes);
@@ -1246,9 +1398,8 @@ impl Journal {
 
 /// Serialize external reservation publication with compaction on the pinned
 /// service directory. Holders are bounded critical sections, so acquisition waits.
-fn reservation_admission(root: &File) -> Result<Flock<File>> {
-    Flock::lock(store::open(root, ".", true)?, FlockArg::LockExclusive)
-        .map_err(|(_, error)| MailError::from(error))
+fn reservation_admission(root: &Directory) -> Result<store::Lock> {
+    store::admission(root)
 }
 
 /// Admit a reservation binding through a receiver-validated journal capability.
@@ -1258,6 +1409,7 @@ fn reservation_admission(root: &File) -> Result<Flock<File>> {
 /// with pathname callers; this does not acquire the service's writer lock.
 /// # Errors
 /// Refuses changed anchor custody, unsafe journal storage or invalid delivery evidence.
+#[cfg(unix)]
 pub fn bind_reservation_beneath<T>(
     anchor: &crate::anchor::Anchor,
     family: &str,
@@ -1265,13 +1417,14 @@ pub fn bind_reservation_beneath<T>(
     instant: &Instant,
     verify: impl FnOnce(&Record) -> Result<T>,
 ) -> Result<T> {
+    let root = reservation_root_beneath(anchor)?;
     reservation_binding(
-        &reservation_root_beneath(anchor)?,
+        &root,
         family,
         reference,
         instant,
         false,
-        Some(anchor),
+        || revalidated(anchor, &root),
         verify,
     )
 }
@@ -1281,6 +1434,7 @@ pub fn bind_reservation_beneath<T>(
 /// Verification creates or replaces no journal evidence.
 /// # Errors
 /// Refuses changed anchor custody, unsafe storage, an absent pin or invalid evidence.
+#[cfg(unix)]
 pub fn verify_reservation_beneath<T>(
     anchor: &crate::anchor::Anchor,
     family: &str,
@@ -1288,17 +1442,28 @@ pub fn verify_reservation_beneath<T>(
     instant: &Instant,
     verify: impl FnOnce(&Record) -> Result<T>,
 ) -> Result<T> {
+    let root = reservation_root_beneath(anchor)?;
     reservation_binding(
-        &reservation_root_beneath(anchor)?,
+        &root,
         family,
         reference,
         instant,
         true,
-        Some(anchor),
+        || revalidated(anchor, &root),
         verify,
     )
 }
 
+/// The anchor enforces the received exact policy; the store additionally requires
+/// the current service identity and no group access, which the anchor's preserved
+/// search and read ACLs would permit.
+#[cfg(unix)]
+fn revalidated(anchor: &crate::anchor::Anchor, root: &Directory) -> Result<()> {
+    anchor.revalidate()?;
+    store::private(root, true)
+}
+
+#[cfg(unix)]
 fn reservation_root_beneath(anchor: &crate::anchor::Anchor) -> Result<File> {
     let (_, descriptor) = anchor.relay()?;
     store::open(&File::from(descriptor), ".", true)
@@ -1311,6 +1476,7 @@ fn reservation_root_beneath(anchor: &crate::anchor::Anchor) -> Result<File> {
 ///
 /// # Errors
 /// Refuses invalid names, changed custody, corrupt records or an excessive result.
+#[cfg(unix)]
 pub fn reply_designation_deliveries_beneath(
     anchor: &crate::anchor::Anchor,
     sender: &str,
@@ -1341,10 +1507,10 @@ pub fn reply_designation_deliveries_beneath(
             .strip_prefix('.')
             .and_then(|name| name.strip_suffix(".toml.replace"))
         {
-            Instant::parse(instant)?;
+            Instant::from_component(instant)?;
             continue;
         }
-        let instant = Instant::parse(
+        let instant = Instant::from_component(
             name.strip_suffix(".toml")
                 .ok_or(MailError::Invalid("record filename"))?,
         )?;
@@ -1375,13 +1541,13 @@ pub fn reply_designation_deliveries_beneath(
 /// # Errors
 /// Refuses unfinished, compacted, missing or unverifiable delivery evidence.
 pub fn bind_reservation<T>(
-    root: &File,
+    root: &Directory,
     family: &str,
     reference: &str,
     instant: &Instant,
     verify: impl FnOnce(&Record) -> Result<T>,
 ) -> Result<T> {
-    reservation_binding(root, family, reference, instant, false, None, verify)
+    reservation_binding(root, family, reference, instant, false, || Ok(()), verify)
 }
 
 /// Verify an existing delivery pin without creating or replacing any evidence.
@@ -1389,34 +1555,28 @@ pub fn bind_reservation<T>(
 /// # Errors
 /// Refuses unavailable delivery evidence, an absent pin or a changed binding.
 pub fn verify_reservation<T>(
-    root: &File,
+    root: &Directory,
     family: &str,
     reference: &str,
     instant: &Instant,
     verify: impl FnOnce(&Record) -> Result<T>,
 ) -> Result<T> {
-    reservation_binding(root, family, reference, instant, true, None, verify)
+    reservation_binding(root, family, reference, instant, true, || Ok(()), verify)
 }
 
 fn reservation_binding<T>(
-    root: &File,
+    root: &Directory,
     family: &str,
     reference: &str,
     instant: &Instant,
     verify_only: bool,
-    custody: Option<&crate::anchor::Anchor>,
+    custody: impl FnOnce() -> Result<()>,
     verify: impl FnOnce(&Record) -> Result<T>,
 ) -> Result<T> {
     store::private(root, true)?;
     let _admission = reservation_admission(root)?;
-    // Revalidation postdates the wait and precedes every delivery/pin read. The
-    // anchor enforces the received exact policy; store::private above additionally
-    // requires the current service identity and no group access (the anchor
-    // permits preserved search/read ACLs). Repeat that stricter store check too.
-    if let Some(anchor) = custody {
-        anchor.revalidate()?;
-        store::private(root, true)?;
-    }
+    // Revalidation postdates the wait and precedes every delivery/pin read.
+    custody()?;
     let checkpoint: Checkpoint = store::read(root, "checkpoint.toml", SUMMARY_MAX_BYTES)?;
     if family.is_empty()
         || reference.is_empty()
@@ -1431,8 +1591,8 @@ fn reservation_binding<T>(
             "invalid-directory: unavailable journal delivery",
         ));
     }
-    let records = store::open(root, "deliveries", true)?;
-    let record: Record = store::read(&records, &format!("{instant}.toml"), RECORD_MAX_BYTES)?;
+    let records = store::open_directory(root, "deliveries")?;
+    let record: Record = store::read(&records, &record_name(instant), RECORD_MAX_BYTES)?;
     record.validate()?;
     if &record.delivery != instant
         || record.phase != Phase::Complete
@@ -1482,8 +1642,13 @@ fn reservation_binding<T>(
 ///
 /// # Errors
 /// Requires service custody and exclusive admission; corrupt pin state refuses.
-pub fn release_reservation_family(root: &File, family: &str) -> Result<()> {
+pub fn release_reservation_family(root: &Directory, family: &str) -> Result<()> {
     store::private(root, true)?;
+    // An empty directory has no lock file here, and there is nothing to release.
+    #[cfg(windows)]
+    if store::names(root)?.is_empty() {
+        return Ok(());
+    }
     let _admission = reservation_admission(root)?;
     let mut pins: ReservationPins =
         match store::read(root, "reservation-pins.toml", RESERVATION_PINS_MAX_BYTES) {
@@ -1511,6 +1676,7 @@ thread_local! { static CRASH_AFTER_CHECKPOINT: std::cell::Cell<bool> = const { s
 #[path = "journal_tests.rs"]
 mod tests;
 
+#[cfg(unix)]
 impl From<crate::anchor::Error> for MailError {
     fn from(error: crate::anchor::Error) -> Self {
         Self::Entry(error.to_string())

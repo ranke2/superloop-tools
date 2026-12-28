@@ -1,23 +1,28 @@
 //! Serialized scan, admission and recovery through the journal/publication interface.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::Address;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::directory::Inventory;
+#[cfg(windows)]
+use super::directory::verify_outbox;
+use super::journal::Directory as Held;
 use super::journal::{
     Journal, MAX_LETTER_BYTES, MailError, PRUNE_INTERVAL_SECONDS, Phase, Pins, Record, Result,
     Witness, digest,
 };
+#[cfg(windows)]
+use super::publication::PublicationEndpoint as _;
 use super::{
     AddressDomain,
     directory::{Actor, Directory, KeyedInventory},
     instant::Instant,
     io, publication, refusal, retry,
 };
-use nix::fcntl::{RenameFlags, renameat2};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
-use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant as Monotonic};
 
@@ -51,6 +56,7 @@ pub(super) enum Wake {
 }
 
 /// Source changes that a restoring rename does not alter (ctime deliberately excluded).
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SourceObservation {
     device: u64,
@@ -62,6 +68,93 @@ struct SourceObservation {
     mode: u32,
     modified: i64,
     modified_ns: i64,
+}
+
+/// Source changes that a restoring rename does not alter: identity, length, number of
+/// names, last write time, owner and access rule.
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SourceObservation {
+    Seen(io::Observed),
+    /// A listed entry that the host's look refuses, such as a link, with the reason.
+    Unopened(String),
+}
+
+/// Look at one submitted name without following a link.
+#[cfg(unix)]
+fn source_observation(outbox: &Held, name: &OsStr) -> Result<SourceObservation> {
+    let info = nix::sys::stat::fstatat(outbox, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    Ok(SourceObservation {
+        device: info.st_dev,
+        inode: info.st_ino,
+        size: u64::try_from(info.st_size)
+            .map_err(|_| MailError::Invalid("invalid-file: negative source size"))?,
+        links: info.st_nlink,
+        owner: info.st_uid,
+        group: info.st_gid,
+        mode: info.st_mode,
+        modified: info.st_mtime,
+        modified_ns: info.st_mtime_nsec,
+    })
+}
+
+/// Look at one submitted name without following a link.
+#[cfg(windows)]
+fn source_observation(outbox: &Held, name: &OsStr) -> Result<SourceObservation> {
+    match io::observe(outbox, Path::new(name)) {
+        Ok(Some(observed)) => Ok(SourceObservation::Seen(observed)),
+        Err(error) if !confined(&error) => Err(error),
+        Err(error) if listed(outbox, name)? => Ok(SourceObservation::Unopened(error.to_string())),
+        Ok(None) | Err(_) => Err(MailError::Io(std::io::ErrorKind::NotFound.into())),
+    }
+}
+
+/// Whether a failure to open an entry stays with that entry. Every open failure counts
+/// for the whole pass here, because a participant cannot keep the service from a look.
+#[cfg(unix)]
+const fn confined(_error: &MailError) -> bool {
+    false
+}
+
+/// Whether a failure to open an entry stays with that entry. On this host a participant
+/// causes one by a link, a pending deletion, a handle without sharing or an access rule
+/// that leaves the service out, and must not stop the mail of the others by it.
+#[cfg(windows)]
+fn confined(error: &MailError) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ResourceBusy};
+    match error {
+        MailError::Entry(_) => true,
+        MailError::Io(error) => matches!(error.kind(), PermissionDenied | ResourceBusy),
+        _ => false,
+    }
+}
+
+/// Whether the name is taken, by a link too.
+#[cfg(unix)]
+fn present(directory: &Held, name: &OsStr) -> Result<bool> {
+    match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(nix::errno::Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the name is taken, by a link too.
+#[cfg(windows)]
+fn present(directory: &Held, name: &OsStr) -> Result<bool> {
+    match io::observe(directory, Path::new(name)) {
+        Ok(found) => Ok(found.is_some()),
+        Err(error) if confined(&error) => listed(directory, name),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the listing shows the exact name. It also shows entries that a look refuses:
+/// a link, a name that the platform layer does not open, an entry whose deletion is
+/// pending and one whose access rule leaves the service out.
+#[cfg(windows)]
+fn listed(directory: &Held, name: &OsStr) -> Result<bool> {
+    Ok(io::names(directory)?.iter().any(|entry| entry == name))
 }
 
 pub(super) struct Service {
@@ -103,18 +196,8 @@ impl Service {
         for record in records {
             let recipient = &record.recipient;
             if let Some(actor) = inventory.actors.get(recipient) {
-                if actor.active {
-                    match nix::sys::stat::fstatat(
-                        &actor.inbox,
-                        record.inbox_name.as_str(),
-                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                    ) {
-                        Ok(_) => {
-                            pins.active_inboxes.insert(record.delivery.clone());
-                        }
-                        Err(nix::errno::Errno::ENOENT) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                if actor.active && present(&actor.inbox, OsStr::new(&record.inbox_name))? {
+                    pins.active_inboxes.insert(record.delivery.clone());
                 }
             } else if record.phase == Phase::Complete
                 && inventory.could_have_active_inbox(recipient)
@@ -195,7 +278,7 @@ impl Service {
                         if !self.source_ready(&sender, &name, self.clock.monotonic()) {
                             continue;
                         }
-                        let recognized = io::absolute(&path, true).and_then(|outbox| {
+                        let recognized = io::absolute_directory(&path).and_then(|outbox| {
                             refusal::recognized_in(
                                 super::directory::refusal_read_custody(&sender),
                                 &self.journal,
@@ -247,34 +330,21 @@ impl Service {
     }
     fn source_identity(&self, sender: &str, name: &OsStr) -> Result<SourceObservation> {
         let path = self.directory.mailbox_for_key(sender)?.join("outbox");
-        let outbox = io::absolute(&path, true)?;
-        let info =
-            nix::sys::stat::fstatat(&outbox, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-        Ok(SourceObservation {
-            device: info.st_dev,
-            inode: info.st_ino,
-            size: u64::try_from(info.st_size)
-                .map_err(|_| MailError::Invalid("invalid-file: negative source size"))?,
-            links: info.st_nlink,
-            owner: info.st_uid,
-            group: info.st_gid,
-            mode: info.st_mode,
-            modified: info.st_mtime,
-            modified_ns: info.st_mtime_nsec,
-        })
+        source_observation(&io::absolute_directory(&path)?, name)
     }
     fn source_ready(&mut self, sender: &str, name: &OsStr, now: Monotonic) -> bool {
         let key = (sender.to_owned(), name.to_owned());
-        let Some(prior) = self.refused.get(&key).copied() else {
+        let Some(prior) = self.refused.get(&key) else {
             return true;
         };
         let current = self.source_identity(sender, name);
+        let changed = current.as_ref().ok() != Some(prior);
         if matches!(&current, Err(MailError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
         {
             self.refused.remove(&key);
             self.retry_later(sender, name, retry::Work::Source);
         }
-        self.retries.ready(&key, now) || current.ok() != Some(prior)
+        self.retries.ready(&key, now) || changed
     }
     fn retry_later(&mut self, sender: &str, name: &OsStr, work: retry::Work) {
         self.retries.schedule(
@@ -370,31 +440,22 @@ impl Service {
         self.refused.remove(&(sender.clone(), name.to_owned()));
         // Presence is only a hint; candidate performs every fresh admission check itself.
         let path = self.directory.mailbox_for_key(sender)?.join("outbox");
-        let outbox = io::absolute(&path, true)?;
-        match nix::sys::stat::fstatat(&outbox, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
-            Err(nix::errno::Errno::ENOENT) => {
-                let inventory = self.directory.inventory_keys()?;
-                let source = actor(&inventory, sender)?;
-                match nix::sys::stat::fstatat(
-                    &source.outbox,
-                    name,
-                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                ) {
-                    Err(nix::errno::Errno::ENOENT) => refusal::clear_in(
-                        &source.endpoint,
-                        &self.journal,
-                        &source.outbox,
-                        &source.staging,
-                        sender,
-                        name,
-                    ),
-                    Err(error) => Err(error.into()),
-                    Ok(_) => self.candidate(sender, name),
-                }
-            }
-            Err(error) => Err(error.into()),
-            Ok(_) => self.candidate(sender, name),
+        if present(&io::absolute_directory(&path)?, name)? {
+            return self.candidate(sender, name);
         }
+        let inventory = self.directory.inventory_keys()?;
+        let source = actor(&inventory, sender)?;
+        if present(&source.outbox, name)? {
+            return self.candidate(sender, name);
+        }
+        refusal::clear_in(
+            &source.endpoint,
+            &self.journal,
+            &source.outbox,
+            &source.staging,
+            sender,
+            name,
+        )
     }
     pub fn scan_watching(
         &mut self,
@@ -478,7 +539,7 @@ impl Service {
         self.configuration_changed(notifications);
         let mut failures = inventory.failures.clone();
         failures.extend(maintenance_failures);
-        let queues = self.candidates(&inventory, Some(&selected))?;
+        let queues = self.candidates(&inventory, Some(&selected), &mut failures)?;
         for (sender, name) in schedule(queues) {
             if let Err(error) = self.candidate(&sender, &name) {
                 failures.push(format!("{sender}: {error}"));
@@ -811,10 +872,13 @@ impl Service {
         }
         Ok(())
     }
+    /// List the submissions of each sender. An entry whose receipt check fails for itself
+    /// alone is left out of this pass and reported.
     fn candidates(
         &self,
         inventory: &KeyedInventory,
         selected: Option<&BTreeSet<String>>,
+        failures: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VecDeque<OsString>>> {
         let mut queues = BTreeMap::new();
         for (sender, actor) in &inventory.actors {
@@ -823,14 +887,17 @@ impl Service {
             }
             let mut names = Vec::new();
             for name in io::names(&actor.outbox)? {
-                if !refusal::recognized_in(
+                match refusal::recognized_in(
                     &actor.endpoint,
                     &self.journal,
                     &actor.outbox,
                     sender,
                     &name,
-                )? {
-                    names.push(name);
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => names.push(name),
+                    Err(error) if confined(&error) => failures.push(format!("{sender}: {error}")),
+                    Err(error) => return Err(error),
                 }
             }
             names.sort_by_cached_key(|name| sort_key(self.journal.address_domain(), name));
@@ -851,15 +918,7 @@ impl Service {
             .keys()
             .filter(|(sender, name)| {
                 inventory.actors.get(sender).is_some_and(|actor| {
-                    !actor.active
-                        || matches!(
-                            nix::sys::stat::fstatat(
-                                &actor.outbox,
-                                name.as_os_str(),
-                                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW
-                            ),
-                            Err(nix::errno::Errno::ENOENT)
-                        )
+                    !actor.active || matches!(present(&actor.outbox, name), Ok(false))
                 })
             })
             .cloned()
@@ -876,7 +935,7 @@ impl Service {
         if self.prune_due() {
             self.prune(inventory)?;
         }
-        let queues = self.candidates(inventory, None)?;
+        let queues = self.candidates(inventory, None, &mut failures)?;
         for (sender, name) in schedule(queues) {
             if let Err(error) = self.candidate(&sender, &name) {
                 failures.push(format!("{sender}: {error}"));
@@ -959,6 +1018,12 @@ impl Service {
         error: MailError,
     ) -> Result<()> {
         let sender = actor(inventory, sender_address)?;
+        // Another process still holds the letter: it stays in the outbox without a receipt
+        // until a later pass. Any other held object is an ordinary failure.
+        #[cfg(windows)]
+        if is_letter_in_use(&error) {
+            return Err(error);
+        }
         #[cfg(test)]
         if REFUSAL_HISTORY_FAILURE.with(|failure| failure.replace(false)) {
             return Err(std::io::Error::other("fixture refusal history unavailable").into());
@@ -987,12 +1052,7 @@ impl Service {
             if let Some(text) = name.to_str()
                 && let Ok(outgoing) = self.journal.address_domain().submission(text)
                 && inventory.actors.contains_key(&outgoing.recipient)
-                && nix::sys::stat::fstatat(
-                    &sender.staging,
-                    text,
-                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                )
-                .is_ok()
+                && matches!(present(&sender.staging, name), Ok(true))
             {
                 if let Err(error) =
                     self.reconcile(inventory, sender_address, &outgoing.recipient, text)
@@ -1060,11 +1120,11 @@ impl Service {
         let recipient = admitted_actor(inventory, accounting, &outgoing.recipient)?;
         self.admit_capacity(accounting)?;
         let (original, observed) = observe_file(sender, name)?;
-        let original_info = original.metadata()?;
-        let identity = super::journal::Identity {
-            device: original_info.dev(),
-            inode: original_info.ino(),
-        };
+        let identity = io::identified(&original)?;
+        // Windows moves no file that is held for reading. The snapshot is compared with
+        // what this look found.
+        #[cfg(windows)]
+        drop(original);
         refusal::clear_in(
             &sender.endpoint,
             &self.journal,
@@ -1073,21 +1133,15 @@ impl Service {
             sender_address,
             name,
         )?;
-        renameat2(
-            &sender.outbox,
-            name,
-            &sender.staging,
-            name,
-            RenameFlags::RENAME_NOREPLACE,
-        )?;
+        io::transfer(&sender.outbox, text, &sender.staging, text)?;
         // Retain the claim even when refusal classification cannot read the journal.
         self.retry_later(
             sender_address,
             name,
             retry::Work::Restoration(outgoing.recipient.clone()),
         );
-        sender.outbox.sync_all()?;
-        sender.staging.sync_all()?;
+        io::sync_directory(&sender.outbox)?;
+        io::sync_directory(&sender.staging)?;
         let prepared =
             publication::prepare(&self.journal, &sender.endpoint, &recipient.endpoint, text)?;
         if !prepared.matches_source(&identity, observed.0, &observed.1) {
@@ -1126,6 +1180,18 @@ fn scan_delay(last: Option<Monotonic>, now: Monotonic) -> Duration {
     })
 }
 
+/// Whether two views of one address admitted the same participant.
+#[cfg(unix)]
+fn same_admission(target: &Actor, admitted: &Actor) -> bool {
+    (target.uid, target.group, target.active) == (admitted.uid, admitted.group, admitted.active)
+}
+
+/// Whether two views of one address admitted the same participant.
+#[cfg(windows)]
+fn same_admission(target: &Actor, admitted: &Actor) -> bool {
+    target.participant == admitted.participant && target.active == admitted.active
+}
+
 // Target resolution must not bypass the global census's collision/exclusion checks.
 fn admitted_actor<'a>(
     targets: &'a KeyedInventory,
@@ -1134,8 +1200,7 @@ fn admitted_actor<'a>(
 ) -> Result<&'a Actor> {
     let target = actor(targets, address)?;
     let admitted = actor(accounting, address)?;
-    if (target.uid, target.group, target.active) != (admitted.uid, admitted.group, admitted.active)
-    {
+    if !same_admission(target, admitted) {
         return Err(MailError::Invalid(
             "changed-source: endpoint admission changed",
         ));
@@ -1145,9 +1210,7 @@ fn admitted_actor<'a>(
         (&target.inbox, &admitted.inbox),
         (&target.staging, &admitted.staging),
     ] {
-        let held = held.metadata()?;
-        let current = current.metadata()?;
-        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+        if io::identified(held)? != io::identified(current)? {
             return Err(MailError::Invalid(
                 "changed-source: endpoint replaced during admission",
             ));
@@ -1168,6 +1231,8 @@ fn actor<'a>(inventory: &'a KeyedInventory, address: &String) -> Result<&'a Acto
 fn observe(actor: &Actor, name: &OsStr) -> Result<(u64, String)> {
     observe_file(actor, name).map(|(_, observation)| observation)
 }
+/// Read one submission whose owner is the sender.
+#[cfg(unix)]
 fn observe_file(actor: &Actor, name: &OsStr) -> Result<(std::fs::File, (u64, String))> {
     let observed = nix::sys::stat::fstatat(
         &actor.outbox,
@@ -1192,6 +1257,82 @@ fn observe_file(actor: &Actor, name: &OsStr) -> Result<(std::fs::File, (u64, Str
     let bytes = io::bounded(&file, MAX_LETTER_BYTES)?;
     Ok((file, (bytes.len() as u64, digest(&bytes))))
 }
+
+/// The letter itself is held by another process, found before its claim. The mark keeps
+/// it apart from every other held object of the same delivery.
+#[cfg(windows)]
+#[derive(Debug)]
+struct LetterInUse(std::io::Error);
+
+#[cfg(windows)]
+impl std::fmt::Display for LetterInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for LetterInUse {}
+
+/// Mark a held object as the letter; every other error passes unchanged.
+#[cfg(windows)]
+fn letter_in_use(error: MailError) -> MailError {
+    match error {
+        MailError::Io(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+            MailError::Io(std::io::Error::new(error.kind(), LetterInUse(error)))
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn is_letter_in_use(error: &MailError) -> bool {
+    matches!(error, MailError::Io(error) if matches!(error.get_ref(), Some(inner) if inner.is::<LetterInUse>()))
+}
+
+/// Read one submission from an outbox that only the sender and the service change. The
+/// owner of a file on this host is the account, so the folder's rule proves the sender.
+///
+/// The rule proves it for the moment of the read only. A letter that a foreign writer
+/// placed under an earlier, wider rule passes for the participant's once the rule is
+/// repaired, where Unix still sees the foreign owner of the file. Nothing records the
+/// entries that an outbox held under a foreign rule, so the directory admits no active
+/// participant on this host.
+///
+/// # Errors
+/// Refuses links, second names, foreign writers and a letter that a writer has open.
+#[cfg(windows)]
+fn observe_file(actor: &Actor, name: &OsStr) -> Result<(std::fs::File, (u64, String))> {
+    let observed = io::observe(&actor.outbox, Path::new(name))
+        .map_err(letter_in_use)?
+        .ok_or_else(|| MailError::Io(std::io::ErrorKind::NotFound.into()))?;
+    if observed.directory || observed.links != 1 {
+        return Err(MailError::Invalid(
+            "invalid-file: single-link regular submission required",
+        ));
+    }
+    let file = open_observed(actor, name, &observed).map_err(letter_in_use)?;
+    verify_outbox(
+        &actor.outbox,
+        &actor.participant,
+        &actor.service,
+        actor.active,
+    )?;
+    let bytes = io::bounded(&file, MAX_LETTER_BYTES)?;
+    Ok((file, (bytes.len() as u64, digest(&bytes))))
+}
+
+/// Open the submission that the look found and no other one under its name.
+#[cfg(windows)]
+fn open_observed(actor: &Actor, name: &OsStr, observed: &io::Observed) -> Result<std::fs::File> {
+    let file = io::held(&actor.outbox, Path::new(name))?;
+    if io::identified(&file)? != observed.identity {
+        return Err(MailError::Invalid(
+            "changed-source: outbox entry replaced during inspection",
+        ));
+    }
+    Ok(file)
+}
 fn retry_order(
     domain: &dyn AddressDomain,
     keys: impl IntoIterator<Item = retry::Key>,
@@ -1211,7 +1352,7 @@ fn sort_key(domain: &dyn AddressDomain, name: &OsStr) -> (Vec<u8>, Vec<u8>) {
     name.to_str()
         .and_then(|name| domain.submission(name).ok())
         .map_or_else(
-            || (Vec::new(), name.as_bytes().to_vec()),
+            || (Vec::new(), name.as_encoded_bytes().to_vec()),
             |outgoing| (outgoing.slug.into_bytes(), outgoing.recipient.into_bytes()),
         )
 }
@@ -1228,10 +1369,14 @@ fn schedule(mut queues: BTreeMap<String, VecDeque<OsString>>) -> Vec<(String, Os
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "service_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[path = "service_windows_tests.rs"]
+mod tests;
+
+#[cfg(all(test, unix))]
 #[path = "service_runtime_tests.rs"]
 mod runtime_tests;

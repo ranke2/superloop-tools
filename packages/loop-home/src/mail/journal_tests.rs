@@ -1,8 +1,89 @@
 use super::*;
+#[cfg(unix)]
+use nix::fcntl::{Flock, FlockArg};
 use std::fs;
+#[cfg(windows)]
+use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+#[path = "journal_windows_tests.rs"]
+mod windows;
+
+/// Start of invented absolute paths.
+#[cfg(unix)]
+const FIXTURE_ROOT: &str = "/fixture";
+/// Start of invented absolute paths, which carry a drive on this host.
+#[cfg(windows)]
+const FIXTURE_ROOT: &str = "D:/fixture";
+
+/// # Panics
+/// Panics if the private directory cannot be created.
+#[cfg(unix)]
+fn create_private_root(path: &std::path::Path) {
+    fs::create_dir(path).expect("fixture root");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("private root");
+}
+/// # Panics
+/// Panics if the private directory cannot be created.
+#[cfg(windows)]
+fn create_private_root(path: &std::path::Path) {
+    let parent = Dir::open_root(path.parent().expect("fixture parent")).expect("held parent");
+    store::directory(
+        &parent,
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .expect("name"),
+    )
+    .expect("private root");
+}
+
+/// # Panics
+/// Panics if the directory cannot be held.
+#[cfg(unix)]
+fn held(path: &std::path::Path) -> Directory {
+    File::open(path).expect("fixture root descriptor")
+}
+/// # Panics
+/// Panics if the directory cannot be held.
+#[cfg(windows)]
+fn held(path: &std::path::Path) -> Directory {
+    Dir::open_root(path).expect("held fixture root")
+}
+
+/// # Panics
+/// Panics if the private file cannot be created.
+#[cfg(unix)]
+fn private_file(root: &std::path::Path, name: &str) -> File {
+    let path = root.join(name);
+    let file = File::create(&path).expect("capacity fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private fixture");
+    file
+}
+/// # Panics
+/// Panics if the private file cannot be created.
+#[cfg(windows)]
+fn private_file(root: &std::path::Path, name: &str) -> File {
+    crate::mail::io::create_new(&held(root), name).expect("private fixture")
+}
+
+#[cfg(unix)]
+const fn identity(number: u8) -> Identity {
+    Identity {
+        device: 1,
+        inode: number as u64,
+    }
+}
+#[cfg(windows)]
+fn identity(number: u8) -> Identity {
+    Identity {
+        volume: format!("{:016x}", 1),
+        file: format!("{number:032x}"),
+    }
+}
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture(PathBuf);
@@ -13,12 +94,11 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).expect("fixture root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        create_private_root(&root);
         Self(root)
     }
-    fn directory(&self) -> File {
-        File::open(&self.0).expect("fixture root descriptor")
+    fn directory(&self) -> Directory {
+        held(&self.0)
     }
     fn create(&self) -> Journal {
         Journal::create(self.directory()).expect("create journal")
@@ -53,21 +133,15 @@ fn record(time: &Instant) -> Record {
         digest: digest(b"\0\xff\n"),
         registry_digest: digest(b"registry"),
         configuration_digests: vec![digest(b"loop-config")],
-        source_path: "/fixture/alpha/.mail-staging/source".into(),
-        source_identity: Identity {
-            device: 1,
-            inode: 2,
-        },
+        source_path: format!("{FIXTURE_ROOT}/alpha/.mail-staging/source"),
+        source_identity: identity(2),
         recipient_temporary: Temporary {
-            path: "/fixture/beta/workers/w/.mail-staging/payload".into(),
-            identity: Identity {
-                device: 1,
-                inode: 3,
-            },
+            path: format!("{FIXTURE_ROOT}/beta/workers/w/.mail-staging/payload"),
+            identity: identity(3),
         },
         sender_temporary: None,
-        sent_name: format!("beta+w.{time}.letter"),
-        inbox_name: format!("alpha.{time}.letter"),
+        sent_name: format!("beta+w.{}.letter", time.component()),
+        inbox_name: format!("alpha.{}.letter", time.component()),
         phase: Phase::Accepted,
         completed: None,
         pending_error: None,
@@ -170,6 +244,7 @@ fn journal_admission_uses_its_address_domain() {
 
 /// ´claim:loophome:host-record-encoding-remains-byte-identical´
 /// ´test:unit:host-record-encoding-remains-byte-identical´
+#[cfg(unix)]
 #[test]
 fn host_record_encoding_remains_byte_identical() {
     let encoded = store::encode(&record(&first())).expect("host record bytes");
@@ -513,7 +588,7 @@ fn journal_compaction_recovery_folds_each_record_once() {
         assert!(journal.prune(&later(), &Pins::default()).is_err());
         let head = journal.checkpoint.head.clone();
         if deleted {
-            store::remove(&journal.records, &format!("{}.toml", first()))
+            store::remove(&journal.records, &record_name(&first()))
                 .expect("deletion durable before crash");
         }
         drop(journal);
@@ -562,9 +637,7 @@ fn journal_capacity_includes_scratch_and_never_evicts_pins() {
         journal.capacity(STAGING_MAX_BYTES - MAX_LETTER_BYTES * 3 + 1),
         Err(MailError::Capacity)
     ));
-    let padding_path = fixture.0.join("pinned-capacity");
-    let file = fs::File::create(&padding_path).expect("capacity fixture");
-    fs::set_permissions(&padding_path, fs::Permissions::from_mode(0o600)).expect("private fixture");
+    let file = private_file(&fixture.0, "pinned-capacity");
     let current = store::size(&journal.root).expect("account journal bytes");
     let room = JOURNAL_MAX_BYTES
         - current
@@ -593,6 +666,7 @@ fn journal_capacity_includes_scratch_and_never_evicts_pins() {
 
 /// ´claim:loophome:journal-refuses-corruption-unsafe-storage-and-concurrent-writers´
 /// ´test:unit:journal-refuses-corruption-unsafe-storage-and-concurrent-writers´
+#[cfg(unix)]
 #[test]
 fn journal_refuses_corruption_unsafe_storage_and_concurrent_writers() {
     let fixture = Fixture::new();
@@ -627,6 +701,35 @@ fn journal_refuses_corruption_unsafe_storage_and_concurrent_writers() {
     );
     symlink("checkpoint.toml", &state).expect("symlink state");
     assert!(Journal::open(fixture.directory()).is_err());
+}
+
+/// ´claim:loophome:recovery-refuses-each-mismatched-publication-witness-value´
+/// ´test:unit:recovery-refuses-each-mismatched-publication-witness-value´
+#[test]
+fn recovery_refuses_each_mismatched_publication_witness_value() {
+    let record = record(&first());
+    let witness = |number, bytes, digest: &str| Witness::Present {
+        identity: identity(number),
+        bytes,
+        digest: digest.to_owned(),
+    };
+    assert_eq!(
+        recover(&record, &witness(3, record.bytes, &record.digest)).expect("matching witness"),
+        Recovery::Publish
+    );
+    for mismatched in [
+        witness(9, record.bytes, &record.digest),
+        witness(3, record.bytes + 1, &record.digest),
+        witness(3, record.bytes, &digest(b"other")),
+    ] {
+        assert!(
+            matches!(
+                recover(&record, &mismatched),
+                Err(MailError::Invalid("mismatched publication witness"))
+            ),
+            "{mismatched:?}"
+        );
+    }
 }
 
 /// ´claim:loophome:journal-metadata-interruption-preserves-committed-state´
@@ -672,7 +775,7 @@ fn journal_uncommitted_acceptance_needs_source_reconciliation() {
     let mut journal = fixture.create();
     let record = record(&journal.reserve(first()).expect("reserve"));
     // Model a synced initial record interrupted before its no-replace rename.
-    let scratch = format!(".{}.toml.replace", first());
+    let scratch = format!(".{}.replace", record_name(&first()));
     store::write(&journal.root, &journal.records, &scratch, &record, false)
         .expect("uncommitted metadata fixture");
     drop(journal);
@@ -761,7 +864,7 @@ fn journal_compaction_chain_commits_records_in_delivery_order() {
         journal
             .advance(&time, Phase::Complete, &Witness::Absent, time.clone())
             .expect("terminal");
-        let bytes = store::bytes(&journal.records, &format!("{time}.toml"), RECORD_MAX_BYTES)
+        let bytes = store::bytes(&journal.records, &record_name(&time), RECORD_MAX_BYTES)
             .expect("exact record bytes");
         expected = digest(format!("{expected}\n{}\n", digest(&bytes)).as_bytes());
     }
@@ -793,13 +896,10 @@ fn journal_corruption_does_not_destroy_replacement_evidence() {
     let scratch = fixture
         .0
         .join("deliveries")
-        .join(format!(".{}.toml.replace", first()));
+        .join(format!(".{}.replace", record_name(&first())));
     let retained = fs::read(&scratch).expect("replacement witness");
     fs::write(
-        fixture
-            .0
-            .join("deliveries")
-            .join(format!("{}.toml", first())),
+        fixture.0.join("deliveries").join(record_name(&first())),
         b"corrupt",
     )
     .expect("corrupt fixture");
@@ -819,9 +919,7 @@ fn journal_record_growth_preserves_compaction_scratch() {
     let mut journal = fixture.create();
     let item = accept(&mut journal);
     complete(&mut journal, &item);
-    let padding_path = fixture.0.join("pinned-capacity");
-    let padding = File::create(&padding_path).expect("capacity fixture");
-    fs::set_permissions(&padding_path, fs::Permissions::from_mode(0o600)).expect("private padding");
+    let padding = private_file(&fixture.0, "pinned-capacity");
     let current = store::size(&journal.root).expect("journal size");
     padding
         .set_len(JOURNAL_MAX_BYTES - current - 2 * SUMMARY_MAX_BYTES)
@@ -965,6 +1063,8 @@ fn reservation_verification_is_read_only() {
     let path = fixture.0.join("reservation-pins.toml");
     let bytes = fs::read(&path).expect("bytes");
     let metadata = fs::metadata(&path).expect("metadata");
+    #[cfg(windows)]
+    let stored = windows::identity_at(&path);
     verify_reservation(&root, "alpha:run", "review", &first(), |_| Ok(())).expect("verify");
     assert_eq!(bytes, fs::read(&path).expect("unchanged bytes"));
     assert_eq!(
@@ -974,7 +1074,10 @@ fn reservation_verification_is_read_only() {
             .modified()
             .expect("mtime")
     );
+    #[cfg(unix)]
     assert_eq!(metadata.ino(), fs::metadata(&path).expect("metadata").ino());
+    #[cfg(windows)]
+    assert_eq!(windows::identity_at(&path), stored);
     assert!(verify_reservation(&root, "alpha:run", "missing", &first(), |_| Ok(())).is_err());
     assert_eq!(bytes, fs::read(&path).expect("refusal leaves bytes"));
 }
@@ -1065,6 +1168,7 @@ fn reservation_projection_bound_preserves_existing_bindings() {
 
 /// # Panics
 /// Panics if a private fixture cannot be pinned and validated under the live UID map.
+#[cfg(unix)]
 fn reservation_anchor(path: &std::path::Path) -> crate::anchor::Anchor {
     use crate::anchor::{
         HostVerifier, Kind, Manifest, ModePolicy, Owner, Policy, Receiver, Requirement, Transport,
@@ -1104,6 +1208,7 @@ fn reservation_anchor(path: &std::path::Path) -> crate::anchor::Anchor {
         .expect("journal capability")
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct ReservationState {
     entries: Vec<std::ffi::OsString>,
@@ -1116,6 +1221,7 @@ struct ReservationState {
 
 /// # Panics
 /// Panics if the retained projection or directory cannot be inspected.
+#[cfg(unix)]
 fn reservation_state(root: &std::path::Path) -> ReservationState {
     let mut entries = fs::read_dir(root)
         .expect("journal entries")
@@ -1138,6 +1244,7 @@ fn reservation_state(root: &std::path::Path) -> ReservationState {
 /// Panics if binding follows a replacement path or verification changes durable state.
 /// ´claim:loophome:journal-reservation-binding-retains-custody´
 /// ´test:unit:journal-reservation-binding-retains-custody´
+#[cfg(unix)]
 #[test]
 fn journal_reservation_binding_retains_custody() {
     let fixture = Fixture::new();
@@ -1218,6 +1325,7 @@ fn journal_reservation_binding_retains_custody() {
 
 /// ´claim:loophome:reply-designation-query-retains-custody´
 /// ´test:unit:journal-reply-designation-query-retains-custody´
+#[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // One fixture exercises all query custody boundaries.
 fn journal_reply_designation_query_retains_custody() {
@@ -1407,6 +1515,9 @@ fn journal_running_bytes_observe_external_reservations_under_lock() {
     let mut journal = fixture.create();
     accept(&mut journal);
     let admission = journal.usage.admit(&journal.root).expect("hold exclusion");
+    #[cfg(windows)]
+    assert!(windows::admission_is_taken(&journal.root));
+    #[cfg(unix)]
     assert!(
         Flock::lock(
             store::open(&journal.root, ".", true).expect("independent description"),
@@ -1451,7 +1562,7 @@ fn journal_preparation_index_follows_durable_lifecycle() {
     let fixture = Fixture::new();
     let mut journal = fixture.create();
     let mut item = record(&journal.reserve(first()).expect("reserve"));
-    item.recipient_temporary.path = "/fixture/.mail-staging/payload-999999".into();
+    item.recipient_temporary.path = format!("{FIXTURE_ROOT}/.mail-staging/payload-999999");
     journal.accept(&item).expect("accept");
     RECORD_SCANS.with(|count| count.set(0));
     assert!(

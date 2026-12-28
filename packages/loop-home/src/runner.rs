@@ -1,10 +1,13 @@
 /// Entered-loop sign-in and rubric custody predicates shared by command callers.
+#[cfg(unix)]
 pub const SIGN_IN_POLICY: &str = include_str!("runner/sign_in_policy.py");
 
 /// Vendor program admission shared by metadata and attempted execution.
+#[cfg(unix)]
 pub const PROGRAM_POLICY: &str = include_str!("runner/program_policy.py");
 
 /// Tool-free bounded door profile; callers own invocation and process custody.
+#[cfg(unix)]
 pub const DOOR_AGENT_PROGRAM: &str = concat!(
     include_str!("runner/sign_in_policy.py"),
     "\n",
@@ -13,21 +16,45 @@ pub const DOOR_AGENT_PROGRAM: &str = concat!(
     include_str!("runner/agent_runner.py")
 );
 
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
-use crate::{CommandSpec, IoMode};
+use crate::CommandSpec;
+#[cfg(unix)]
+use crate::IoMode;
 
+#[cfg(windows)]
+mod agent;
+#[cfg(windows)]
+mod agent_output;
+#[cfg(windows)]
+mod policy;
+#[cfg(unix)]
 mod signals;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use agent::{AGENT_RUNNER, agent_runner};
+#[cfg(windows)]
+pub use windows::{CommandDescriptors, exit_status};
+#[cfg(windows)]
+pub(crate) use windows::{identity_reason, names_own_objects, passed_environment, run_session};
 
+#[cfg(unix)]
 pub(crate) fn watched_literal() -> String {
     // Planning and arming run synchronously in the single-threaded entry.
     // A failed disposition query must reach the relay's named refusal.
     signals::watched_bits().map_or_else(|_| "unavailable".to_owned(), |bits| bits.to_string())
 }
 
+#[cfg(unix)]
 pub(crate) fn validate_watched(value: Option<&str>) -> Result<(), crate::LoopError> {
     let valid = value.is_some_and(|value| {
         !value.is_empty()
@@ -47,11 +74,13 @@ pub(crate) fn validate_watched(value: Option<&str>) -> Result<(), crate::LoopErr
 ///
 /// Clones retain the same open descriptors. Equality compares capability handles,
 /// not paths or contents; separately opened files are distinct command requests.
+#[cfg(unix)]
 #[derive(Clone, Debug, Default)]
 pub struct CommandDescriptors {
     inherited: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
     input: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
+#[cfg(unix)]
 impl PartialEq for CommandDescriptors {
     fn eq(&self, other: &Self) -> bool {
         self.inherited
@@ -62,7 +91,10 @@ impl PartialEq for CommandDescriptors {
                 == other.input.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)
     }
 }
+#[cfg(unix)]
 impl Eq for CommandDescriptors {}
+
+#[cfg(unix)]
 impl CommandDescriptors {
     /// Retain a bounded set at their existing descriptor numbers above stderr.
     /// The child alone clears close-on-exec on the admitted descriptors.
@@ -156,8 +188,22 @@ pub trait Runner {
     /// # Errors
     ///
     /// Returns a status-one failure when neither fixed system route exists.
+    #[cfg(unix)]
     fn verify_route(&self) -> Result<Vec<String>, crate::LoopError> {
         crate::app::resolve_verify_podman()
+    }
+
+    /// Refuse the verification container route, which Windows does not have.
+    ///
+    /// # Errors
+    ///
+    /// Always returns a status-two `host-unsupported` refusal.
+    #[cfg(windows)]
+    fn verify_route(&self) -> Result<Vec<String>, crate::LoopError> {
+        Err(crate::LoopError::host_unsupported(
+            "verify",
+            "system-container-route",
+        ))
     }
 
     /// Execute one exact command request.
@@ -180,10 +226,12 @@ pub trait Runner {
 #[derive(Default)]
 pub struct ProcessRunner;
 
+#[cfg(unix)]
 fn status_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+#[cfg(unix)]
 impl Runner for ProcessRunner {
     fn run(&mut self, request: &CommandSpec) -> Result<CommandOutput, RunError> {
         Self::run_command(request, None)
@@ -194,6 +242,7 @@ impl Runner for ProcessRunner {
     }
 }
 
+#[cfg(unix)]
 impl ProcessRunner {
     fn run_command(
         request: &CommandSpec,
@@ -306,11 +355,11 @@ impl ProcessRunner {
     }
 }
 
-pub(crate) fn publication_error(error: &io::Error) -> crate::LoopError {
+pub(crate) fn publication_error(error: &std::io::Error) -> crate::LoopError {
     crate::LoopError::runtime(format!("output failure: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod descriptor_tests {
     use super::*;
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};

@@ -1,9 +1,12 @@
 //! Owner-side entry into the durable worker driver.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +15,17 @@ use superloop_cli_common::driver_arguments;
 
 use crate::driver_launch::{DriverBackend, select_host_driver_backend};
 use crate::registry::{Registry, RunsRootMatchError};
+use crate::workers_settings::{SettingsOwner, settings_owner};
 use crate::{LoopError, load_registry, registry_path};
+
+#[cfg(unix)]
+use crate::waits::{Launch, Named};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    Launch, Named, available_directory, execute, one_separator, private_claude_state, session_home,
+};
 
 const USAGE: &str = "driver-host requires LOOP --backend codex|claude|agy [--lane LANE [--worker WORKER] --log PATH] [--host-settings ABSOLUTE_PATH] -- ARGS...";
 
@@ -20,7 +33,7 @@ struct Request<'a> {
     loop_name: &'a str,
     backend: DriverBackend,
     host_settings: Option<&'a Path>,
-    named: Option<crate::waits::Named<'a>>,
+    named: Option<Named<'a>>,
     arguments: &'a [OsString],
 }
 
@@ -28,10 +41,10 @@ fn named_options<'a>(
     lane: Option<&'a str>,
     worker: Option<&'a str>,
     log: Option<&'a str>,
-) -> Result<Option<crate::waits::Named<'a>>, LoopError> {
+) -> Result<Option<Named<'a>>, LoopError> {
     match (lane, worker, log) {
         (None, None, None) => Ok(None),
-        (Some(lane), worker, Some(log)) => Ok(Some(crate::waits::Named {
+        (Some(lane), worker, Some(log)) => Ok(Some(Named {
             lane,
             worker: worker.unwrap_or(lane),
             log: Path::new(log),
@@ -135,6 +148,8 @@ fn parse(arguments: &[OsString]) -> Result<Request<'_>, LoopError> {
     Err(LoopError::refusal(USAGE))
 }
 
+/// Require a directory and, for a named owner, that owner's mode 0700.
+#[cfg(unix)]
 fn available_directory(path: &Path, kind: &str, owner: Option<u32>) -> Result<(), LoopError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         LoopError::refusal(format!("{kind} {} is unavailable: {error}", path.display()))
@@ -159,7 +174,7 @@ fn available_directory(path: &Path, kind: &str, owner: Option<u32>) -> Result<()
 
 fn selected_executable(
     program: &Path,
-    owner: u32,
+    owner: SettingsOwner,
     source: &str,
     settings_path: &Path,
 ) -> Result<(), LoopError> {
@@ -185,6 +200,7 @@ fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn private_claude_vector_form(words: &[String], entered: &Path) -> bool {
     let expected_client = entered.join(".local/lib/claude-pinned/2.1.355/claude");
     let socat_dir = words
@@ -206,6 +222,7 @@ pub fn private_claude_vector_form(words: &[String], entered: &Path) -> bool {
         })
 }
 
+#[cfg(unix)]
 fn validate_private_claude_vector(
     words: &[String],
     home: &Path,
@@ -268,6 +285,8 @@ fn verify_effective_root(
     }
 }
 
+/// Whether the loop's entry reports a private Claude source for the pinned vector.
+#[cfg(unix)]
 fn private_claude_state(
     request: &Request<'_>,
     caller_home: &Path,
@@ -310,7 +329,7 @@ fn private_claude_state(
 fn prepare(
     request: &Request<'_>,
     caller_home: &Path,
-) -> Result<(Command, Option<crate::waits::Launch>), LoopError> {
+) -> Result<(Command, Option<Launch>), LoopError> {
     if std::env::var_os("LANE_RUN_DIR").is_some()
         || std::env::var_os("LANE_BOXED_RUNTIME").is_some()
     {
@@ -354,18 +373,17 @@ fn prepare(
         .chain(request.arguments.iter().cloned())
         .collect::<Vec<_>>();
     verify_effective_root(request, caller_home, &registry, root, &arguments)?;
-    let owner = nix::unistd::Uid::effective().as_raw();
     let driver = Path::new(&selected[0]);
     selected_executable(
         driver,
-        owner,
+        settings_owner()?,
         "driver_argv from loop settings",
         &settings.path,
     )?;
     let backend = Path::new(&settings.backend_argv[request.backend.name()][0]);
     selected_executable(
         backend,
-        owner,
+        settings_owner()?,
         &format!(
             "backend_argv.{} from owner host settings",
             request.backend.name()
@@ -382,12 +400,13 @@ fn prepare(
         &settings.backend_argv[request.backend.name()],
         &record.home.join("private"),
     )?;
+    #[cfg(unix)]
     if private_claude {
         validate_private_claude_vector(
             &settings.backend_argv["claude"],
             caller_home,
             &record.home.join("private"),
-            owner,
+            settings_owner()?,
             settings
                 .host_settings_path
                 .as_deref()
@@ -398,11 +417,15 @@ fn prepare(
         .join(".config/loops")
         .join(request.loop_name)
         .join(request.backend.name());
+    #[cfg(windows)]
+    let vendor_home = one_separator(&vendor_home);
     if !private_claude {
-        available_directory(&vendor_home, "owner vendor home", Some(owner))?;
+        available_directory(&vendor_home, "owner vendor home", Some(settings_owner()?))?;
     }
     let temporary =
         std::env::var_os("TMPDIR").map_or_else(|| caller_home.join(".cache/tmp"), PathBuf::from);
+    #[cfg(windows)]
+    let temporary = one_separator(&temporary);
     if !temporary.is_absolute() {
         return Err(LoopError::refusal(format!(
             "session TMPDIR must be absolute: {}",
@@ -427,6 +450,9 @@ fn prepare(
         command.env(key, value);
     }
     command.env("LANE_RUNS_ROOT", root);
+    // Programs there take the temporary folder from these two names.
+    #[cfg(windows)]
+    command.env("TEMP", &temporary).env("TMP", &temporary);
     command.env("TMPDIR", temporary);
     if private_claude {
         command.env("LANE_CLAUDE_CUSTODY", "private");
@@ -454,6 +480,24 @@ fn prepare(
     Ok((command, launch))
 }
 
+/// The caller's home as `HOME` names it.
+#[cfg(unix)]
+fn session_home() -> Result<PathBuf, LoopError> {
+    crate::app::caller_home(std::env::var_os("HOME").as_deref())
+}
+
+/// Replace this process by the driver; a return is the failed start's status.
+#[cfg(unix)]
+fn execute<E: io::Write>(mut command: Command, error: &mut E) -> u8 {
+    let failure = command.exec();
+    let _written = writeln!(
+        error,
+        "driver-host could not execute {}: {failure}",
+        command.get_program().to_string_lossy()
+    );
+    1
+}
+
 /// Dispatch an owner-side host worker without entering the loop identity.
 pub fn entry<O: io::Write, E: io::Write>(
     arguments: &[OsString],
@@ -462,7 +506,7 @@ pub fn entry<O: io::Write, E: io::Write>(
     priority: &mut impl FnMut(&str, &mut E) -> Option<String>,
 ) -> u8 {
     let result = parse(arguments).and_then(|request| {
-        let caller_home = crate::app::caller_home(std::env::var_os("HOME").as_deref())?;
+        let caller_home = session_home()?;
         prepare(&request, &caller_home).map(|command| (request.loop_name, command))
     });
     let (loop_name, (mut command, launch)) = match result {
@@ -489,11 +533,5 @@ pub fn entry<O: io::Write, E: io::Write>(
             }
         };
     }
-    let failure = command.exec();
-    let _written = writeln!(
-        error,
-        "driver-host could not execute {}: {failure}",
-        command.get_program().to_string_lossy()
-    );
-    1
+    execute(command, error)
 }

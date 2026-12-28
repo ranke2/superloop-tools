@@ -109,6 +109,47 @@ impl Instant {
         ))
     }
 
+    /// The spelling inside a file name, which on Unix is the canonical text.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn component(&self) -> String {
+        self.0.clone()
+    }
+
+    /// The spelling inside a file name. Windows reads a colon as a stream
+    /// separator, so hyphens replace both; length and ordering are unchanged.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn component(&self) -> String {
+        format!("{}-{}-{}", &self.0[..13], &self.0[14..16], &self.0[17..])
+    }
+
+    /// Read the file-name spelling, which on Unix is the canonical text.
+    ///
+    /// # Errors
+    /// Refuses everything ``Self::parse`` refuses.
+    #[cfg(unix)]
+    pub fn from_component(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+
+    /// Read the file-name spelling with hyphens in place of both colons.
+    ///
+    /// # Errors
+    /// Refuses the colon spelling and everything ``Self::parse`` refuses.
+    #[cfg(windows)]
+    pub fn from_component(value: &str) -> Result<Self> {
+        if value.get(13..14) != Some("-") || value.get(16..17) != Some("-") {
+            return Err(MailError::Invalid("delivery instant"));
+        }
+        Self::parse(&format!(
+            "{}:{}:{}",
+            &value[..13],
+            &value[14..16],
+            &value[17..]
+        ))
+    }
+
     /// Elapsed milliseconds from the beginning of the Gregorian year 0001.
     #[must_use]
     pub fn millis(&self) -> u64 {
@@ -148,5 +189,47 @@ impl TryFrom<String> for Instant {
 impl From<Instant> for String {
     fn from(value: Instant) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::Instant;
+
+    const CANONICAL: &str = "2026-01-02T03:04:05.678Z";
+
+    /// ´claim:loophome:instant-component-round-trips´
+    /// ´test:unit:instant-component-round-trips´
+    #[test]
+    fn instant_component_round_trips() {
+        let instant = Instant::parse(CANONICAL).expect("canonical instant");
+        let component = instant.component();
+        assert_eq!(component.len(), CANONICAL.len());
+        assert_eq!(
+            Instant::from_component(&component).expect("own component"),
+            instant
+        );
+        assert!(Instant::from_component("2026-02-30T03-04-05.678Z").is_err());
+        assert!(Instant::from_component("").is_err());
+    }
+
+    /// ´claim:loophome:instant-component-is-the-canonical-text-on-unix´
+    /// ´test:unit:instant-component-is-the-canonical-text-on-unix´
+    #[cfg(unix)]
+    #[test]
+    fn instant_component_is_the_canonical_text_on_unix() {
+        let instant = Instant::parse(CANONICAL).expect("canonical instant");
+        assert_eq!(instant.component(), CANONICAL);
+    }
+
+    /// ´claim:loophome:instant-component-replaces-and-refuses-colons-on-windows´
+    /// ´test:unit:instant-component-refuses-colons-on-windows´
+    #[cfg(windows)]
+    #[test]
+    fn instant_component_refuses_colons_on_windows() {
+        let instant = Instant::parse(CANONICAL).expect("canonical instant");
+        assert_eq!(instant.component(), "2026-01-02T03-04-05.678Z");
+        assert!(Instant::from_component(CANONICAL).is_err());
+        assert!(Instant::from_component("2026-01-02T03:04-05.678Z").is_err());
     }
 }

@@ -1,6 +1,16 @@
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
+#[cfg(unix)]
 use crate::LoopRecord;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{EntryPlan, EntrySource, bridge_command, entry_plan};
+#[cfg(windows)]
+pub(crate) use windows::{system_root, trusted};
 
 /// How the process runner connects a command's standard streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +34,7 @@ pub struct CommandSpec {
     pub descriptors: crate::runner::CommandDescriptors,
 }
 
+#[cfg(unix)]
 impl CommandSpec {
     pub(crate) fn new(label: &str, argv: Vec<String>, io: IoMode) -> Self {
         Self {
@@ -36,6 +47,7 @@ impl CommandSpec {
 }
 
 /// Exact entry command plus its independently inspectable scripts.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryPlan {
     /// Script run inside the nested mount namespace.
@@ -64,6 +76,7 @@ pub fn custody_tier(caller_home: &std::path::Path, name: &str) -> PathBuf {
 }
 
 /// The single namespace-root command that ensures a loop's roots.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvisionPlan {
     /// Exact podman command.
@@ -79,6 +92,7 @@ pub enum BridgeKind {
     Ssh,
 }
 
+#[cfg(unix)]
 pub(crate) fn shell_word(value: &str) -> String {
     if value.is_empty() {
         return String::from("''");
@@ -92,6 +106,7 @@ pub(crate) fn shell_word(value: &str) -> String {
     single_literal(value)
 }
 
+#[cfg(unix)]
 fn single_literal(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('\'');
@@ -100,11 +115,13 @@ fn single_literal(value: &str) -> String {
     quoted
 }
 
+#[cfg(unix)]
 fn home_text(record: &LoopRecord) -> String {
     record.home.to_string_lossy().into_owned()
 }
 
 /// Recognize the installed portal route shared by entry and owner-side tools.
+#[cfg(unix)]
 pub(crate) fn portal_route(podman: &[String]) -> bool {
     podman.get(1).is_some_and(|word| word == "--host")
         && podman.first().is_some_and(|word| {
@@ -117,6 +134,7 @@ pub(crate) fn portal_route(podman: &[String]) -> bool {
 /// Apply the existing entry priority on the host before the engine client starts.
 /// The portal starts that client from another process, so the caller's niceness
 /// and marker cannot establish the host chain.
+#[cfg(unix)]
 pub(crate) fn host_priority_prefixed(
     record: &LoopRecord,
     executable: &Path,
@@ -149,6 +167,7 @@ pub(crate) fn host_priority_prefixed(
 }
 
 /// Produce the one-podman entry plan.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn entry_plan(
@@ -178,6 +197,7 @@ pub fn entry_plan(
 }
 
 /// Compose an entered session whose host relay checks the actual priority.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn entry_plan_with_host_priority(
@@ -209,6 +229,7 @@ pub(crate) fn entry_plan_with_host_priority(
 }
 
 /// Compose the existing entry boundary without its preparing step.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_entry_plan(
@@ -239,6 +260,7 @@ pub(crate) fn verify_entry_plan(
 }
 
 /// Produce an entry plan that carries the driver's argv as positional words.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn driver_launch_plan(
@@ -268,6 +290,7 @@ pub(crate) fn driver_launch_plan(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn entry_plan_inner(
@@ -484,6 +507,7 @@ fn entry_plan_inner(
 }
 
 /// Produce the one-command provisioning plan.
+#[cfg(unix)]
 #[must_use]
 pub fn provision_plan(
     record: &LoopRecord,
@@ -523,6 +547,7 @@ pub fn provision_plan(
 }
 
 /// Select the command executed by a bridge entry.
+#[cfg(unix)]
 #[must_use]
 pub fn bridge_command(kind: BridgeKind, arguments: &[String]) -> Vec<String> {
     let mut command = Vec::with_capacity(arguments.len() + 1);

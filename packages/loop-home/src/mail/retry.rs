@@ -76,6 +76,7 @@ impl Queue {
             .get(key)
             .is_some_and(|entry| entry.when <= now && !matches!(entry.work, Work::Reconsider))
     }
+    #[cfg_attr(windows, expect(dead_code, reason = "node mail asks for it"))]
     pub fn source_waiting_before(&self, key: &Key, now: Monotonic) -> bool {
         self.keys
             .get(key)

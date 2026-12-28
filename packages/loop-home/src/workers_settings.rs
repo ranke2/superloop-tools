@@ -1,11 +1,40 @@
 //! The shared grammar and runs-root grant check for a loop's workers settings.
 
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{FileStat, fstat};
+#[cfg(windows)]
+use superloop_cli_common::platform::detail;
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::{Principal, TokenIdentity};
 
+use crate::registry::same_directory;
 use crate::{LoopError, LoopRecord};
+
+/// The uid that owns the settings and the programs they name.
+#[cfg(unix)]
+pub(crate) type SettingsOwner = u32;
+/// The identity that owns the settings and the programs they name.
+#[cfg(windows)]
+pub(crate) type SettingsOwner = Principal;
+
+/// The session owner: the effective uid.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn settings_owner() -> Result<SettingsOwner, LoopError> {
+    Ok(nix::unistd::Uid::effective().as_raw())
+}
+
+/// The session owner: the user of the calling process's token.
+#[cfg(windows)]
+pub(crate) fn settings_owner() -> Result<SettingsOwner, LoopError> {
+    Principal::current().map_err(|error| refusal("settings-owner", detail(&error)))
+}
 
 const RETIRED_SETTINGS: &[(&str, &str)] = &[(
     "driver_bin",
@@ -18,10 +47,10 @@ fn retired_setting(table: &toml::Table) -> Option<LoopError> {
             let path = std::env::current_exe()
                 .ok()
                 .and_then(|entry| {
-                    let owner = nix::unistd::Uid::effective().as_raw();
-                    owner_executable(&entry, owner).ok()?;
-                    let driver = entry.with_file_name("superloop-lane");
-                    owner_executable(&driver, owner).ok()?;
+                    owner_executable(&entry, settings_owner().ok()?).ok()?;
+                    let driver = entry
+                        .with_file_name(format!("superloop-lane{}", std::env::consts::EXE_SUFFIX));
+                    owner_executable(&driver, settings_owner().ok()?).ok()?;
                     driver.to_str().map(str::to_owned)
                 })
                 .map_or_else(
@@ -41,6 +70,7 @@ fn retired_setting(table: &toml::Table) -> Option<LoopError> {
 /// # Errors
 ///
 /// Refuses a path whose parent or inode the loop identity could replace.
+#[cfg(unix)]
 pub fn owner_executable(path: &Path, owner_uid: u32) -> Result<(), LoopError> {
     let stat = checked_file_at(
         path,
@@ -68,6 +98,56 @@ pub fn owner_executable(path: &Path, owner_uid: u32) -> Result<(), LoopError> {
     Ok(())
 }
 
+/// Check an executable immediately before an owner act.
+///
+/// The name ends in `.exe`: Windows has no execute permission of its own to ask for,
+/// and a batch file would run through a command interpreter. The file, the drive root and
+/// every directory between them are reached without a link and replaceable by the owner,
+/// administrators, `SYSTEM` and the installer only.
+///
+/// # Errors
+///
+/// Refuses another kind of name, a relative or linked path, and a program that someone
+/// else could replace.
+#[cfg(windows)]
+pub fn owner_executable(path: &Path, owner: Principal) -> Result<(), LoopError> {
+    hold_owner_executable(path, owner).map(drop)
+}
+
+/// Check an executable as [`owner_executable`] does and hold it against writing and
+/// replacement. The caller keeps the file until the start has returned.
+///
+/// # Errors
+/// The refusals of [`owner_executable`], and a program that a writer has open.
+#[cfg(windows)]
+pub(crate) fn hold_owner_executable(
+    path: &Path,
+    owner: Principal,
+) -> Result<std::fs::File, LoopError> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        return Err(refusal(
+            "owner-program",
+            format!("{} is not an .exe program", path.display()),
+        ));
+    }
+    let (true, Some(folder), Some(name)) = (path.is_absolute(), path.parent(), path.file_name())
+    else {
+        return Err(refusal(
+            "owner-program",
+            format!("{} is not a plain absolute path", path.display()),
+        ));
+    };
+    let mut trusted = crate::planner::trusted()?;
+    // The first one is the caller, whose place the named owner takes.
+    trusted[0] = owner;
+    crate::registry::hold_trusted_file(folder, name, &trusted)
+        .map_err(|refused| refusal("owner-program", refused.to_string()))
+}
+
+#[cfg(unix)]
 fn checked_file_at(
     path: &Path,
     anchor: &Path,
@@ -142,6 +222,7 @@ fn checked_file_at(
 /// # Errors
 ///
 /// Refuses a path with a link, a caller-owned or writable parent, or a file the caller can replace.
+#[cfg(unix)]
 pub fn platform_file(path: &Path, caller_uid: u32) -> Result<(), LoopError> {
     platform_file_at(path, Path::new("/"), 0, caller_uid)
 }
@@ -151,6 +232,7 @@ pub fn platform_file(path: &Path, caller_uid: u32) -> Result<(), LoopError> {
 /// # Errors
 ///
 /// Refuses a linked, nonregular, writable or differently owned file or parent.
+#[cfg(unix)]
 pub fn platform_file_at(
     path: &Path,
     anchor: &Path,
@@ -173,6 +255,45 @@ pub fn platform_file_at(
     Ok(())
 }
 
+/// Verify one platform file on a path that the caller cannot replace.
+///
+/// The file, the drive root and every directory between them are reached without a link
+/// and replaceable by `SYSTEM`, administrators and the host's installer only. The check is
+/// directed against the caller, so a token that carries one of these identities in force,
+/// as an elevated one does, is refused.
+///
+/// # Errors
+///
+/// Refuses such a caller, a relative or linked path, and a file that the caller or
+/// another account could replace.
+#[cfg(windows)]
+pub fn platform_file(path: &Path, caller: &TokenIdentity) -> Result<(), LoopError> {
+    let unknown = |error| refusal("platform-file", detail(&error));
+    let host = [
+        Principal::system().map_err(unknown)?,
+        Principal::administrators().map_err(unknown)?,
+        Principal::installer().map_err(unknown)?,
+    ];
+    if std::iter::once(&caller.user)
+        .chain(&caller.groups)
+        .any(|held| host.contains(held))
+    {
+        return Err(refusal(
+            "platform-file",
+            format!("the caller controls {} itself", path.display()),
+        ));
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(refusal(
+            "platform-file",
+            format!("{} is not a plain absolute path", path.display()),
+        ));
+    };
+    crate::registry::hold_trusted_file(folder, name, &host)
+        .map(drop)
+        .map_err(|refused| refusal("platform-file", refused.to_string()))
+}
+
 /// Read the durable runs root from the session owner's trusted workers file.
 ///
 /// The registered loop UID is deliberately not the settings owner. The registry
@@ -186,19 +307,14 @@ pub fn read_runs_root(
     row: &LoopRecord,
     granted_root: Option<&Path>,
 ) -> Result<PathBuf, LoopError> {
-    read_runs_root_for_owner(
-        caller_home,
-        row,
-        granted_root,
-        nix::unistd::Uid::effective().as_raw(),
-    )
+    read_runs_root_for_owner(caller_home, row, granted_root, settings_owner()?)
 }
 
 pub(crate) fn read_runs_root_for_owner(
     caller_home: &Path,
     row: &LoopRecord,
     granted_root: Option<&Path>,
-    owner: u32,
+    owner: SettingsOwner,
 ) -> Result<PathBuf, LoopError> {
     crate::validate_name(&row.name)?;
     let path = crate::driver_launch::settings_path(caller_home, &row.name);
@@ -230,10 +346,16 @@ fn refusal(kind: &str, detail: impl AsRef<str>) -> LoopError {
 }
 
 fn absolute(value: &str) -> bool {
+    #[cfg(windows)]
+    if crate::registry::check_local_names(value).is_err() {
+        return false;
+    }
     Path::new(value).is_absolute()
         && !value.contains(',')
         && !value.bytes().any(|byte| byte.is_ascii_control())
-        && !value.split('/').any(|part| part == "." || part == "..")
+        && !value
+            .split(std::path::is_separator)
+            .any(|part| part == "." || part == "..")
 }
 
 /// Decode one configured executable vector without shell interpretation.
@@ -315,8 +437,7 @@ pub fn read_execution_settings(
     backend: Option<&str>,
 ) -> Result<ExecutionSettings, LoopError> {
     let path = crate::driver_launch::settings_path(caller_home, &row.name);
-    let source =
-        crate::driver_launch::read_driver_setting(&path, nix::unistd::Uid::effective().as_raw())?;
+    let source = crate::driver_launch::read_driver_setting(&path, settings_owner()?)?;
     let table = validate_workers_settings(&source, &path)?;
     validate_workers_grant(&table, row, granted_root)?;
     let driver_argv = executable_argv(table.get("driver_argv"), "driver_argv")?;
@@ -379,7 +500,7 @@ pub fn read_host_execution_settings(
         Path::to_path_buf,
     );
     let mut settings = read_execution_settings(caller_home, row, granted_root, None)?;
-    let owner = nix::unistd::Uid::effective().as_raw();
+    let owner = settings_owner()?;
     let source = if explicit_path.is_some() {
         crate::driver_launch::read_explicit_host_setting(&path, owner)
     } else {
@@ -688,6 +809,9 @@ pub fn validate_workers_settings(source: &str, path: &Path) -> Result<toml::Tabl
 
 /// Refuse settings that widen the registry's runs root.
 ///
+/// On Windows two spellings of one existing directory agree as well, because letter case
+/// and short names do not distinguish directories there.
+///
 /// # Errors
 ///
 /// Refuses a widened root.
@@ -699,7 +823,9 @@ pub fn validate_workers_grant(
     if table
         .get("runs_root")
         .and_then(toml::Value::as_str)
-        .is_some_and(|root| Some(Path::new(root)) != runs_root)
+        .is_some_and(|root| {
+            !runs_root.is_some_and(|granted| same_directory(granted)(Path::new(root)) == Ok(true))
+        })
     {
         return Err(refusal(
             "settings-grant",
@@ -777,5 +903,167 @@ mod workspace_policy_tests {
                 .expect_err("boxed Agy must refuse");
             assert!(error.message().contains("unknown vendor agy"));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    use superloop_cli_common::platform::identity::{Principal, TokenIdentity};
+
+    use super::{
+        owner_executable, platform_file, settings_owner, validate_workers_grant,
+        validate_workers_settings,
+    };
+    use crate::LoopError;
+    use crate::allocations::tests::junction;
+    use crate::driver_launch::tests::{Profile, alpha, open_to_a_worker, private, with_depositor};
+    use crate::registry::Boundary;
+
+    fn settings(source: &str) -> Result<toml::Table, LoopError> {
+        validate_workers_settings(source, Path::new("workers.toml"))
+    }
+
+    #[track_caller]
+    fn assert_refused(result: Result<(), LoopError>, kind: &str, part: &str) {
+        let refusal = result.expect_err(part);
+        assert_eq!(refusal.status(), 2);
+        assert!(refusal.message().starts_with(kind), "{refusal}");
+        assert!(refusal.message().contains(part), "{part}: {refusal}");
+    }
+
+    /// ´claim:loophome:windows-settings-accept-plain-drive-paths-only´
+    /// ´test:unit:windows-settings-accept-plain-drive-paths-only´
+    #[test]
+    fn windows_settings_accept_plain_drive_paths_only() {
+        for path in [r"D:\runs\alpha", "D:/runs/alpha", r"\\?\D:\runs"] {
+            settings(&format!(
+                "runs_root = '{path}'\ndriver_argv = ['{path}', '..']\nbackend_argv = {{ codex = ['{path}'] }}"
+            ))
+            .expect(path);
+        }
+        for path in [
+            "/usr/bin/codex",
+            r"\runs",
+            r"D:runs",
+            r"runs\alpha",
+            r"D:\runs\..\other",
+            "D:/runs/./alpha",
+            r"\\host\share\runs",
+            r"\\.\pipe\runs",
+            r"D:\runs\a:b",
+            r"D:\runs\nul",
+            r"D:\runs\a.",
+            r"D:\runs\a,b",
+        ] {
+            for source in [
+                format!("runs_root = '{path}'"),
+                format!("driver_argv = ['{path}']"),
+                format!("backend_argv = {{ codex = ['{path}'] }}"),
+            ] {
+                let refusal = settings(&source).expect_err(&source);
+                assert_eq!(refusal.status(), 2);
+                assert!(refusal.message().starts_with("bad-setting: "), "{refusal}");
+            }
+        }
+        let retired = settings(r"driver_bin = 'D:\retired\codex-lane.exe'").expect_err("retired");
+        assert!(
+            retired
+                .message()
+                .starts_with("retired-setting: driver_bin; set driver_argv = ["),
+            "{retired}"
+        );
+    }
+
+    /// ´claim:loophome:windows-runs-root-grant-matches-one-directory-and-refuses-a-link-to-it´
+    /// ´test:unit:windows-runs-root-grants-compare-directories´
+    #[test]
+    fn windows_runs_root_grants_compare_directories() {
+        let profile = Profile::new("grants");
+        let runs = profile.directory("Runs", &private());
+        let other = profile.directory("other", &private());
+        let link = profile.0.join("link");
+        junction(&link, &runs);
+        let absent = profile.0.join("absent");
+        let agrees = |selected: &Path, granted: Option<&Path>| {
+            let table =
+                settings(&format!("runs_root = '{}'", selected.display())).expect("settings");
+            validate_workers_grant(&table, &alpha(Boundary::Owner), granted).is_ok()
+        };
+        let observed = [
+            agrees(&runs, Some(&runs)),
+            agrees(&profile.0.join("rUNS"), Some(&runs)),
+            agrees(&absent, Some(&absent)),
+            agrees(&other, Some(&runs)),
+            agrees(&profile.0.join("ABSENT"), Some(&absent)),
+            agrees(&link, Some(&runs)),
+            agrees(&runs, None),
+        ];
+        std::fs::remove_dir(&link).expect("link removal");
+        assert_eq!(observed, [true, true, true, false, false, false, false]);
+    }
+
+    /// ´claim:loophome:windows-owner-programs-are-exe-files-on-a-trusted-path´
+    /// ´test:unit:windows-owner-programs-are-trusted-exe-files´
+    #[test]
+    fn windows_owner_programs_are_trusted_exe_files() {
+        let check = |path: &Path| owner_executable(path, settings_owner().expect("own identity"));
+        let refused =
+            |path: &Path, part: &str| assert_refused(check(path), "owner-program: ", part);
+        let profile = Profile::new("programs");
+        let program = profile.file("tool.EXE", &private(), "");
+        check(&program).expect("own program");
+        let system = crate::planner::system_root().expect("system folder");
+        check(&system.join(r"System32\cmd.exe")).expect("host program");
+
+        for name in ["tool.cmd", "tool.bat", "tool"] {
+            let script = profile.file(name, &private(), "");
+            refused(&script, "is not an .exe program");
+        }
+        refused(Path::new("tool.exe"), "is not a plain absolute path");
+        refused(&profile.0.join("absent.exe"), "no object has this name");
+        profile.directory("folder.exe", &private());
+        refused(&profile.0.join("folder.exe"), "is a file where");
+
+        profile.directory("open", &with_depositor());
+        let planted = profile.file("open/tool.exe", &private(), "");
+        refused(&planted, "untrusted-replacer");
+        let link = profile.0.join("link");
+        junction(&link, &profile.0);
+        refused(&link.join("tool.exe"), "is a link");
+        std::fs::remove_dir(&link).expect("link removal");
+        open_to_a_worker(&program);
+        refused(&program, "untrusted-replacer");
+    }
+
+    /// The tokens are values here, so the case holds with and without elevation.
+    ///
+    /// ´claim:loophome:windows-platform-files-belong-to-the-host-and-not-to-their-caller´
+    /// ´test:unit:windows-platform-files-are-out-of-the-callers-reach´
+    #[test]
+    fn windows_platform_files_are_out_of_the_callers_reach() {
+        let system = crate::planner::system_root().expect("system folder");
+        let program = system.join(r"System32\cmd.exe");
+        let mut caller = TokenIdentity::current().expect("own token");
+        caller.groups.clear();
+        platform_file(&program, &caller).expect("host program");
+        let refused = |path: &Path, caller: &TokenIdentity, part: &str| {
+            assert_refused(platform_file(path, caller), "platform-file: ", part);
+        };
+        refused(
+            &system.join("absent.exe"),
+            &caller,
+            "no object has this name",
+        );
+        let profile = Profile::new("platform");
+        let own = profile.file("tool.exe", &private(), "");
+        refused(&own, &caller, "untrusted-replacer");
+        let administrators = Principal::administrators().expect("administrators");
+        caller.groups.push(administrators);
+        refused(&program, &caller, "the caller controls");
+        caller.groups.clear();
+        caller.user = Principal::installer().expect("installer");
+        refused(&program, &caller, "the caller controls");
     }
 }

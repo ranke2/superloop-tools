@@ -15,6 +15,12 @@ impl LoopError {
         }
     }
 
+    /// Refuse a command whose required property has no Windows implementation.
+    #[cfg(windows)]
+    pub(crate) fn host_unsupported(command: &str, property: &str) -> Self {
+        Self::refusal(format!("host-unsupported: {command} requires {property}"))
+    }
+
     pub(crate) fn runtime(message: impl Into<String>) -> Self {
         Self {
             status: 1,

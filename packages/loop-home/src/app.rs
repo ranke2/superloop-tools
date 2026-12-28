@@ -1,37 +1,65 @@
+#[cfg(unix)]
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use crate::custody::bind_custody_entry;
+#[cfg(unix)]
 use crate::driver_launch::validate_driver_launch;
+#[cfg(unix)]
 use crate::ensure::{ensure_roots_entry, inspect_roots_entry};
+use crate::planner::BridgeKind;
+#[cfg(unix)]
 use crate::planner::{
-    BridgeKind, Custody, IoMode, bridge_command, custody_tier, driver_launch_plan, provision_plan,
+    Custody, IoMode, bridge_command, custody_tier, driver_launch_plan, provision_plan,
 };
+#[cfg(unix)]
 use crate::runner::publication_error;
+#[cfg(unix)]
 use crate::verify::{
     EnsureReport, RootAudit, account_uid, assemble_verify, cleanup_probe_plan, inspect_roots_plan,
     inspect_runs_root, registry_drift, verify_probe_plan,
 };
-use crate::{CommandSpec, LoopError, LoopRecord, Runner, load_registry, registry_path};
+#[cfg(unix)]
+use crate::{CommandSpec, LoopRecord, Runner, load_registry};
+use crate::{LoopError, registry_path};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_entry;
+#[cfg(windows)]
+pub use windows::enter_loop_entry;
+#[cfg(windows)]
+pub use windows_entry::{private_home, require_entry_service};
 
 const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP [--lane LANE [--worker WORKER] --log PATH] --backend {codex|claude|agy} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|driver-credential LOOP --driver-bin PATH --request {prepare|inspect|state|publish|issue|ack|lease-state|pool-state|pool-switch|pool-reconcile|pool-place|pool-init|pool-retire}|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
+#[cfg(unix)]
 static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 type CredentialPublication = (String, PathBuf, String, u64);
 type CredentialPublicationForm = (CredentialPublication, Option<u64>);
 
+#[cfg(unix)]
 pub(crate) struct ReportFile {
     pub(crate) path: PathBuf,
 }
 
+#[cfg(unix)]
 impl ReportFile {
     pub(crate) fn create_in(directory: &Path) -> Result<Self, LoopError> {
         for _attempt in 0..100 {
@@ -93,6 +121,7 @@ impl ReportFile {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReportFile {
     fn drop(&mut self) {
         let _removed = fs::remove_file(&self.path);
@@ -138,6 +167,7 @@ pub(crate) enum Action {
     },
 }
 
+#[cfg(unix)]
 impl Action {
     fn name(&self) -> &str {
         match self {
@@ -212,13 +242,34 @@ fn take_json_options(arguments: &mut Vec<String>, json: &mut bool) {
     }
 }
 
+/// The invoked program name; a Unix executable carries no suffix.
+#[cfg(unix)]
+fn program_name(argv0: &OsStr) -> Option<&str> {
+    Path::new(argv0).file_name()?.to_str()
+}
+
+/// The invoked program name without the executable suffix, whose case the
+/// host ignores.
+#[cfg(windows)]
+fn program_name(argv0: &OsStr) -> Option<&str> {
+    let program = Path::new(argv0);
+    let executable = program
+        .extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("exe"));
+    if executable {
+        program.file_stem()?.to_str()
+    } else {
+        program.file_name()?.to_str()
+    }
+}
+
 /// Classify a bridge symlink before handling the entrypoint's own options.
 ///
 /// A bridge forwards every remaining word, including a sole `--version`, to
 /// its fixed command. Other executable names use the ordinary entry surface.
 #[must_use]
 pub fn argv0_bridge(argv0: &OsStr) -> Option<(String, BridgeKind)> {
-    let name = Path::new(argv0).file_name()?.to_str()?;
+    let name = program_name(argv0)?;
     if let Some(loop_name) = name.strip_suffix("-gpg") {
         return Some((loop_name.to_owned(), BridgeKind::Gpg));
     }
@@ -587,6 +638,7 @@ fn parse_registry_action(arguments: &mut Vec<String>, json: bool) -> Result<Acti
     })
 }
 
+#[cfg(unix)]
 fn executable_on_path(name: &str, path: Option<&OsStr>) -> bool {
     let Some(path) = path else {
         return false;
@@ -597,6 +649,7 @@ fn executable_on_path(name: &str, path: Option<&OsStr>) -> bool {
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn resolve_podman(
     override_value: Option<OsString>,
     path: Option<&OsStr>,
@@ -620,9 +673,12 @@ pub(crate) fn resolve_podman(
     Err(LoopError::refusal("podman not found"))
 }
 
+#[cfg(unix)]
 pub(crate) const MAX_SYSTEM_PROGRAM_LINKS: usize = 16;
+#[cfg(unix)]
 const NO_SYSTEM_CONTAINER_ROUTE: &str = "verify has no system container route; looked for podman and flatpak-spawn in /usr/bin, /bin, /usr/local/bin";
 
+#[cfg(unix)]
 pub(crate) fn trusted_system_component(
     uid: u32,
     mode: u32,
@@ -642,6 +698,7 @@ pub(crate) fn trusted_system_component(
     Ok(())
 }
 
+#[cfg(unix)]
 fn system_path_parts(path: &Path, link_target: bool) -> VecDeque<(OsString, bool)> {
     path.components()
         .filter_map(|part| match part {
@@ -653,6 +710,7 @@ fn system_path_parts(path: &Path, link_target: bool) -> VecDeque<(OsString, bool
 }
 
 /// Inspect every path component without following a link at the point it is checked.
+#[cfg(unix)]
 pub(crate) fn inspect_system_program_from(
     candidate: &Path,
     root: &Path,
@@ -732,6 +790,7 @@ pub(crate) fn inspect_system_program_from(
     Err(String::from("candidate is not a regular executable file"))
 }
 
+#[cfg(unix)]
 pub(crate) fn resolve_verify_podman_in(
     directories: &[&Path],
     mut available: impl FnMut(&Path) -> Result<bool, String>,
@@ -769,6 +828,7 @@ pub(crate) fn resolve_verify_podman_in(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn resolve_verify_podman_with(
     available: impl FnMut(&Path) -> Result<bool, String>,
 ) -> Result<Vec<String>, LoopError> {
@@ -782,16 +842,19 @@ pub(crate) fn resolve_verify_podman_with(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn resolve_verify_podman() -> Result<Vec<String>, LoopError> {
     resolve_verify_podman_with(|candidate| {
         inspect_system_program_from(candidate, Path::new("/"), 0)
     })
 }
 
+#[cfg(unix)]
 fn normalize_status(status: i32) -> u8 {
     u8::try_from(if status < 0 { 128 - status } else { status }).unwrap_or(1)
 }
 
+#[cfg(unix)]
 pub(crate) fn entry_custody(
     caller_home: &Path,
     record: &LoopRecord,
@@ -815,6 +878,7 @@ pub(crate) fn entry_custody(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn entry_executable() -> Result<PathBuf, LoopError> {
     std::env::current_exe()
         .ok()
@@ -822,6 +886,7 @@ pub(crate) fn entry_executable() -> Result<PathBuf, LoopError> {
         .ok_or_else(|| LoopError::refusal("could not resolve the entry executable"))
 }
 
+#[cfg(unix)]
 fn run_one<R: Runner>(runner: &mut R, command: &CommandSpec) -> Result<(i32, Duration), LoopError> {
     runner
         .run(command)
@@ -829,6 +894,7 @@ fn run_one<R: Runner>(runner: &mut R, command: &CommandSpec) -> Result<(i32, Dur
         .map_err(|failure| LoopError::runtime(format!("{}: {}", command.label, failure.detail)))
 }
 
+#[cfg(unix)]
 fn run_entry<R: Runner>(
     runner: &mut R,
     plan: &crate::EntryPlan,
@@ -841,6 +907,7 @@ fn run_entry<R: Runner>(
         })
 }
 
+#[cfg(unix)]
 fn report<W: io::Write>(
     output: &mut W,
     json: bool,
@@ -886,6 +953,7 @@ fn report<W: io::Write>(
     .map_err(|error| publication_error(&error))
 }
 
+#[cfg(unix)]
 fn report_verify<W: io::Write>(
     output: &mut W,
     json: bool,
@@ -929,6 +997,7 @@ fn report_verify<W: io::Write>(
 }
 
 /// Plan ordinary entry, keeping private dispatch ahead of the settings wrapper.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ordinary_entry_plan(
     record: &LoopRecord,
@@ -973,6 +1042,7 @@ pub(crate) fn ordinary_entry_plan(
     ))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn execute<R: Runner, W: io::Write>(
@@ -1352,6 +1422,7 @@ pub fn lane_install_private_dispatch(
 }
 
 /// Legacy helper words; the dedicated door receiver has its own fixed grammar.
+#[cfg(any(unix, test))]
 pub(crate) const INTERCEPTED_WORDS: [&str; 13] = [
     "_supervise-command",
     "bind-custody",
@@ -1369,6 +1440,7 @@ pub(crate) const INTERCEPTED_WORDS: [&str; 13] = [
 ];
 
 /// Run `superloop` with an injected external-command runner.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn enter_loop_entry<I, A, R, W, E>(
@@ -1723,7 +1795,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod refusal_tests {
     use super::{Action, parse_driver_credential, publish_error};
     use crate::workers_settings::validate_workers_settings;

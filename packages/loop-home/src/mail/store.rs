@@ -2,16 +2,45 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 
-use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+#[cfg(unix)]
+use nix::fcntl::{Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, mkdirat};
-use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
+#[cfg(unix)]
+use nix::unistd::geteuid;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access,
+    dir::{self, Access},
+    lock::{FileLock, LockMode},
+};
 
-use super::journal::{JOURNAL_MAX_BYTES, MailError, Result, SUMMARY_MAX_BYTES};
+use super::io;
+use super::journal::{Directory, JOURNAL_MAX_BYTES, MailError, Result, SUMMARY_MAX_BYTES};
 
+/// The lock file that stands for the journal directory, which Windows cannot lock.
+#[cfg(windows)]
+const ADMISSION_LOCK: &str = ".admission.lock";
+/// How long a successor waits for the host to release an ended writer's lock.
+#[cfg(windows)]
+const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A held journal lock; dropping it releases the lock.
+#[cfg(unix)]
+pub(super) type Lock = Flock<File>;
+/// A held journal lock; dropping it releases the lock.
+#[cfg(windows)]
+pub(super) type Lock = FileLock;
+
+/// Require the service's own object without any group or other mode bit.
+#[cfg(unix)]
 pub(super) fn private(file: &File, directory: bool) -> Result<()> {
     let info = file.metadata()?;
     if info.uid() != geteuid().as_raw()
@@ -26,6 +55,22 @@ pub(super) fn private(file: &File, directory: bool) -> Result<()> {
     Ok(())
 }
 
+/// Require an object that the running identity owns and that carries exactly the
+/// private access rule. An additional entry of any kind refuses.
+#[cfg(windows)]
+pub(super) fn private(object: &impl AsHandle, directory: bool) -> Result<()> {
+    let object = object.as_handle();
+    access::verify_exact(object, &io::private_rule()?)?;
+    if io::is_directory(object)? != directory || (!directory && dir::link_count(object)? != 1) {
+        return Err(MailError::Invalid(
+            "unsafe-storage: service-private object required",
+        ));
+    }
+    Ok(())
+}
+
+/// Open one private object without following a link.
+#[cfg(unix)]
 pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     let flags = OFlag::O_RDONLY
         | OFlag::O_CLOEXEC
@@ -46,13 +91,101 @@ pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     Ok(file)
 }
 
+/// Open one private object without following a link.
+#[cfg(windows)]
+pub(super) fn open(parent: &Directory, name: &str, directory: bool) -> Result<File> {
+    let file = io::child(parent, name.as_ref(), directory)?;
+    private(&file, directory)?;
+    Ok(file)
+}
+
+/// Hold one private directory, whose descriptor carries later opens.
+#[cfg(unix)]
+pub(super) fn open_directory(parent: &Directory, name: &str) -> Result<Directory> {
+    open(parent, name, true)
+}
+
+/// Hold one private directory with the right to publish in it.
+#[cfg(windows)]
+pub(super) fn open_directory(parent: &Directory, name: &str) -> Result<Directory> {
+    let directory = io::child_directory(parent, name.as_ref(), Access::Write)?;
+    private(&directory, true)?;
+    Ok(directory)
+}
+
+/// Create one private directory, mode 0700.
+#[cfg(unix)]
 pub(super) fn directory(parent: &File, name: &str) -> Result<File> {
     mkdirat(parent, name, Mode::S_IRWXU)?;
     parent.sync_all()?;
     open(parent, name, true)
 }
 
-pub(super) fn bytes(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
+/// Create one directory that carries the private rule from its first moment.
+#[cfg(windows)]
+pub(super) fn directory(parent: &Directory, name: &str) -> Result<Directory> {
+    let created = access::create_dir_with(parent, name.as_ref(), &io::private_rule()?)?;
+    io::sync_directory(parent)?;
+    Ok(created)
+}
+
+/// Take the single-writer lock on the journal's own lock file, or refuse.
+#[cfg(unix)]
+pub(super) fn writer(root: &Directory) -> Result<Lock> {
+    Flock::lock(
+        open(root, "writer.lock", false)?,
+        FlockArg::LockExclusiveNonblock,
+    )
+    .map_err(|(_, error)| MailError::from(error))
+}
+
+/// Take the single-writer lock on the journal's own lock file, or refuse.
+#[cfg(windows)]
+pub(super) fn writer(root: &Directory) -> Result<Lock> {
+    // The platform creates an absent lock file; a missing one is lost state here.
+    drop(open(root, "writer.lock", false)?);
+    let lock = FileLock::acquire(
+        root,
+        "writer.lock".as_ref(),
+        LockMode::Exclusive,
+        WRITER_WAIT,
+    )?;
+    private(&lock, false)?;
+    Ok(lock)
+}
+
+/// Wait for the exclusive lock on the journal directory itself.
+#[cfg(unix)]
+pub(super) fn admission(root: &Directory) -> Result<Lock> {
+    Flock::lock(open(root, ".", true)?, FlockArg::LockExclusive)
+        .map_err(|(_, error)| MailError::from(error))
+}
+
+/// Create the lock file that stands for the journal directory. Only the creation
+/// of a journal calls this, so every later caller finds the file or refuses.
+#[cfg(windows)]
+pub(super) fn create_admission(root: &Directory) -> Result<()> {
+    drop(io::create_new(root, ADMISSION_LOCK)?);
+    io::sync_directory(root)
+}
+
+/// Wait for the exclusive lock on the lock file that stands for the journal
+/// directory.
+#[cfg(windows)]
+pub(super) fn admission(root: &Directory) -> Result<Lock> {
+    // The platform creates an absent lock file; a missing one is lost state here.
+    drop(open(root, ADMISSION_LOCK, false)?);
+    let lock = FileLock::acquire(
+        root,
+        ADMISSION_LOCK.as_ref(),
+        LockMode::Exclusive,
+        std::time::Duration::MAX,
+    )?;
+    private(&lock, false)?;
+    Ok(lock)
+}
+
+pub(super) fn bytes(parent: &Directory, name: &str, limit: u64) -> Result<Vec<u8>> {
     let file = open(parent, name, false)?;
     if file.metadata()?.len() > limit {
         return Err(MailError::Invalid("oversize journal object"));
@@ -65,7 +198,7 @@ pub(super) fn bytes(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn read<T: DeserializeOwned>(parent: &File, name: &str, limit: u64) -> Result<T> {
+pub(super) fn read<T: DeserializeOwned>(parent: &Directory, name: &str, limit: u64) -> Result<T> {
     let data = bytes(parent, name, limit)?;
     let text = std::str::from_utf8(&data).map_err(|_| MailError::Invalid("journal encoding"))?;
     toml::from_str(text).map_err(|_| MailError::Invalid("journal schema"))
@@ -77,12 +210,13 @@ pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         .map_err(|_| MailError::Invalid("journal serialization"))
 }
 
-pub(super) fn remove(parent: &File, name: &str) -> Result<()> {
-    unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?;
-    parent.sync_all()?;
-    Ok(())
+pub(super) fn remove(parent: &Directory, name: &str) -> Result<()> {
+    io::unlink(parent, name)?;
+    io::sync_directory(parent)
 }
 
+/// List the entries in order through a fresh descriptor.
+#[cfg(unix)]
 pub(super) fn names(parent: &File) -> Result<Vec<String>> {
     let mut directory = nix::dir::Dir::from_fd(openat2(
         parent,
@@ -106,16 +240,31 @@ pub(super) fn names(parent: &File) -> Result<Vec<String>> {
     Ok(names)
 }
 
-pub(super) fn size(parent: &File) -> Result<u64> {
+/// List the entries in order, without the admission lock file: it stands for the
+/// directory and is no content of it.
+#[cfg(windows)]
+pub(super) fn names(parent: &Directory) -> Result<Vec<String>> {
+    let mut names = io::names(parent)?
+        .into_iter()
+        .filter(|name| name != ADMISSION_LOCK)
+        .map(|name| {
+            name.into_string()
+                .map_err(|_| MailError::Invalid("journal filename"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+pub(super) fn size(parent: &Directory) -> Result<u64> {
     #[cfg(test)]
     SIZE_SCANS.with(|count| count.set(count.get() + 1));
     let mut total = 0u64;
     for name in names(parent)? {
-        let file = open(parent, &name, name == "deliveries")?;
         let length = if name == "deliveries" {
-            size(&file)?
+            size(&open_directory(parent, &name)?)?
         } else {
-            file.metadata()?.len()
+            open(parent, &name, false)?.metadata()?.len()
         };
         total = total.checked_add(length).ok_or(MailError::Capacity)?;
     }
@@ -123,8 +272,8 @@ pub(super) fn size(parent: &File) -> Result<u64> {
 }
 
 pub(super) fn write<T: Serialize>(
-    root: &File,
-    parent: &File,
+    root: &Directory,
+    parent: &Directory,
     name: &str,
     value: &T,
     replace: bool,
@@ -133,7 +282,7 @@ pub(super) fn write<T: Serialize>(
 }
 fn write_at_size<T: Serialize>(
     total: u64,
-    parent: &File,
+    parent: &Directory,
     name: &str,
     value: &T,
     replace: bool,
@@ -156,35 +305,19 @@ fn write_at_size<T: Serialize>(
     let temp = format!(".{name}.replace");
     // A prior interrupted replacement is unpublished. Recovery validates the
     // committed object before removing this exact scratch name.
-    let mut file = File::from(openat2(
-        parent,
-        temp.as_str(),
-        OpenHow::new()
-            .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
-            .mode(Mode::S_IRUSR | Mode::S_IWUSR)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    )?);
+    let mut file = io::create_new(parent, &temp)?;
     file.write_all(&data)?;
     file.sync_all()?;
+    drop(file);
     #[cfg(test)]
     interruption(1)?;
-    parent.sync_all()?;
+    io::sync_directory(parent)?;
     #[cfg(test)]
     interruption(2)?;
-    renameat2(
-        parent,
-        temp.as_str(),
-        parent,
-        name,
-        if replace {
-            RenameFlags::empty()
-        } else {
-            RenameFlags::RENAME_NOREPLACE
-        },
-    )?;
+    io::rename(parent, &temp, name, replace)?;
     #[cfg(test)]
     interruption(3)?;
-    parent.sync_all()?;
+    io::sync_directory(parent)?;
     #[cfg(test)]
     interruption(4)?;
     Ok(())
@@ -210,11 +343,9 @@ thread_local! { pub(super) static SIZE_SCANS: std::cell::Cell<usize> = const { s
 pub(super) struct Usage {
     total: std::cell::Cell<Option<u64>>,
     external: std::cell::Cell<u64>,
-    admission: std::rc::Rc<std::cell::RefCell<Option<nix::fcntl::Flock<File>>>>,
+    admission: std::rc::Rc<std::cell::RefCell<Option<Lock>>>,
 }
-pub(super) struct Admission(
-    Option<std::rc::Rc<std::cell::RefCell<Option<nix::fcntl::Flock<File>>>>>,
-);
+pub(super) struct Admission(Option<std::rc::Rc<std::cell::RefCell<Option<Lock>>>>);
 impl Drop for Admission {
     fn drop(&mut self) {
         if let Some(held) = &self.0 {
@@ -223,17 +354,14 @@ impl Drop for Admission {
     }
 }
 impl Usage {
-    pub fn admit(&self, root: &File) -> Result<Admission> {
+    pub fn admit(&self, root: &Directory) -> Result<Admission> {
         if self.admission.borrow().is_some() {
             return Ok(Admission(None));
         }
-        let lock =
-            nix::fcntl::Flock::lock(open(root, ".", true)?, nix::fcntl::FlockArg::LockExclusive)
-                .map_err(|(_, error)| MailError::from(error))?;
-        *self.admission.borrow_mut() = Some(lock);
+        *self.admission.borrow_mut() = Some(admission(root)?);
         Ok(Admission(Some(std::rc::Rc::clone(&self.admission))))
     }
-    pub fn remeasure(&self, root: &File) -> Result<()> {
+    pub fn remeasure(&self, root: &Directory) -> Result<()> {
         let _admission = self.admit(root)?;
         self.total.set(None);
         let total = size(root)?;
@@ -241,7 +369,7 @@ impl Usage {
         self.total.set(Some(total));
         Ok(())
     }
-    pub fn total(&self, root: &File) -> Result<u64> {
+    pub fn total(&self, root: &Directory) -> Result<u64> {
         let _admission = self.admit(root)?;
         if self.total.get().is_none() {
             self.remeasure(root)?;
@@ -260,8 +388,8 @@ impl Usage {
     }
     pub fn write<T: Serialize>(
         &self,
-        root: &File,
-        parent: &File,
+        root: &Directory,
+        parent: &Directory,
         name: &str,
         value: &T,
         replace: bool,
@@ -273,7 +401,7 @@ impl Usage {
         let accounted = self.changed(root, parent, name, before);
         result.and(accounted)
     }
-    pub fn remove(&self, root: &File, parent: &File, name: &str) -> Result<()> {
+    pub fn remove(&self, root: &Directory, parent: &Directory, name: &str) -> Result<()> {
         let _admission = self.admit(root)?;
         self.total(root)?;
         let before = replacement_size(parent, name)?;
@@ -281,7 +409,7 @@ impl Usage {
         let accounted = self.changed(root, parent, name, before);
         result.and(accounted)
     }
-    fn changed(&self, root: &File, parent: &File, name: &str, before: u64) -> Result<()> {
+    fn changed(&self, root: &Directory, parent: &Directory, name: &str, before: u64) -> Result<()> {
         let previous = self.total.take().ok_or(MailError::Capacity)?;
         let after = replacement_size(parent, name)?;
         let total = previous
@@ -295,18 +423,18 @@ impl Usage {
         Ok(())
     }
 }
-fn object_size(parent: &File, name: &str) -> Result<u64> {
+fn object_size(parent: &Directory, name: &str) -> Result<u64> {
     match open(parent, name, false) {
         Ok(file) => Ok(file.metadata()?.len()),
         Err(MailError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error),
     }
 }
-fn replacement_size(parent: &File, name: &str) -> Result<u64> {
+fn replacement_size(parent: &Directory, name: &str) -> Result<u64> {
     object_size(parent, name)?
         .checked_add(object_size(parent, &format!(".{name}.replace"))?)
         .ok_or(MailError::Capacity)
 }
-fn external_size(root: &File) -> Result<u64> {
+fn external_size(root: &Directory) -> Result<u64> {
     replacement_size(root, "reservation-pins.toml")
 }

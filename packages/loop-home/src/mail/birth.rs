@@ -7,16 +7,41 @@ use std::collections::BTreeMap;
 
 /// Holds the launcher-side lifetime exclusion across launch or explicit close.
 pub struct LifetimeLock {
+    #[cfg(unix)]
     _file: nix::fcntl::Flock<std::fs::File>,
+    #[cfg(windows)]
+    file: std::fs::File,
 }
+
+#[cfg(windows)]
+impl Drop for LifetimeLock {
+    /// The host names no time for the release at closing, so the lock is released first.
+    fn drop(&mut self) {
+        drop(self.file.unlock());
+    }
+}
+
 /// Acquire the protected lifetime file without waiting behind a running worker.
 ///
 /// # Errors
 /// Refuses an occupied or unavailable lock.
+#[cfg(unix)]
 pub fn lock_lifetime(file: std::fs::File) -> Result<LifetimeLock> {
     let file = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
         .map_err(|(_, error)| MailError::from(error))?;
     Ok(LifetimeLock { _file: file })
+}
+/// Acquire the protected lifetime file without waiting behind a running worker.
+///
+/// The file is open for reading or writing and serves only as a lock file, because the
+/// lock also blocks reads and writes through every other handle.
+///
+/// # Errors
+/// Refuses an occupied or unavailable lock.
+#[cfg(windows)]
+pub fn lock_lifetime(file: std::fs::File) -> Result<LifetimeLock> {
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(LifetimeLock { file })
 }
 
 const KEY: &str = "worker_births";
@@ -27,7 +52,8 @@ const KEY: &str = "worker_births";
 pub struct Identity {
     /// Exact mail name, independent of a round or provider process name.
     pub name: String,
-    /// Reserved subordinate worker identity.
+    /// Reserved subordinate worker identity. On Windows it is only the number of the
+    /// reservation: no identity follows from it.
     pub uid: u32,
     /// Protected launcher reservation identity, qualified by its harness.
     pub reservation: String,
@@ -92,7 +118,13 @@ fn bindings(store: &ConfigurationStore) -> Result<BTreeMap<String, Binding>> {
     }
     Ok(bindings)
 }
-fn validate(identity: &Identity) -> Result<()> {
+pub(super) fn validate(identity: &Identity) -> Result<()> {
+    // The name becomes a directory, so a limit of the host is no malformed name.
+    #[cfg(windows)]
+    if super::valid_identity_name(&identity.name) {
+        superloop_cli_common::platform::validate_component(identity.name.as_ref())
+            .map_err(superloop_cli_common::platform::dir::DirError::from)?;
+    }
     crate::registry::validate_name(&identity.name)
         .map_err(|_| MailError::Invalid("invalid-name: worker birth name"))?;
     if !(1000..=65535).contains(&identity.uid)
@@ -115,6 +147,8 @@ fn publish(store: &mut ConfigurationStore, bindings: &BTreeMap<String, Binding>)
 ///
 /// # Errors
 /// Refuses malformed names, duplicate names or UIDs, changed reservations and retirement.
+/// Windows also refuses, with ``name-not-representable``, a well-formed name that it
+/// reserves for a device or that exceeds 255 UTF-16 units.
 pub fn reserve(store: &mut ConfigurationStore, identity: &Identity) -> Result<()> {
     validate(identity)?;
     let mut births = bindings(store)?;
@@ -153,7 +187,10 @@ pub fn reserve(store: &mut ConfigurationStore, identity: &Identity) -> Result<()
 /// Refuse surviving configuration history before creating a new protected receipt.
 ///
 /// # Errors
-/// Refuses any existing name, UID or reservation, including an identical prior binding.
+/// Refuses malformed names and any existing name, UID or reservation, including an
+/// identical prior binding. Windows also refuses, with ``name-not-representable``, a
+/// well-formed name that it reserves for a device or that exceeds 255 UTF-16 units, in
+/// ``identity`` as in any birth that the configuration already holds.
 pub fn unreserved(store: &ConfigurationStore, identity: &Identity) -> Result<()> {
     validate(identity)?;
     let births = bindings(store)?;

@@ -2,28 +2,70 @@
 //!
 //! Publication locks, admission leases and retained program bindings.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fstat};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::registry::Registry;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{DescendantHandoff, HeldDirectory};
+#[cfg(windows)]
+use windows::{
+    ObjectIdentity, lock_exclusive, lock_shared, object_identity, open_directory,
+    open_selected_root, plain_absolute, share_directory, unlock,
+};
+
+/// A directory held open by its descriptor.
+#[cfg(unix)]
+pub type HeldDirectory = File;
+
+/// Device and inode of an open object.
+#[cfg(unix)]
+type ObjectIdentity = (u64, u64);
+
+#[cfg(unix)]
+fn object_identity(object: &File) -> io::Result<ObjectIdentity> {
+    let metadata = object.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// A second descriptor for the same held directory.
+#[cfg(unix)]
+fn share_directory(directory: &HeldDirectory) -> io::Result<HeldDirectory> {
+    directory.try_clone()
+}
 
 /// A selection is metadata, including a saved configuration, rather than request history.
 /// The byte ceiling bounds one read even if a damaged document grows without limit.
@@ -49,6 +91,12 @@ pub enum SelectionFailureKind {
     MissingContext,
     LeaseTimeout,
     ReleaseFailed,
+    /// The host's behavior is not established by a measurement.
+    #[cfg(windows)]
+    UnmeasuredCombination,
+    /// A required property cannot be established on this host.
+    #[cfg(windows)]
+    HostUnsupported,
 }
 
 impl SelectionFailureKind {
@@ -65,6 +113,10 @@ impl SelectionFailureKind {
             Self::MissingContext => "program-admission-missing",
             Self::LeaseTimeout => "program-selection-lease-timeout",
             Self::ReleaseFailed => "program-selection-release-failed",
+            #[cfg(windows)]
+            Self::UnmeasuredCombination => "unmeasured-combination",
+            #[cfg(windows)]
+            Self::HostUnsupported => "host-unsupported",
         }
     }
 }
@@ -788,6 +840,7 @@ fn full_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[cfg(unix)]
 fn plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path.components().count() > 1
@@ -966,13 +1019,13 @@ pub fn decode_selection(source: &[u8], store: &str) -> Result<SelectionEnvelope,
 pub struct StoreRegistration {
     row: crate::LoopRecord,
     canonical_root: PathBuf,
-    root: File,
+    root: HeldDirectory,
 }
 
 impl StoreRegistration {
     /// The domain-checked root remains held for the life of this registration.
     #[must_use]
-    pub const fn held_root(&self) -> &File {
+    pub const fn held_root(&self) -> &HeldDirectory {
         &self.root
     }
 }
@@ -987,7 +1040,7 @@ pub fn bind_registered_store(
     caller_home: &Path,
     name: &str,
     canonical_root: &Path,
-    held_root: File,
+    held_root: HeldDirectory,
 ) -> Result<StoreRegistration, SelectionFailure> {
     let row = registry.row(name, caller_home).map_err(|_| {
         SelectionFailure::new(
@@ -1003,17 +1056,12 @@ pub fn bind_registered_store(
         ));
     }
     let named = open_directory(canonical_root, name)?;
-    let named_stat = named
-        .metadata()
-        .map_err(|_| invalid(name, "registered root metadata"))?;
-    let held_stat = held_root
-        .metadata()
-        .map_err(|_| invalid(name, "held registered root metadata"))?;
-    if !named_stat.is_dir()
-        || !held_stat.is_dir()
-        || named_stat.dev() != held_stat.dev()
-        || named_stat.ino() != held_stat.ino()
-    {
+    // The named root was opened as a directory, so an equal identity is one too.
+    let named_identity =
+        object_identity(&named).map_err(|_| invalid(name, "registered root metadata"))?;
+    let held_identity =
+        object_identity(&held_root).map_err(|_| invalid(name, "held registered root metadata"))?;
+    if named_identity != held_identity {
         return Err(SelectionFailure::new(
             SelectionFailureKind::Conflict,
             name,
@@ -1027,6 +1075,7 @@ pub fn bind_registered_store(
     })
 }
 
+#[cfg(unix)]
 fn open_directory(path: &Path, store: &str) -> Result<File, SelectionFailure> {
     let mut descriptor = open(
         "/",
@@ -1059,10 +1108,15 @@ fn open_directory(path: &Path, store: &str) -> Result<File, SelectionFailure> {
 #[derive(Debug)]
 pub struct SelectionRoot {
     pub path: PathBuf,
-    directory: File,
+    directory: HeldDirectory,
+    #[cfg(unix)]
     owner_uid: u32,
+    /// The exact rule of the directory and of every file that it publishes.
+    #[cfg(windows)]
+    rule: superloop_cli_common::platform::access::AccessPolicy,
 }
 
+#[cfg(unix)]
 fn parent_replaceable(
     parent: &nix::sys::stat::FileStat,
     child: &nix::sys::stat::FileStat,
@@ -1078,6 +1132,7 @@ impl SelectionRoot {
     ///
     /// # Errors
     /// Refuses an absent root, links, replaceable ancestors or a root other than owner-owned mode 0755.
+    #[cfg(unix)]
     pub fn open_bound(path: &Path, owner: u32) -> Result<Self, SelectionFailure> {
         if !plain_absolute(path) {
             return Err(invalid(
@@ -1178,6 +1233,7 @@ impl SelectionRoot {
         Ok(selection)
     }
 
+    #[cfg(unix)]
     fn read_document_bytes(&self, store: &str) -> Result<Option<Vec<u8>>, SelectionFailure> {
         let filename = selection_filename(store);
         let file = openat2(
@@ -1213,6 +1269,7 @@ impl SelectionRoot {
         Ok(Some(source))
     }
 
+    #[cfg(unix)]
     fn selection_exists(&self, store: &str) -> Result<bool, SelectionFailure> {
         let filename = selection_filename(store);
         match openat2(
@@ -1257,6 +1314,8 @@ pub struct PinnedProgramSet {
 #[derive(Debug)]
 pub struct PinnedInvocation {
     identity: InvocationIdentity,
+    /// Held for the life of the pin; Windows has no handoff that passes it on.
+    #[cfg_attr(windows, expect(dead_code))]
     executable: File,
 }
 
@@ -1320,8 +1379,8 @@ pub trait SelectionPhase {
 #[derive(Debug)]
 pub struct AdmittedSelection {
     selection: SelectionEnvelope,
-    registered_root: File,
-    selected_root: File,
+    registered_root: HeldDirectory,
+    selected_root: HeldDirectory,
     programs: PinnedProgramSet,
     lease: SharedSelectionLease,
 }
@@ -1335,7 +1394,7 @@ impl AdmittedSelection {
 
     /// The held selected store root, opened beneath the held registered root.
     #[must_use]
-    pub const fn selected_root(&self) -> &File {
+    pub const fn selected_root(&self) -> &HeldDirectory {
         &self.selected_root
     }
 
@@ -1375,19 +1434,14 @@ impl AdmittedSelection {
                 "invoke through the registered entry",
             )
         })?;
-        let expected = registration
-            .root
-            .metadata()
+        let expected = object_identity(&registration.root)
             .map_err(|_| invalid(store, "registered root metadata"))?;
-        let held = context
-            .registered_root
-            .metadata()
+        let held = object_identity(&context.registered_root)
             .map_err(|_| invalid(store, "admission root metadata"))?;
         if context.selection.body.registry_identity != *store
             || context.selection.body.registered_root != registration.canonical_root
             || context.programs.reference != *expected_set
-            || expected.dev() != held.dev()
-            || expected.ino() != held.ino()
+            || expected != held
         {
             return Err(SelectionFailure::new(
                 SelectionFailureKind::Conflict,
@@ -1404,6 +1458,7 @@ impl AdmittedSelection {
     ///
     /// # Errors
     /// Refuses a program outside the pinned set or a failed descriptor handoff.
+    #[cfg(unix)]
     pub fn admit_descendant(
         &self,
         invocation: &InvocationIdentity,
@@ -1445,6 +1500,7 @@ impl AdmittedSelection {
     }
 }
 
+#[cfg(unix)]
 fn clone_cloexec(file: &File, store: &str) -> Result<File, SelectionFailure> {
     let duplicate = file
         .try_clone()
@@ -1458,6 +1514,7 @@ fn clone_cloexec(file: &File, store: &str) -> Result<File, SelectionFailure> {
 }
 
 /// Explicit store-using child handoff. No descriptor is inheritable in the parent.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct DescendantHandoff {
     descriptors: crate::runner::CommandDescriptors,
@@ -1467,6 +1524,7 @@ pub struct DescendantHandoff {
     invocation: InvocationIdentity,
 }
 
+#[cfg(unix)]
 impl DescendantHandoff {
     /// Lease, selected-root and executable descriptor numbers for the protected child frame.
     #[must_use]
@@ -1672,8 +1730,7 @@ pub struct RecoveredExclusion {
 pub struct RecoveryObservation {
     store: String,
     registered_root: PathBuf,
-    selection_directory_device: u64,
-    selection_directory_inode: u64,
+    selection_directory: ObjectIdentity,
     bytes: Option<Vec<u8>>,
     excluded: SelectionBody,
 }
@@ -1838,6 +1895,7 @@ pub enum SelectionUnavailableReason {
     PublicationBusy,
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn flock_lock(file: &File, operation: i32) -> io::Result<()> {
     #[cfg(test)]
@@ -1862,13 +1920,14 @@ fn flock_lock(file: &File, operation: i32) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static LOCK_CALLS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static FAIL_NEXT_UNLOCK: Cell<bool> = const { Cell::new(false) };
     static FAIL_UNLOCK_COUNT: Cell<u8> = const { Cell::new(0) };
 }
 
+#[cfg(unix)]
 fn unlock(file: &File) -> io::Result<()> {
     flock_lock(file, libc::LOCK_UN)
 }
@@ -1945,12 +2004,14 @@ impl SharedSelectionLease {
         }
     }
 
+    #[cfg(unix)]
     const fn file(&self) -> &File {
         self.file
             .as_ref()
             .expect("shared lease owns its descriptor")
     }
 
+    #[cfg(unix)]
     fn prepare_handoff(&self, store: &str) -> Result<File, SelectionFailure> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if *state == SharedLeaseState::Released {
@@ -1964,7 +2025,7 @@ impl SharedSelectionLease {
         duplicate
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn in_process_copy(&self, store: &str) -> Result<Self, SelectionFailure> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if *state == SharedLeaseState::Released {
@@ -2011,6 +2072,7 @@ fn release_abandoned_lease(
     }
 }
 
+#[cfg(unix)]
 impl AsFd for SharedSelectionLease {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file().as_fd()
@@ -2031,6 +2093,7 @@ impl Drop for SharedSelectionLease {
     }
 }
 
+#[cfg(unix)]
 fn lock_shared(file: &File, nonblocking: bool) -> io::Result<()> {
     flock_lock(
         file,
@@ -2038,6 +2101,7 @@ fn lock_shared(file: &File, nonblocking: bool) -> io::Result<()> {
     )
 }
 
+#[cfg(unix)]
 fn lock_exclusive(file: &File, nonblocking: bool) -> io::Result<()> {
     flock_lock(
         file,
@@ -2045,6 +2109,7 @@ fn lock_exclusive(file: &File, nonblocking: bool) -> io::Result<()> {
     )
 }
 
+#[cfg(unix)]
 fn open_selected_root(
     registration: &StoreRegistration,
     selected: &Path,
@@ -2110,6 +2175,7 @@ impl SelectionRoot {
         )
     }
 
+    #[cfg(unix)]
     fn open_lock(&self, store: &str, role: &str) -> Result<File, SelectionFailure> {
         let name = format!("{store}.selection.{role}.lock");
         let file = openat2(
@@ -2161,6 +2227,7 @@ impl SelectionRoot {
         }
     }
 
+    #[cfg(unix)]
     fn sync_directory(&self, store: &str) -> Result<(), SelectionFailure> {
         let opened = openat2(
             &self.directory,
@@ -2175,6 +2242,7 @@ impl SelectionRoot {
             .map_err(|_| invalid(store, "selection directory sync failed"))
     }
 
+    #[cfg(unix)]
     fn ensure_lock(&self, store: &str, role: &str) -> Result<(), SelectionFailure> {
         let name = format!("{store}.selection.{role}.lock");
         let existing = openat2(
@@ -2225,6 +2293,7 @@ impl SelectionRoot {
         self.ensure_lock(store, "publication")
     }
 
+    #[cfg(unix)]
     fn prepare_selection_temporary(
         &self,
         body: &SelectionBody,
@@ -2268,6 +2337,7 @@ impl SelectionRoot {
         result
     }
 
+    #[cfg(unix)]
     fn write_selection(
         &self,
         body: &SelectionBody,
@@ -2422,7 +2492,15 @@ impl SelectionRoot {
         registration: &StoreRegistration,
         resolver: &R,
         phase: &P,
-    ) -> Result<(SelectionEnvelope, File, File, PinnedProgramSet), SelectionFailure> {
+    ) -> Result<
+        (
+            SelectionEnvelope,
+            HeldDirectory,
+            HeldDirectory,
+            PinnedProgramSet,
+        ),
+        SelectionFailure,
+    > {
         let store = &registration.row.name;
         let selection = self.read_unlocked(registration)?;
         if !matches!(selection.body.admission, AdmissionState::Active) {
@@ -2466,9 +2544,7 @@ impl SelectionRoot {
                 ),
             ));
         }
-        let registered_root = registration
-            .root
-            .try_clone()
+        let registered_root = share_directory(&registration.root)
             .map_err(|_| invalid(store, "registered root descriptor"))?;
         Ok((selection, registered_root, selected_root, programs))
     }
@@ -2545,18 +2621,11 @@ impl SelectionRoot {
     ) -> Result<(), SelectionFailure> {
         let store = &registration.row.name;
         let named = self.open_lock(store, "lease")?;
-        let named_meta = named
-            .metadata()
-            .map_err(|_| invalid(store, "selection lease metadata"))?;
-        let held_meta = exclusive
-            .lease
-            .file()
-            .metadata()
+        let named_identity =
+            object_identity(&named).map_err(|_| invalid(store, "selection lease metadata"))?;
+        let held_identity = object_identity(exclusive.lease.file())
             .map_err(|_| invalid(store, "held selection lease metadata"))?;
-        if exclusive.store != *store
-            || named_meta.dev() != held_meta.dev()
-            || named_meta.ino() != held_meta.ino()
-        {
+        if exclusive.store != *store || named_identity != held_identity {
             return Err(SelectionFailure::new(
                 SelectionFailureKind::Conflict,
                 store,
@@ -3245,9 +3314,7 @@ impl SelectionRoot {
                         reason,
                     )
                 })?;
-                let directory = self
-                    .directory
-                    .metadata()
+                let directory = object_identity(&self.directory)
                     .map_err(|_| invalid(store, "held selection directory metadata"))?;
                 self.open_lock(store, "lease")?;
                 let publication = self.publication_exclusive(store)?;
@@ -3273,8 +3340,7 @@ impl SelectionRoot {
                         Ok(RecoveryObservation {
                             store: store.as_str().to_owned(),
                             registered_root: registration.canonical_root.clone(),
-                            selection_directory_device: directory.dev(),
-                            selection_directory_inode: directory.ino(),
+                            selection_directory: directory,
                             bytes,
                             excluded,
                         })
@@ -3304,14 +3370,11 @@ impl SelectionRoot {
     ) -> Result<RecoveredExclusion, SelectionFailure> {
         let store = &registration.row.name;
         self.verify_exclusive_lease(registration, exclusive)?;
-        let directory = self
-            .directory
-            .metadata()
+        let directory = object_identity(&self.directory)
             .map_err(|_| invalid(store, "held selection directory metadata"))?;
         if observation.store != *store
             || observation.registered_root != registration.canonical_root
-            || observation.selection_directory_device != directory.dev()
-            || observation.selection_directory_inode != directory.ino()
+            || observation.selection_directory != directory
         {
             return Err(SelectionFailure::new(
                 SelectionFailureKind::Conflict,
@@ -3536,33 +3599,15 @@ impl SelectionRoot {
     }
 }
 
+/// Tests without host means, and the fixtures that they share with the Unix tests.
 #[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-    use std::fs::{self, File};
-    use std::os::fd::{AsFd as _, AsRawFd as _};
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
+mod shared_tests {
     use super::{
-        AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
-        ExpectedSelection, FAIL_NEXT_UNLOCK, FAIL_UNLOCK_COUNT, InstallationMaintenanceGuard,
-        LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, NewAttemptRequest, PinnedProgramSet,
-        ProgramSetRef, ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute,
-        SavedServing, SelectionBody, SelectionConversionAuthority, SelectionFailure,
-        SelectionFailureKind, SelectionLockRole, SelectionObservation, SelectionPhase,
-        SelectionRoot, SelectionTarget, SelectionUnavailableReason, SharedSelectionLease,
-        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
-        encode_selection, lock_exclusive, lock_shared, maintenance_failure, selection_filename,
-        selection_root_path, unlock,
+        InstallationMaintenanceGuard, MaintenanceCause, ProgramSetRef, SelectionFailureKind,
+        StoreFormat, maintenance_failure,
     };
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    fn prepared_invocation(
+    pub(super) fn prepared_invocation(
         program: &str,
         arguments: &[&str],
     ) -> super::prepared_invocations::InvocationIdentity {
@@ -3758,6 +3803,93 @@ mod tests {
         );
     }
 
+    pub(super) struct FixtureInstallation;
+
+    pub(super) fn fixture_verified<'g, G: InstallationMaintenanceGuard>(
+        guard: &'g G,
+        reference: &ProgramSetRef,
+    ) -> Result<super::VerifiedSetDescriptor<'g, G>, MaintenanceCause> {
+        super::VerifiedSetDescriptor::from_prepared(
+            guard,
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vec![prepared_invocation("helper", &[])],
+        )
+    }
+
+    impl InstallationMaintenanceGuard for FixtureInstallation {
+        fn check_held(&self) -> Result<(), MaintenanceCause> {
+            Ok(())
+        }
+
+        fn verify_set<'g>(
+            &'g self,
+            reference: &ProgramSetRef,
+        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+            fixture_verified(self, reference)
+        }
+
+        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
+            Ok(())
+        }
+    }
+
+    /// # Panics
+    /// Panics if a typed maintenance cause loses its distinct refusal class or safe detail.
+    /// ´claim:loophome:selection-maintenance-causes-keep-classes´
+    /// ´test:unit:selection-maintenance-causes-keep-classes´
+    #[test]
+    fn selection_maintenance_causes_keep_classes() {
+        for (cause, expected) in [
+            (
+                MaintenanceCause::Invalid("unsafe retained root".into()),
+                SelectionFailureKind::Invalid,
+            ),
+            (
+                MaintenanceCause::SetUnavailable("byte check failed".into()),
+                SelectionFailureKind::SetUnavailable,
+            ),
+            (
+                MaintenanceCause::LeaseTimeout("reader did not drain".into()),
+                SelectionFailureKind::LeaseTimeout,
+            ),
+        ] {
+            let refusal = maintenance_failure("alpha", "maintenance check", None, cause.clone());
+            assert_eq!(refusal.kind(), expected);
+            assert!(refusal.detail().contains("maintenance check"));
+            assert_eq!(refusal.maintenance_cause(), Some(&cause));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs::{self, File};
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use super::shared_tests::{FixtureInstallation, fixture_verified, prepared_invocation};
+    use super::{
+        AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
+        ExpectedSelection, FAIL_NEXT_UNLOCK, FAIL_UNLOCK_COUNT, InstallationMaintenanceGuard,
+        LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, NewAttemptRequest, PinnedProgramSet,
+        ProgramSetRef, ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute,
+        SavedServing, SelectionBody, SelectionConversionAuthority, SelectionFailure,
+        SelectionFailureKind, SelectionLockRole, SelectionObservation, SelectionPhase,
+        SelectionRoot, SelectionTarget, SelectionUnavailableReason, SharedSelectionLease,
+        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
+        encode_selection, lock_exclusive, lock_shared, selection_filename, selection_root_path,
+        unlock,
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     #[derive(Clone, Copy)]
     enum PreconditionOperation {
         ExcludeAgain,
@@ -3906,38 +4038,6 @@ mod tests {
         }
     }
 
-    struct FixtureInstallation;
-
-    fn fixture_verified<'g, G: InstallationMaintenanceGuard>(
-        guard: &'g G,
-        reference: &ProgramSetRef,
-    ) -> Result<super::VerifiedSetDescriptor<'g, G>, MaintenanceCause> {
-        super::VerifiedSetDescriptor::from_prepared(
-            guard,
-            reference.clone(),
-            "serial_v1".into(),
-            "route-v1".into(),
-            vec![prepared_invocation("helper", &[])],
-        )
-    }
-
-    impl InstallationMaintenanceGuard for FixtureInstallation {
-        fn check_held(&self) -> Result<(), MaintenanceCause> {
-            Ok(())
-        }
-
-        fn verify_set<'g>(
-            &'g self,
-            reference: &ProgramSetRef,
-        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
-            fixture_verified(self, reference)
-        }
-
-        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
-            Ok(())
-        }
-    }
-
     struct FixtureUnavailableSet;
 
     impl InstallationMaintenanceGuard for FixtureUnavailableSet {
@@ -4045,7 +4145,7 @@ mod tests {
     }
 
     impl FixtureEventAuthority {
-        fn new(expected: Vec<ExpectedPublication>) -> Self {
+        const fn new(expected: Vec<ExpectedPublication>) -> Self {
             Self {
                 expected,
                 seen: std::cell::RefCell::new(Vec::new()),
@@ -5462,33 +5562,6 @@ mod tests {
                 .expect("no publication")
                 .is_none()
         );
-    }
-
-    /// # Panics
-    /// Panics if a typed maintenance cause loses its distinct refusal class or safe detail.
-    /// ´claim:loophome:selection-maintenance-causes-keep-classes´
-    /// ´test:unit:selection-maintenance-causes-keep-classes´
-    #[test]
-    fn selection_maintenance_causes_keep_classes() {
-        for (cause, expected) in [
-            (
-                MaintenanceCause::Invalid("unsafe retained root".into()),
-                SelectionFailureKind::Invalid,
-            ),
-            (
-                MaintenanceCause::SetUnavailable("byte check failed".into()),
-                SelectionFailureKind::SetUnavailable,
-            ),
-            (
-                MaintenanceCause::LeaseTimeout("reader did not drain".into()),
-                SelectionFailureKind::LeaseTimeout,
-            ),
-        ] {
-            let refusal = maintenance_failure("alpha", "maintenance check", None, cause.clone());
-            assert_eq!(refusal.kind(), expected);
-            assert!(refusal.detail().contains("maintenance check"));
-            assert_eq!(refusal.maintenance_cause(), Some(&cause));
-        }
     }
 
     /// # Panics
@@ -7069,7 +7142,7 @@ mod tests {
         let exclusive = root
             .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
             .expect("exclusive lease");
-        observation.selection_directory_device ^= 1;
+        observation.selection_directory.0 ^= 1;
         let error = root
             .recover_excluded(
                 &registration,

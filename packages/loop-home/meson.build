@@ -1,22 +1,33 @@
 pkg_loop_home_rust = files(
   'src/allocations.rs',
+  'src/allocations/windows.rs',
   'src/ancestor.rs',
   'src/anchor.rs',
   'src/anchor/transport.rs',
   'src/anchor/tests.rs',
+  'src/anchor/windows.rs',
+  'src/anchor/windows/tests.rs',
   'src/ancestor_owners.py',
   'src/app.rs',
+  'src/app/windows.rs',
+  'src/app/windows_entry.rs',
   'src/cache_migration.rs',
   'src/custody.rs',
+  'src/custody/windows.rs',
   'src/door_entry.rs',
   'src/door_entry/identity.rs',
   'src/door_entry/consumer.py',
   'src/door_frame.rs',
   'src/door_frame/tests.rs',
   'src/entry_listing.rs',
+  'src/entry_listing/windows.rs',
   'src/driver_launch.rs',
+  'src/driver_launch/windows.rs',
   'src/driver_host.rs',
+  'src/driver_host/windows.rs',
   'src/ensure.rs',
+  'src/ensure/windows.rs',
+  'src/ensure/windows_tests.rs',
   'src/error.rs',
   'src/lib.rs',
   'src/mail/mod.rs',
@@ -32,34 +43,48 @@ pkg_loop_home_rust = files(
   'src/mail/steering.rs',
   'src/mail/reply_entry.rs',
   'src/mail/provision.rs',
+  'src/mail/provision_windows.rs',
   'src/mail/birth.rs',
   'src/mail/worker_provision.rs',
+  'src/mail/worker_provision_windows.rs',
   'src/mail/worker_anchors.rs',
   'src/mail/birth_tests.rs',
   'src/mail/configuration_store.rs',
   'src/mail/configuration_store_tests.rs',
+  'src/mail/configuration_store_windows.rs',
+  'src/mail/configuration_store_windows_tests.rs',
   'src/mail/acl.rs',
+  'src/mail/acl_windows.rs',
   'src/mail/io.rs',
   'src/mail/configuration.rs',
   'src/mail/configuration_tests.rs',
   'src/mail/directory.rs',
+  'src/mail/directory_windows.rs',
+  'src/mail/directory_windows_tests.rs',
   'src/mail/refusal.rs',
+  'src/mail/refusal_windows_tests.rs',
   'src/mail/service.rs',
   'src/mail/activity.rs',
   'src/mail/notify.rs',
+  'src/mail/notify_windows.rs',
   'src/mail/retry.rs',
   'src/mail/service_tests.rs',
+  'src/mail/service_windows_tests.rs',
   'src/mail/service_runtime_tests.rs',
   'src/mail/command.rs',
+  'src/mail/command_windows.rs',
   'src/mail/entry_anchors.rs',
 
   'src/mail/instant.rs',
   'src/mail/journal.rs',
   'src/mail/journal_tests.rs',
+  'src/mail/journal_windows_tests.rs',
   'src/mail/store.rs',
   'src/mail/preparation_index.rs',
   'src/mail/publication.rs',
   'src/mail/publication_tests.rs',
+  'src/mail/publication_windows.rs',
+  'src/mail/publication_windows_tests.rs',
   'src/mail/names.rs',
   'src/mail/node_names.rs',
   'src/mail/node_observation.rs',
@@ -71,21 +96,31 @@ pkg_loop_home_rust = files(
   'src/mail/node_sending.rs',
   'src/mail/node_sending/recovery.rs',
   'src/planner.rs',
+  'src/planner/windows.rs',
   'src/program_selection.rs',
+  'src/program_selection/windows.rs',
   'src/registry.rs',
   'src/runner.rs',
+  'src/runner/agent.rs',
+  'src/runner/agent_output.rs',
   'src/runner/agent_runner.py',
+  'src/runner/policy.rs',
   'src/runner/program_policy.py',
   'src/runner/sign_in_policy.py',
   'src/runner/signals.rs',
+  'src/runner/windows.rs',
   'src/tests/mod.rs',
   'src/verify.rs',
+  'src/verify/windows.rs',
   'src/waits.rs',
   'src/workers_settings.rs',
   'tests/door_entry.rs',
   'tests/driver_host.rs',
   'tests/reply_custody.rs',
+  'tests/reply_custody/main.rs',
   'tests/support/bounded.rs',
+  'tests/windows_entry.rs',
+  'tests/windows_refusals.rs',
 )
 
 pkg_loop_home_prose = files(
@@ -181,6 +216,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#2","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the handed-release witness without concurrent fixture child starts and require the selected test to execute"}
 {"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#3","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the inherited-lease witness without concurrent fixture child starts and require the selected test to execute"}
 {"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#4","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the resolver-refusal lease probe without concurrent fixture child starts and require the selected test to execute"}
+{"kind":"call","site":"packages/loop-home/src/program_selection/windows.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Hold a selection lease in another process until that process ends"}
 ''']
 
 dependency_ledger += ['''
@@ -215,6 +251,17 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/mail/service_runtime_tests.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Pipe-controlled namespace-root helper repairs only its marked source while the service fixture uses its separate reserved identity; EOF ends and reaps the helper"}
+''']
+
+dependency_ledger += ['''
+{"kind":"call","site":"packages/loop-home/tests/windows_refusals.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the Windows refusals and the registry report in a child whose profile directory is a fixture, so the parent can observe that nothing was created"}
+{"kind":"call","site":"packages/loop-home/tests/windows_entry.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Enter registered loops on Windows in a child whose profile directory and environment are fixtures and whose standard input is no terminal"}
+{"kind":"call","site":"packages/loop-home/src/driver_host/windows.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Prepare the host driver on Windows in a child whose session variables are the case's own and whose standard input is no terminal"}
+{"kind":"call","site":"packages/loop-home/src/driver_host/windows.rs:& program#1","caller":"loop-home","owner":"LOOPHOME","selector":"& program","callee":"fixture:loop-home:host-driver","lookup":"test-executable","contract":"Name a host driver that is no program and then one that a worker can replace; both starts are refused"}
+{"kind":"call","site":"packages/loop-home/src/planner/windows.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the system folder test in a child whose SystemRoot names another folder"}
+{"kind":"call","site":"packages/loop-home/src/entry_listing/windows.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the listing test in a child whose environment announces a stop event and inherited objects"}
+{"kind":"call","site":"packages/loop-home/src/allocations/windows.rs:\"cmd\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/loop-home/src/driver_launch/windows.rs:\"icacls\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"icacls\"","callee":"external:icacls","lookup":"public-command","contract":"Set the private access rule of a fixture path on Windows"}
 ''']
 
 dependency_ledger += ['''

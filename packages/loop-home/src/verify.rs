@@ -1,18 +1,36 @@
+#[cfg(unix)]
 use crate::driver_launch::run_paths::pin_runs_root;
+#[cfg(unix)]
 use crate::planner::{
     CommandSpec, Custody, EntryPlan, IoMode, host_priority_prefixed, shell_word, verify_entry_plan,
 };
 use crate::{LoopError, LoopRecord};
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, Read as _};
+#[cfg(unix)]
+use std::io;
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError};
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{Probe, Roots, Separation, VerifyReport, inspect_runs_root, lies_in};
+
+#[cfg(unix)]
 const VERIFY_SCRIPT: &str = "set -e; printf 'user=%s\\0' \"$(/usr/bin/id -un)\"; printf 'uid=%s\\0' \"$(/usr/bin/id -u)\"; printf 'groups=%s\\0' \"$(/usr/bin/id -G)\"; printf 'home=%s\\0' \"$HOME\"; /usr/bin/env -0 | LC_ALL=C /usr/bin/sort -z | /usr/bin/sed -z 's/^/env=/'";
 
 /// Paths and wall read from the namespace-root ensure step's report.
+#[cfg(unix)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnsureReport {
     /// Corrected paths in report order.
@@ -23,6 +41,7 @@ pub struct EnsureReport {
     pub micros: Option<u64>,
 }
 
+#[cfg(unix)]
 impl EnsureReport {
     /// Parse the private step's line forms.
     ///
@@ -96,6 +115,7 @@ impl EnsureReport {
 }
 
 /// The read-only root inspection produced by the private namespace step.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootAudit {
     /// Most serious observed home state: zero, three, or four.
@@ -108,6 +128,7 @@ pub struct RootAudit {
     pub rows_json: String,
 }
 
+#[cfg(unix)]
 impl RootAudit {
     /// Parse the two-line, privately produced inspection report.
     ///
@@ -215,6 +236,7 @@ impl RootAudit {
 }
 
 /// Complete repeatable verification observation.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyRecord {
     /// UID recorded by the owner-run account registry, when present.
@@ -242,6 +264,7 @@ pub struct VerifyRecord {
 }
 
 /// The declared durable runs root and its owner identity.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunsRootReport {
     /// Path as supplied by the registry, without normalization.
@@ -260,6 +283,7 @@ pub struct RunsRootReport {
 ///
 /// Returns a status-one failure naming the loop and `runs_root` when a component
 /// is absent, linked or not a directory, or the final directory is not owner-owned.
+#[cfg(unix)]
 pub fn inspect_runs_root(
     record: &LoopRecord,
     runs_root: Option<&Path>,
@@ -271,6 +295,7 @@ pub fn inspect_runs_root(
     inspect_runs_root_for_owner(record, runs_root, owner)
 }
 
+#[cfg(unix)]
 pub(crate) fn inspect_runs_root_for_owner(
     record: &LoopRecord,
     runs_root: Option<&Path>,
@@ -295,6 +320,7 @@ pub(crate) fn inspect_runs_root_for_owner(
     }))
 }
 
+#[cfg(unix)]
 fn read_optional(path: &Path) -> Result<Option<String>, LoopError> {
     let mut file = match OpenOptions::new()
         .read(true)
@@ -317,11 +343,36 @@ fn read_optional(path: &Path) -> Result<Option<String>, LoopError> {
     Ok(Some(source))
 }
 
+/// Read an optional plain file, held against writers meanwhile. A link is refused at every
+/// component of the path.
+#[cfg(windows)]
+fn read_optional(path: &Path) -> Result<Option<String>, LoopError> {
+    let failed = |error: &dyn std::error::Error| {
+        let reason = superloop_cli_common::platform::detail(error);
+        LoopError::runtime(format!("could not read {}: {reason}", path.display()))
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(failed(&DirError::PathForm));
+    };
+    let mut file = match Dir::open_root_with(parent, Access::Traverse)
+        .and_then(|folder| folder.hold_file(Path::new(name)))
+    {
+        Ok(file) => file,
+        Err(DirError::NotFound) => return Ok(None),
+        Err(error) => return Err(failed(&error)),
+    };
+    let mut source = String::new();
+    file.read_to_string(&mut source)
+        .map_err(|error| failed(&error))?;
+    Ok(Some(source))
+}
+
 /// Read the account UID as the owner before entry composition changes identity.
 ///
 /// # Errors
 ///
 /// Returns a runtime failure naming a present unreadable or malformed file.
+#[cfg(unix)]
 pub fn account_uid(record: &LoopRecord, caller_home: &Path) -> Result<Option<u32>, LoopError> {
     let path = caller_home
         .join(".claude/superloop/accounts")
@@ -381,9 +432,11 @@ pub fn registry_drift(
         return Ok(None);
     };
     let fields = env_fields(&source);
+    #[cfg(unix)]
     let uid = record.uid.to_string();
     let expected = [
         ("LOOP_NAME", Some(record.name.as_str())),
+        #[cfg(unix)]
         ("LOOP_UID", Some(uid.as_str())),
         ("LOOP_CWD", record.launch.to_str()),
         ("LOOP_SID", record.session.as_deref()),
@@ -404,6 +457,7 @@ pub fn registry_drift(
     Ok(Some(drift))
 }
 
+#[cfg(unix)]
 pub(crate) fn inspect_roots_plan(
     record: &LoopRecord,
     executable: &Path,
@@ -432,6 +486,7 @@ pub(crate) fn inspect_roots_plan(
 }
 
 /// Plan the fixed probe as exactly one ordinary loop entry.
+#[cfg(unix)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_probe_plan(
@@ -458,11 +513,13 @@ pub fn verify_probe_plan(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn verification_script() -> String {
     String::from(VERIFY_SCRIPT)
 }
 
 /// Plan the post-entry leak counters in podman's rootless namespace.
+#[cfg(unix)]
 #[must_use]
 pub fn cleanup_probe_plan(
     record: &LoopRecord,
@@ -490,6 +547,7 @@ pub fn cleanup_probe_plan(
     )
 }
 
+#[cfg(unix)]
 fn parse_number(field: &str, value: Option<&str>) -> Result<u32, LoopError> {
     value
         .ok_or_else(|| LoopError::runtime(format!("verify probe omitted {field}")))?
@@ -497,6 +555,7 @@ fn parse_number(field: &str, value: Option<&str>) -> Result<u32, LoopError> {
         .map_err(|_error| LoopError::runtime(format!("verify probe returned invalid {field}")))
 }
 
+#[cfg(unix)]
 fn parse_lines(source: &[u8]) -> Result<Vec<(&str, &str)>, LoopError> {
     let text = std::str::from_utf8(source)
         .map_err(|_error| LoopError::runtime("verify probe returned non-UTF-8 output"))?;
@@ -508,6 +567,7 @@ fn parse_lines(source: &[u8]) -> Result<Vec<(&str, &str)>, LoopError> {
         .collect()
 }
 
+#[cfg(unix)]
 fn parse_probe_lines(source: &[u8]) -> Result<Vec<(&str, &str)>, LoopError> {
     if !source.ends_with(&[0]) {
         return Err(LoopError::runtime("verify probe omitted its final frame"));
@@ -529,6 +589,7 @@ fn parse_probe_lines(source: &[u8]) -> Result<Vec<(&str, &str)>, LoopError> {
 /// # Errors
 ///
 /// Returns a status-one failure when either scripted response is incomplete or malformed.
+#[cfg(unix)]
 pub fn assemble_verify(
     entry: &[u8],
     cleanup: &[u8],
@@ -618,6 +679,7 @@ pub(crate) fn push_json_string(output: &mut String, value: &str) {
     output.push('"');
 }
 
+#[cfg(unix)]
 impl VerifyRecord {
     /// Render the compact, deterministically ordered stdout JSON object.
     #[must_use]

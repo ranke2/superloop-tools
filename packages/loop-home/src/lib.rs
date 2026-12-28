@@ -1,22 +1,46 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(unix)]
 pub mod allocations;
+#[cfg(windows)]
+#[path = "allocations/windows.rs"]
+pub mod allocations;
+#[cfg(unix)]
 pub mod ancestor;
 pub mod anchor;
 pub mod app;
+#[cfg(unix)]
 pub mod cache_migration;
+#[cfg(unix)]
 pub mod custody;
+#[cfg(windows)]
+#[path = "custody/windows.rs"]
+pub mod custody;
+#[cfg(unix)]
 pub mod door_entry;
+#[cfg(unix)]
 pub mod door_frame;
 mod driver_host;
 
 /// Recognize the loop-specific private Claude host vector before an entry round.
+#[cfg(unix)]
 #[must_use]
 pub fn private_claude_host_vector(words: &[String], entered: &std::path::Path) -> bool {
     driver_host::private_claude_vector_form(words, entered)
 }
+#[cfg(unix)]
 mod driver_launch;
+#[cfg(windows)]
+pub mod driver_launch;
+#[cfg(unix)]
 pub mod ensure;
+#[cfg(windows)]
+#[path = "ensure/windows.rs"]
+pub mod ensure;
+#[cfg(unix)]
+pub mod entry_listing;
+#[cfg(windows)]
+#[path = "entry_listing/windows.rs"]
 pub mod entry_listing;
 pub mod error;
 pub mod mail;
@@ -25,6 +49,7 @@ pub mod program_selection;
 pub mod registry;
 pub mod runner;
 pub mod verify;
+#[cfg(unix)]
 pub mod waits;
 pub mod workers_settings;
 
@@ -315,19 +340,30 @@ fn driver_entry_interface_five_pins_private_form() {
 }
 
 pub use app::enter_loop_entry;
+#[cfg(windows)]
+pub use app::{private_home, require_entry_service};
+#[cfg(windows)]
+pub use custody::{PinnedCustody, pin_custody};
+#[cfg(unix)]
 pub use custody::{bind_custody_entry, mount_pinned, pin_custody};
+#[cfg(windows)]
+pub use ensure::{
+    EnsureClass, EnsureCounts, EnsureFailure, RootIdentity, RootRule, StandardRoot, ensure_roots,
+    ensure_roots_entry, standard_roots,
+};
+#[cfg(unix)]
 pub use ensure::{
     EnsureClass, EnsureCounts, EnsureFailure, RootOwner, StandardRoot, ensure_roots,
     ensure_roots_entry, standard_roots,
 };
 pub use error::LoopError;
-pub use planner::{
-    BridgeKind, CommandSpec, Custody, EntryPlan, IoMode, ProvisionPlan, custody_tier, entry_plan,
-    provision_plan,
-};
+pub use planner::{BridgeKind, CommandSpec, Custody, EntryPlan, IoMode, custody_tier};
+#[cfg(unix)]
+pub use planner::{ProvisionPlan, entry_plan, provision_plan};
 pub use registry::{LoopRecord, Registry, load_registry, registry_path, validate_name};
 pub use runner::{CommandDescriptors, CommandOutput, ProcessRunner, RunError, Runner};
+#[cfg(unix)]
 pub use verify::{VerifyRecord, assemble_verify, cleanup_probe_plan, verify_probe_plan};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

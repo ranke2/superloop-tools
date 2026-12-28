@@ -7,28 +7,47 @@
 use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _, Seek as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
-use nix::fcntl::{AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+#[cfg(unix)]
+use nix::fcntl::{AtFlags, OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fchmod};
-use nix::unistd::{Gid, UnlinkatFlags, fchown, geteuid, linkat, unlinkat};
+#[cfg(unix)]
+use nix::unistd::{Gid, fchown, geteuid, linkat};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::ChangeStamp;
 
+#[cfg(unix)]
+use super::Address;
 use super::instant::Instant;
+use super::io::{self as mail_io, identified};
 use super::journal::{
-    Identity, Journal, MAX_LETTER_BYTES, MailError, Phase, Record, Recovery, Result, Temporary,
-    Witness, digest, recover_in,
+    Directory, Identity, Journal, MAX_LETTER_BYTES, MailError, Phase, Record, Recovery, Result,
+    Temporary, Witness, digest, recover_in,
 };
 use super::names::AddressDomain;
+#[cfg(unix)]
 use super::refusal::{HostRefusalReadCustody, RefusalCustody, RefusalReadCustody};
-use super::{Address, store};
+use super::store;
+
+#[cfg(windows)]
+#[path = "publication_windows.rs"]
+mod endpoint;
+#[cfg(windows)]
+pub use endpoint::{Durability, Endpoint};
 
 /// Provisioner's declaration of the backing filesystem's crash guarantees.
 ///
 /// Successful syscalls alone cannot certify power-loss behavior; every operation
 /// also checks its actual sync/rename results and refuses unsupported operations.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub struct Durability {
     /// Atomic rename remains crash consistent on this backing filesystem.
@@ -37,12 +56,14 @@ pub struct Durability {
     pub durable_sync: bool,
 }
 
+#[cfg(unix)]
 fn identity(info: &Metadata) -> Identity {
     Identity {
         device: info.dev(),
         inode: info.ino(),
     }
 }
+#[cfg(unix)]
 fn child(parent: &File, name: &str, directory: bool) -> Result<File> {
     Ok(File::from(openat2(
         parent,
@@ -61,6 +82,12 @@ fn child(parent: &File, name: &str, directory: bool) -> Result<File> {
             .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
     )?))
 }
+/// Open one payload beneath a held directory; a link refuses.
+#[cfg(windows)]
+fn child(parent: &Directory, name: &str, directory: bool) -> Result<File> {
+    mail_io::child(parent, name.as_ref(), directory)
+}
+#[cfg(unix)]
 fn absolute_directory(path: &Path) -> Result<File> {
     let relative = path
         .strip_prefix("/")
@@ -82,9 +109,14 @@ fn component(name: &str) -> Result<()> {
     {
         return Err(MailError::Invalid("invalid staging component"));
     }
+    // A device name or a stream colon is a limit of the host, not a damaged record.
+    #[cfg(windows)]
+    superloop_cli_common::platform::validate_component(name.as_ref())
+        .map_err(superloop_cli_common::platform::dir::DirError::from)?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn mailbox_custody(mailbox: &File, actor_group: u32) -> Result<()> {
     let info = mailbox.metadata()?;
     if info.uid() != geteuid().as_raw()
@@ -97,6 +129,7 @@ fn mailbox_custody(mailbox: &File, actor_group: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn retired_mailbox_custody(mailbox: &File) -> Result<()> {
     let info = mailbox.metadata()?;
     if info.uid() != geteuid().as_raw()
@@ -110,6 +143,7 @@ fn retired_mailbox_custody(mailbox: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn publication_custody(directory: &File, actor_group: u32, device: u64) -> Result<()> {
     let observed = directory.metadata()?;
     if observed.uid() != geteuid().as_raw()
@@ -124,16 +158,19 @@ fn publication_custody(directory: &File, actor_group: u32, device: u64) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 struct EndpointPaths {
     mailbox: PathBuf,
     staging: PathBuf,
 }
 
+#[cfg(unix)]
 struct HeldEndpoint {
     storage: std::sync::Arc<crate::anchor::Anchor>,
     mailbox: PathBuf,
     staging: PathBuf,
 }
+#[cfg(unix)]
 impl HeldEndpoint {
     fn open(&self, path: &Path) -> Result<File> {
         let (_, descriptor) = self.storage.relay()?;
@@ -151,6 +188,7 @@ impl HeldEndpoint {
 /// Actor identity
 /// allocation, ACL provisioning and directory registry freshness belong to the
 /// provisioner and admission service, not to a body or an outgoing filename.
+#[cfg(unix)]
 pub struct Endpoint {
     held: Option<HeldEndpoint>,
     retired: bool,
@@ -164,6 +202,7 @@ pub struct Endpoint {
     staging: File,
 }
 
+#[cfg(unix)]
 impl Endpoint {
     /// Open the exact service-owned publication tree and same-filesystem staging.
     ///
@@ -407,10 +446,10 @@ pub trait PublicationEndpoint {
     /// two different keys with equal custody IDs are refused.
     fn read_custody_id(&self) -> String;
     fn staging_path(&self) -> &Path;
-    fn inbox(&self) -> &File;
-    fn sent(&self) -> &File;
-    fn outbox(&self) -> &File;
-    fn staging(&self) -> &File;
+    fn inbox(&self) -> &Directory;
+    fn sent(&self) -> &Directory;
+    fn outbox(&self) -> &Directory;
+    fn staging(&self) -> &Directory;
     /// Recheck the pinned endpoint before each shared operation.
     /// # Errors
     /// Refuses changed identity, custody or durability.
@@ -418,7 +457,14 @@ pub trait PublicationEndpoint {
     /// Grant the intended reader access to a newly created payload file.
     /// # Errors
     /// Reports a failed permission grant.
+    #[cfg(unix)]
     fn grant_payload(&self, file: &File) -> Result<()>;
+    /// Create an empty payload file in staging that carries the intended reader's
+    /// access rule from its first moment. The rule stays with the file when it moves.
+    /// # Errors
+    /// Refuses a taken name and a host that stores another rule.
+    #[cfg(windows)]
+    fn create_payload(&self, name: &str) -> Result<File>;
     /// Check reader access and service ownership of an existing payload file.
     /// # Errors
     /// Reports a failed metadata or access check.
@@ -434,24 +480,21 @@ pub trait PublicationEndpoint {
 /// Refuses collisions, invalid components and failed custody or sync.
 fn temporary(endpoint: &dyn PublicationEndpoint, name: &str, bytes: &[u8]) -> Result<Temporary> {
     component(name)?;
-    let mut file = File::from(openat2(
-        endpoint.staging(),
-        name,
-        OpenHow::new()
-            .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
-            .mode(Mode::S_IRUSR | Mode::S_IWUSR)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    )?);
+    #[cfg(unix)]
+    let mut file = mail_io::create_new(endpoint.staging(), name)?;
+    #[cfg(windows)]
+    let mut file = endpoint.create_payload(name)?;
     #[cfg(test)]
     boundary(1)?;
     file.write_all(bytes)?;
+    #[cfg(unix)]
     endpoint.grant_payload(&file)?;
     #[cfg(test)]
     boundary(2)?;
     file.sync_all()?;
     #[cfg(test)]
     boundary(3)?;
-    endpoint.staging().sync_all()?;
+    mail_io::sync_directory(endpoint.staging())?;
     #[cfg(test)]
     boundary(4)?;
     Ok(Temporary {
@@ -461,7 +504,7 @@ fn temporary(endpoint: &dyn PublicationEndpoint, name: &str, bytes: &[u8]) -> Re
             .to_str()
             .ok_or(MailError::Invalid("endpoint path encoding"))?
             .to_owned(),
-        identity: identity(&file.metadata()?),
+        identity: identified(&file)?,
     })
 }
 /// Resolve a recorded temporary only inside this endpoint.
@@ -487,7 +530,7 @@ fn temporary_name<'a>(
 /// Refuses identity, permissions, length or digest changes.
 fn payload(
     endpoint: &dyn PublicationEndpoint,
-    directory: &File,
+    directory: &Directory,
     name: &str,
     expected: &Identity,
     record: &Record,
@@ -495,7 +538,7 @@ fn payload(
     let mut file = child(directory, name, false)?;
     let info = file.metadata()?;
     if !info.is_file()
-        || identity(&info) != *expected
+        || identified(&file)? != *expected
         || !endpoint.payload_access(&file, &info)?
         || info.len() != record.bytes
     {
@@ -532,6 +575,7 @@ pub(super) fn witness(endpoint: &dyn PublicationEndpoint, record: &Record) -> Re
     }
 }
 
+#[cfg(unix)]
 impl PublicationEndpoint for Endpoint {
     fn key(&self) -> String {
         self.address.to_string()
@@ -572,6 +616,7 @@ impl PublicationEndpoint for Endpoint {
     }
 }
 
+#[cfg(unix)]
 impl RefusalReadCustody for Endpoint {
     fn protected(&self, file: &File) -> Result<bool> {
         HostRefusalReadCustody.protected(file)
@@ -581,6 +626,7 @@ impl RefusalReadCustody for Endpoint {
     }
 }
 
+#[cfg(unix)]
 impl RefusalCustody for Endpoint {
     fn grant(&self, file: &File) -> Result<()> {
         fchown(file, None, Some(Gid::from_raw(self.group)))?;
@@ -598,13 +644,54 @@ fn bounded(file: &mut File) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn unchanged(before: &Metadata, after: &Metadata) -> bool {
-    identity(before) == identity(after)
+/// The state of an open file that [`unchanged`] compares.
+#[cfg(unix)]
+fn look(file: &File) -> Result<Metadata> {
+    Ok(file.metadata()?)
+}
+/// The state of an open file that [`unchanged`] compares.
+#[cfg(windows)]
+fn look(file: &File) -> Result<ChangeStamp> {
+    mail_io::stamp(file)
+}
+/// Whether size and times stayed the same while the file was read.
+#[cfg(unix)]
+fn unchanged(before: &Metadata, file: &File) -> Result<bool> {
+    let after = file.metadata()?;
+    Ok(identity(before) == identity(&after)
         && before.len() == after.len()
         && before.mtime() == after.mtime()
         && before.mtime_nsec() == after.mtime_nsec()
         && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
+        && before.ctime_nsec() == after.ctime_nsec())
+}
+/// Whether length, times and number of names stayed the same while the file was read. The
+/// submitting participant could set the times back, so the source is also held against
+/// every writer. A mapping for writing that outlives its handle escapes both; only the
+/// copy that was read is used further.
+#[cfg(windows)]
+fn unchanged(before: &ChangeStamp, file: &File) -> Result<bool> {
+    mail_io::unchanged(*before, file)
+}
+
+/// Whether one inode can serve both mailboxes: same readers on one device.
+#[cfg(unix)]
+fn shares_payload(
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+) -> Result<bool> {
+    Ok(sender.read_custody_id() == recipient.read_custody_id()
+        && sender.staging().metadata()?.dev() == recipient.staging().metadata()?.dev())
+}
+/// Never: a letter to oneself becomes two files as well, so that no second name
+/// reaches a delivered letter.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "the Unix sibling reads metadata")]
+fn shares_payload(
+    _sender: &dyn PublicationEndpoint,
+    _recipient: &dyn PublicationEndpoint,
+) -> Result<bool> {
+    Ok(false)
 }
 
 /// Synced immutable snapshots that are not deliveries until journal acceptance.
@@ -640,7 +727,7 @@ impl Prepared {
         registry_digest: String,
         configuration_digests: Vec<String>,
     ) -> Result<Record> {
-        if identity(&journal.publication_root().metadata()?) != self.journal_identity {
+        if identified(journal.publication_root())? != self.journal_identity {
             return Err(MailError::Invalid("preparation belongs to another journal"));
         }
         let sent_name = journal
@@ -711,7 +798,8 @@ fn addressed_submission(
 ///
 /// # Errors
 /// Refuses changed/nonregular/multiply-linked/oversized sources, unsafe endpoints,
-/// occupied staging names and permissions or durability failures.
+/// occupied staging names and permissions or durability failures. Windows also refuses
+/// a source that a writer has open, and leaves no intent and no copy then.
 pub fn prepare(
     journal: &Journal,
     sender: &dyn PublicationEndpoint,
@@ -724,9 +812,10 @@ pub fn prepare(
     if sender.read_custody_id() == recipient.read_custody_id() && sender.key() != recipient.key() {
         return Err(MailError::Invalid("peer actors share a mailbox group"));
     }
-    let mut source = child(sender.staging(), outgoing, false)?;
+    let mut source = mail_io::held(sender.staging(), outgoing.as_ref())?;
+    let seen = look(&source)?;
     let before = source.metadata()?;
-    if !before.is_file() || before.nlink() != 1 {
+    if !before.is_file() || !mail_io::single_link(&source)? {
         return Err(MailError::Invalid("invalid-file"));
     }
     if before.len() > MAX_LETTER_BYTES {
@@ -735,41 +824,57 @@ pub fn prepare(
     let bytes = bounded(&mut source)?;
     #[cfg(test)]
     boundary(0)?;
-    if !unchanged(&before, &source.metadata()?) {
+    if !unchanged(&seen, &source)? {
         return Err(MailError::Invalid("changed-source"));
     }
+    snapshot(
+        journal,
+        sender,
+        recipient,
+        outgoing,
+        &bytes,
+        identified(&source)?,
+    )
+}
+
+/// Record the intent and copy the checked bytes of a claimed source.
+fn snapshot(
+    journal: &Journal,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    outgoing: &str,
+    bytes: &[u8],
+    source_identity: Identity,
+) -> Result<Prepared> {
     if journal.preparation_pending(&sender.key(), outgoing)?
         || preparation_names(journal, sender, recipient, outgoing)?.is_some()
     {
         return Err(MailError::Invalid("source preparation requires recovery"));
     }
-    let preparation =
-        allocate_preparation(journal, sender, recipient, outgoing, &identity(&before))?;
+    let preparation = allocate_preparation(journal, sender, recipient, outgoing, &source_identity)?;
     let (snapshot_name, copy_name) = preparation_names(journal, sender, recipient, outgoing)?
         .ok_or(MailError::Invalid("missing preparation intent"))?;
-    let receiver = temporary(recipient, &snapshot_name, &bytes)?;
-    let shared = sender.read_custody_id() == recipient.read_custody_id()
-        && sender.staging().metadata()?.dev() == recipient.staging().metadata()?.dev();
-    let copy = if shared {
+    let receiver = temporary(recipient, &snapshot_name, bytes)?;
+    let copy = if shares_payload(sender, recipient)? {
         None
     } else {
-        Some(temporary(sender, &copy_name, &bytes)?)
+        Some(temporary(sender, &copy_name, bytes)?)
     };
     Ok(Prepared {
         sender: sender.key(),
         recipient: recipient.key(),
         outgoing: outgoing.to_owned(),
         preparation,
-        journal_identity: identity(&journal.publication_root().metadata()?),
+        journal_identity: identified(journal.publication_root())?,
         bytes: bytes.len() as u64,
-        digest: digest(&bytes),
+        digest: digest(bytes),
         source_path: sender
             .staging_path()
             .join(outgoing)
             .to_str()
             .ok_or(MailError::Invalid("source path encoding"))?
             .to_owned(),
-        source_identity: identity(&before),
+        source_identity,
         recipient_temporary: receiver,
         sender_temporary: copy,
     })
@@ -797,6 +902,52 @@ fn bindings(
     Ok(())
 }
 
+/// Give the recipient's payload a second name among the sender's sent letters.
+#[cfg(unix)]
+fn link_sent(
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    record: &Record,
+) -> Result<()> {
+    if !shares_payload(sender, recipient)? || sender.key() != recipient.key() {
+        return Err(MailError::Invalid(
+            "shared inode cannot satisfy actor read permissions",
+        ));
+    }
+    let name = temporary_name(recipient, &record.recipient_temporary)?;
+    match linkat(
+        recipient.staging(),
+        name,
+        sender.sent(),
+        record.sent_name.as_str(),
+        AtFlags::empty(),
+    ) {
+        Ok(()) => (),
+        Err(nix::errno::Errno::EEXIST) => {
+            payload(
+                sender,
+                sender.sent(),
+                &record.sent_name,
+                &record.recipient_temporary.identity,
+                record,
+            )?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+/// Refuse a record without its own sent copy, which no preparation here writes.
+#[cfg(windows)]
+const fn link_sent(
+    _sender: &dyn PublicationEndpoint,
+    _recipient: &dyn PublicationEndpoint,
+    _record: &Record,
+) -> Result<()> {
+    Err(MailError::Invalid(
+        "transaction lacks the separate sent copy of this host",
+    ))
+}
+
 fn sent(
     sender: &dyn PublicationEndpoint,
     recipient: &dyn PublicationEndpoint,
@@ -805,15 +956,15 @@ fn sent(
     if let Some(temporary) = &record.sender_temporary {
         let name = temporary_name(sender, temporary)?;
         match payload(sender, sender.staging(), name, &temporary.identity, record) {
+            #[cfg(unix)]
             Ok(file) => {
                 file.sync_all()?;
-                renameat2(
-                    sender.staging(),
-                    name,
-                    sender.sent(),
-                    record.sent_name.as_str(),
-                    RenameFlags::RENAME_NOREPLACE,
-                )?;
+                mail_io::transfer(sender.staging(), name, sender.sent(), &record.sent_name)?;
+            }
+            // The transfer requests write-through itself: a handle for reading cannot.
+            #[cfg(windows)]
+            Ok(_) => {
+                mail_io::transfer(sender.staging(), name, sender.sent(), &record.sent_name)?;
             }
             Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 // This journaled sender temporary is removed only by this rename
@@ -822,39 +973,12 @@ fn sent(
             Err(error) => return Err(error),
         }
     } else {
-        if sender.read_custody_id() != recipient.read_custody_id()
-            || sender.key() != recipient.key()
-            || sender.staging().metadata()?.dev() != recipient.staging().metadata()?.dev()
-        {
-            return Err(MailError::Invalid(
-                "shared inode cannot satisfy actor read permissions",
-            ));
-        }
-        let name = temporary_name(recipient, &record.recipient_temporary)?;
-        match linkat(
-            recipient.staging(),
-            name,
-            sender.sent(),
-            record.sent_name.as_str(),
-            AtFlags::empty(),
-        ) {
-            Ok(()) => (),
-            Err(nix::errno::Errno::EEXIST) => {
-                payload(
-                    sender,
-                    sender.sent(),
-                    &record.sent_name,
-                    &record.recipient_temporary.identity,
-                    record,
-                )?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+        link_sent(sender, recipient, record)?;
     }
     #[cfg(test)]
     boundary(5)?;
-    sender.sent().sync_all()?;
-    sender.staging().sync_all()?;
+    mail_io::sync_directory(sender.sent())?;
+    mail_io::sync_directory(sender.staging())?;
     #[cfg(test)]
     boundary(6)?;
     Ok(())
@@ -890,17 +1014,16 @@ pub fn publish(
             #[cfg(test)]
             boundary(7)?;
             let name = temporary_name(recipient, &record.recipient_temporary)?;
-            renameat2(
+            mail_io::transfer(
                 recipient.staging(),
                 name,
                 recipient.inbox(),
-                record.inbox_name.as_str(),
-                RenameFlags::RENAME_NOREPLACE,
+                &record.inbox_name,
             )?;
             #[cfg(test)]
             boundary(8)?;
-            recipient.staging().sync_all()?;
-            recipient.inbox().sync_all()?;
+            mail_io::sync_directory(recipient.staging())?;
+            mail_io::sync_directory(recipient.inbox())?;
             #[cfg(test)]
             boundary(9)?;
             journal.advance(delivery, Phase::Inbox, &Witness::Absent, delivery.clone())?;
@@ -908,8 +1031,8 @@ pub fn publish(
             boundary(10)?;
         }
         Recovery::Finish => {
-            recipient.staging().sync_all()?;
-            recipient.inbox().sync_all()?;
+            mail_io::sync_directory(recipient.staging())?;
+            mail_io::sync_directory(recipient.inbox())?;
             if record.phase != Phase::Inbox {
                 journal.advance(delivery, Phase::Inbox, &Witness::Absent, delivery.clone())?;
             }
@@ -922,15 +1045,13 @@ pub fn publish(
     Ok(())
 }
 
-fn remove_matching(parent: &File, name: &str, expected: &Identity) -> Result<()> {
+fn remove_matching(parent: &Directory, name: &str, expected: &Identity) -> Result<()> {
     match child(parent, name, false) {
         Ok(file) => {
-            if identity(&file.metadata()?) != *expected {
+            if identified(&file)? != *expected {
                 return Err(MailError::Invalid("cleanup identity changed"));
             }
-            unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?;
-            parent.sync_all()?;
-            Ok(())
+            store::remove(parent, name)
         }
         Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -994,19 +1115,18 @@ pub fn discard(
     )?;
     match child(sender.staging(), &record.outgoing, false) {
         Ok(mut source) => {
-            if identity(&source.metadata()?) != record.source_identity
+            if identified(&source)? != record.source_identity
                 || digest(&bounded(&mut source)?) != record.digest
             {
                 return Err(MailError::Invalid(
                     "source restoration requires reconciliation",
                 ));
             }
-            renameat2(
+            mail_io::transfer(
                 sender.staging(),
-                record.outgoing.as_str(),
+                &record.outgoing,
                 sender.outbox(),
-                record.outgoing.as_str(),
-                RenameFlags::RENAME_NOREPLACE,
+                &record.outgoing,
             )?;
         }
         Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => (),
@@ -1014,8 +1134,8 @@ pub fn discard(
     }
     #[cfg(test)]
     boundary(11)?;
-    sender.staging().sync_all()?;
-    sender.outbox().sync_all()?;
+    mail_io::sync_directory(sender.staging())?;
+    mail_io::sync_directory(sender.outbox())?;
     if let Some(temporary) = &record.sender_temporary {
         remove_matching(sender.sent(), &record.sent_name, &temporary.identity)?;
         remove_matching(
@@ -1062,7 +1182,7 @@ pub fn staging_bytes<E: PublicationEndpoint + ?Sized>(endpoints: &[&E]) -> Resul
             if !info.is_file() {
                 return Err(MailError::Invalid("invalid staging file"));
             }
-            if identities.insert((info.dev(), info.ino())) {
+            if identities.insert(identified(&file)?) {
                 bytes = bytes.checked_add(info.len()).ok_or(MailError::Capacity)?;
             }
         }
@@ -1220,8 +1340,6 @@ fn allocate_preparation(
             break (snapshot, copy);
         }
     };
-    let shared = sender.read_custody_id() == recipient.read_custody_id()
-        && sender.staging().metadata()?.dev() == recipient.staging().metadata()?.dev();
     let intent = Preparation {
         version: 1,
         sender: sender.key(),
@@ -1232,7 +1350,7 @@ fn allocate_preparation(
             .to_str()
             .ok_or(MailError::Invalid("staging path encoding"))?
             .to_owned(),
-        copy_path: if shared {
+        copy_path: if shares_payload(sender, recipient)? {
             None
         } else {
             Some(
@@ -1324,7 +1442,7 @@ fn unpublished_identity(
             if !info.is_file() || !endpoint.owns_unpublished(&file)? {
                 return Err(MailError::Invalid("unsafe unpublished snapshot"));
             }
-            Ok(Some(identity(&info)))
+            Ok(Some(identified(&file)?))
         }
         Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -1367,15 +1485,17 @@ fn build_intent(
     snapshot_name: &str,
     copy_name: &str,
 ) -> Result<CleanupIntent> {
-    let mut source = child(sender.staging(), outgoing, false)?;
+    let mut source = mail_io::held(sender.staging(), outgoing.as_ref())?;
+    let seen = look(&source)?;
     let info = source.metadata()?;
     if !info.is_file() {
         return Err(MailError::Invalid("unrecoverable source"));
     }
+    let source_identity = identified(&source)?;
     if preparations(journal)?.iter().any(|intent| {
         intent.sender == sender.key()
             && intent.outgoing == outgoing
-            && intent.source_identity != identity(&info)
+            && intent.source_identity != source_identity
     }) {
         return Err(MailError::Invalid("preparation source identity changed"));
     }
@@ -1384,7 +1504,7 @@ fn build_intent(
     } else {
         Vec::new()
     };
-    if !unchanged(&info, &source.metadata()?) {
+    if !unchanged(&seen, &source)? {
         return Err(MailError::Invalid("changed-source"));
     }
     let uncommitted = journal
@@ -1392,7 +1512,7 @@ fn build_intent(
         .into_iter()
         .find(|record| record.sender == sender.key() && record.outgoing == outgoing);
     if uncommitted.as_ref().is_some_and(|record| {
-        record.source_identity != identity(&info)
+        record.source_identity != source_identity
             || record.bytes != bytes.len() as u64
             || record.digest != digest(&bytes)
     }) {
@@ -1405,7 +1525,7 @@ fn build_intent(
         sender: sender.key(),
         recipient: recipient.key(),
         outgoing: outgoing.to_owned(),
-        source_identity: identity(&info),
+        source_identity,
         bytes: info.len(),
         digest: if info.len() <= MAX_LETTER_BYTES {
             digest(&bytes)
@@ -1434,26 +1554,23 @@ fn restore_unpublished(
     outgoing: &str,
     intent: &CleanupIntent,
 ) -> Result<()> {
-    match child(sender.staging(), outgoing, false) {
+    match mail_io::held(sender.staging(), outgoing.as_ref()) {
         Ok(mut source) => {
+            let seen = look(&source)?;
             let before = source.metadata()?;
-            if identity(&before) != intent.source_identity
+            if identified(&source)? != intent.source_identity
                 || before.len() != intent.bytes
                 || (intent.bytes <= MAX_LETTER_BYTES
                     && digest(&bounded(&mut source)?) != intent.digest)
-                || !unchanged(&before, &source.metadata()?)
+                || !unchanged(&seen, &source)?
             {
                 return Err(MailError::Invalid(
                     "source restoration requires reconciliation",
                 ));
             }
-            renameat2(
-                sender.staging(),
-                outgoing,
-                sender.outbox(),
-                outgoing,
-                RenameFlags::RENAME_NOREPLACE,
-            )?;
+            // Windows moves no file that is held for reading.
+            drop(source);
+            mail_io::transfer(sender.staging(), outgoing, sender.outbox(), outgoing)?;
         }
         Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
@@ -1538,8 +1655,8 @@ pub fn reconcile_unpublished(
     restore_unpublished(sender, outgoing, &intent)?;
     #[cfg(test)]
     boundary(15)?;
-    sender.staging().sync_all()?;
-    sender.outbox().sync_all()?;
+    mail_io::sync_directory(sender.staging())?;
+    mail_io::sync_directory(sender.outbox())?;
     for (endpoint, name, expected) in [
         (recipient, intent.snapshot_name.clone(), &intent.snapshot),
         (sender, intent.copy_name.clone(), &intent.copy),
@@ -1588,6 +1705,9 @@ fn boundary(point: u8) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "publication_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "publication_windows_tests.rs"]
+pub(super) mod tests;

@@ -1,16 +1,25 @@
 //! Protected refusal bindings; a suffix alone never excludes a submitted entry.
 use super::instant::Instant;
-use super::journal::{Identity, Journal, MailError, RECORD_MAX_BYTES, Result, digest};
+use super::journal::{Directory, Identity, Journal, MailError, RECORD_MAX_BYTES, Result, digest};
 use super::{io, store};
-use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
-use nix::sys::stat::Mode;
-use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+#[cfg(windows)]
+use std::os::windows::{
+    ffi::{OsStrExt as _, OsStringExt as _},
+    io::AsHandle as _,
+};
 use std::path::Path;
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access::{self, AccessError},
+    identity::Principal,
+    validate_component,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,19 +52,39 @@ fn hex(bytes: &[u8]) -> String {
         text
     })
 }
+/// The exact bytes of a submitted name.
+#[cfg(unix)]
+fn encoded(name: &OsStr) -> Vec<u8> {
+    name.as_bytes().to_vec()
+}
+/// The exact 16-bit units of a submitted name, low byte first. Unpaired surrogates
+/// stay, so a name that is no text still has one spelling.
+#[cfg(windows)]
+fn encoded(name: &OsStr) -> Vec<u8> {
+    name.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
 fn key(sender: &str, name: &OsStr) -> String {
     format!(
         "refusal-{}.toml",
-        digest(&[sender.as_bytes(), b"\0", name.as_bytes()].concat())
+        digest(&[sender.as_bytes(), b"\0", encoded(name).as_slice()].concat())
     )
 }
+/// Whether the sidecar of this name fits one component, in bytes.
+#[cfg(unix)]
+const fn sidecar_fits(name: &str) -> bool {
+    name.len() + 12 <= 255
+}
+/// Whether the host stores the sidecar of this name as one component. A device
+/// name stays reserved with the suffix.
+#[cfg(windows)]
+fn sidecar_fits(name: &str) -> bool {
+    validate_component(format!("{name}.reason.toml").as_ref()).is_ok()
+}
 fn sidecar(name: &OsStr) -> String {
-    name.to_str()
-        .filter(|name| name.len() + 12 <= 255)
-        .map_or_else(
-            || format!("refusal-{}.reason.toml", digest(name.as_bytes())),
-            |name| format!("{name}.reason.toml"),
-        )
+    name.to_str().filter(|name| sidecar_fits(name)).map_or_else(
+        || format!("refusal-{}.reason.toml", digest(&encoded(name))),
+        |name| format!("{name}.reason.toml"),
+    )
 }
 pub(super) fn code(error: &MailError) -> &'static str {
     match error {
@@ -90,6 +119,9 @@ fn entry_code(reason: &str) -> &'static str {
         "anchor-exec" => "anchor-exec",
         "anchor-io" => "anchor-io",
         "anchor-uid-map" => "anchor-uid-map",
+        // The platform layer's storage refusals carry their detail as text.
+        #[cfg(windows)]
+        "unsafe-storage" => "unsafe-storage",
         _ => "entry-refusal",
     }
 }
@@ -100,11 +132,18 @@ pub trait RefusalReadCustody {
 }
 
 pub trait RefusalCustody: RefusalReadCustody {
+    /// Let the participant read a new, still empty receipt.
+    #[cfg(unix)]
     fn grant(&self, file: &File) -> Result<()>;
+    /// Create a receipt that lets the participant read it from its first moment.
+    #[cfg(windows)]
+    fn create(&self, staging: &Directory, name: &str) -> Result<File>;
 }
 
 pub struct HostRefusalReadCustody;
 
+/// Owner and mode decide who can write.
+#[cfg(unix)]
 impl RefusalReadCustody for HostRefusalReadCustody {
     fn protected(&self, file: &File) -> Result<bool> {
         let info = file.metadata()?;
@@ -115,9 +154,24 @@ impl RefusalReadCustody for HostRefusalReadCustody {
     }
 }
 
+/// The access rule decides who can write. Readers do not matter here, as on Unix.
+#[cfg(windows)]
+impl RefusalReadCustody for HostRefusalReadCustody {
+    fn protected(&self, file: &File) -> Result<bool> {
+        match access::verify_only_trusted_can_replace(file.as_handle(), &[Principal::current()?]) {
+            Ok(()) => Ok(true),
+            Err(AccessError::UntrustedReplacer { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn staging_owned(&self, file: &File) -> Result<bool> {
+        Ok(Principal::owner_of(file.as_handle())? == Principal::current()?)
+    }
+}
+
 fn matches_name(
     custody: &dyn RefusalReadCustody,
-    parent: &File,
+    parent: &Directory,
     name: &str,
     binding: &Binding,
 ) -> Result<bool> {
@@ -128,17 +182,15 @@ fn matches_name(
         }
         Err(error) => return Err(error),
     };
-    let info = file.metadata()?;
     Ok(custody.protected(&file)?
-        && info.dev() == binding.identity.device
-        && info.ino() == binding.identity.inode
-        && digest(&io::bounded(&file, RECORD_MAX_BYTES)?) == binding.digest)
+        && io::identified(&file)? == binding.identity
+        && digest(&io::bounded_own(&file, RECORD_MAX_BYTES)?) == binding.digest)
 }
 /// Only a service-owned inode with a protected exact binding is a sidecar.
 pub(super) fn recognized_in(
     custody: &dyn RefusalReadCustody,
     journal: &Journal,
-    outbox: &File,
+    outbox: &Directory,
     sender: &str,
     name: &OsStr,
 ) -> Result<bool> {
@@ -156,12 +208,32 @@ pub(super) fn recognized_in(
     }
     Ok(false)
 }
+/// Whether the name is taken, by a link too.
+#[cfg(unix)]
 fn exists(parent: &File, name: &str) -> Result<bool> {
     match nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(nix::errno::Errno::ENOENT) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+/// Whether the name is taken. A link refuses.
+#[cfg(windows)]
+fn exists(parent: &Directory, name: &str) -> Result<bool> {
+    Ok(io::observe(parent, Path::new(name))?.is_some())
+}
+/// Whether an entry that opens has the receipt's name; the publishing rename
+/// refuses every other one.
+#[cfg(unix)]
+#[expect(clippy::unnecessary_wraps, reason = "the Windows sibling can refuse")]
+fn occupied(outbox: &Directory, name: &str) -> Result<bool> {
+    Ok(io::child(outbox, Path::new(name), false).is_ok())
+}
+/// Whether any entry has the receipt's name. A directory and a file that another
+/// process holds do not open for reading, so the look asks for no content.
+#[cfg(windows)]
+fn occupied(outbox: &Directory, name: &str) -> Result<bool> {
+    exists(outbox, name)
 }
 fn temporary(key: &str) -> String {
     format!("reason-{}", digest(key.as_bytes()))
@@ -172,8 +244,8 @@ fn temporary(key: &str) -> String {
 pub(super) fn clear_in(
     custody: &dyn RefusalReadCustody,
     journal: &Journal,
-    outbox: &File,
-    staging: &File,
+    outbox: &Directory,
+    staging: &Directory,
     sender: &str,
     name: &OsStr,
 ) -> Result<()> {
@@ -190,33 +262,20 @@ pub(super) fn clear_in(
                 "unsafe-storage: refusal sidecar replaced by actor",
             ));
         }
-        renameat2(
-            outbox,
-            binding.sidecar.as_str(),
-            staging,
-            claimed.as_str(),
-            RenameFlags::RENAME_NOREPLACE,
-        )?;
-        outbox.sync_all()?;
-        staging.sync_all()?;
+        io::transfer(outbox, &binding.sidecar, staging, &claimed)?;
+        io::sync_directory(outbox)?;
+        io::sync_directory(staging)?;
     }
     if exists(staging, &claimed)? {
         if !matches_name(custody, staging, &claimed, &binding)? {
-            renameat2(
-                staging,
-                claimed.as_str(),
-                outbox,
-                binding.sidecar.as_str(),
-                RenameFlags::RENAME_NOREPLACE,
-            )?;
-            outbox.sync_all()?;
-            staging.sync_all()?;
+            io::transfer(staging, &claimed, outbox, &binding.sidecar)?;
+            io::sync_directory(outbox)?;
+            io::sync_directory(staging)?;
             return Err(MailError::Invalid(
                 "unsafe-storage: sidecar changed during cleanup",
             ));
         }
-        unlinkat(staging, claimed.as_str(), UnlinkatFlags::NoRemoveDir)?;
-        staging.sync_all()?;
+        store::remove(staging, &claimed)?;
     }
     let temporary = temporary(&key);
     if exists(staging, &temporary)? {
@@ -225,13 +284,30 @@ pub(super) fn clear_in(
                 "unsafe-storage: refusal staging mismatch",
             ));
         }
-        unlinkat(staging, temporary.as_str(), UnlinkatFlags::NoRemoveDir)?;
-        staging.sync_all()?;
+        store::remove(staging, &temporary)?;
     }
     journal.remove_private(journal.publication_root(), &key)
 }
 
-fn raw_name(value: &str) -> Result<std::ffi::OsString> {
+/// Rebuild one component from its exact bytes.
+#[cfg(unix)]
+fn decoded(bytes: &[u8]) -> Option<OsString> {
+    (!bytes.is_empty() && !bytes.contains(&0) && !bytes.contains(&b'/'))
+        .then(|| OsStr::from_bytes(bytes).to_owned())
+}
+/// Rebuild one component from its 16-bit units. Both separators would leave it.
+#[cfg(windows)]
+fn decoded(bytes: &[u8]) -> Option<OsString> {
+    let (units, odd) = bytes.as_chunks::<2>();
+    let units = units
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect::<Vec<_>>();
+    let excluded = [0, u16::from(b'/'), u16::from(b'\\')];
+    (odd.is_empty() && !units.is_empty() && !units.iter().any(|unit| excluded.contains(unit)))
+        .then(|| OsString::from_wide(&units))
+}
+fn raw_name(value: &str) -> Result<OsString> {
     if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(MailError::Invalid("refusal filename encoding"));
     }
@@ -242,18 +318,21 @@ fn raw_name(value: &str) -> Result<std::ffi::OsString> {
                 .map_err(|_| MailError::Invalid("refusal filename encoding"))
         })
         .collect::<Result<Vec<_>>>()?;
-    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'/') {
-        return Err(MailError::Invalid("refusal filename component"));
-    }
-    Ok(OsStr::from_bytes(&bytes).to_owned())
+    decoded(&bytes).ok_or(MailError::Invalid("refusal filename component"))
+}
+
+/// Whether a source holds other bytes than its receipt describes. An unreadable
+/// source counts as unchanged.
+fn source_changed(file: &File, prior: &str) -> bool {
+    io::bounded(file, super::journal::MAX_LETTER_BYTES).is_ok_and(|bytes| prior != digest(&bytes))
 }
 
 /// Reconcile withdrawn/changed sources and service-only unpublished projections.
 pub(super) fn maintain_in(
     custody: &dyn RefusalReadCustody,
     journal: &Journal,
-    outbox: &File,
-    staging: &File,
+    outbox: &Directory,
+    staging: &Directory,
     sender: &str,
 ) -> Result<()> {
     let pending = journal
@@ -269,12 +348,17 @@ pub(super) fn maintain_in(
 pub(super) fn maintain_pending_in(
     custody: &dyn RefusalReadCustody,
     journal: &Journal,
-    outbox: &File,
-    staging: &File,
+    outbox: &Directory,
+    staging: &Directory,
     sender: &str,
     pending: &std::collections::BTreeSet<(String, String)>,
 ) -> Result<()> {
     let mut temporaries = std::collections::BTreeSet::new();
+    // A lookup ignores case and refuses names that the listing still shows.
+    #[cfg(windows)]
+    let submitted = io::names(outbox)?
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
     for key in store::names(journal.publication_root())?
         .into_iter()
         .filter(|name| name.starts_with("refusal-"))
@@ -290,18 +374,15 @@ pub(super) fn maintain_pending_in(
         {
             return Err(MailError::Invalid("refusal binding mismatch"));
         }
-        let source = io::child(outbox, Path::new(&name), false);
+        let source = io::held(outbox, Path::new(&name));
+        #[cfg(windows)]
+        let absent = !submitted.contains(&name);
+        #[cfg(unix)]
         let absent = matches!(&source,Err(MailError::Io(error)) if error.kind()==std::io::ErrorKind::NotFound);
-        let changed = source
-            .as_ref()
-            .ok()
-            .and_then(|file| io::bounded(file, super::journal::MAX_LETTER_BYTES).ok())
-            .is_some_and(|bytes| {
-                binding
-                    .source_digest
-                    .as_ref()
-                    .is_some_and(|prior| *prior != digest(&bytes))
-            });
+        let changed = match (&source, &binding.source_digest) {
+            (Ok(file), Some(prior)) if !absent => source_changed(file, prior),
+            _ => false,
+        };
         if !name
             .to_str()
             .is_some_and(|name| pending.contains(&(sender.to_owned(), name.to_owned())))
@@ -318,14 +399,15 @@ pub(super) fn maintain_pending_in(
         };
         if name.starts_with("reason-") && !temporaries.contains(name) {
             let file = io::child(staging, Path::new(name), false)?;
-            let info = file.metadata()?;
-            if !custody.staging_owned(&file)? || !info.is_file() || info.nlink() != 1 {
+            if !custody.staging_owned(&file)?
+                || !file.metadata()?.is_file()
+                || !io::single_link(&file)?
+            {
                 return Err(MailError::Invalid(
                     "unsafe-storage: unbound refusal staging",
                 ));
             }
-            unlinkat(staging, name, UnlinkatFlags::NoRemoveDir)?;
-            staging.sync_all()?;
+            store::remove(staging, name)?;
         }
     }
     Ok(())
@@ -346,10 +428,28 @@ pub(super) struct Projection<'a> {
 /// is the only sidecar this operation may complete after interruption.
 pub(super) fn project(
     journal: &Journal,
-    outbox: &File,
-    staging: &File,
+    outbox: &Directory,
+    staging: &Directory,
     projection: Projection<'_>,
 ) -> Result<()> {
+    let (temporary, name) = bind(journal, outbox, staging, projection)?;
+    io::transfer(staging, &temporary, outbox, &name)?;
+    #[cfg(test)]
+    boundary(4)?;
+    io::sync_directory(outbox)?;
+    io::sync_directory(staging)?;
+    #[cfg(test)]
+    boundary(5)?;
+    Ok(())
+}
+
+/// Write and bind the receipt in staging; return its staged and its final name.
+pub(super) fn bind(
+    journal: &Journal,
+    outbox: &Directory,
+    staging: &Directory,
+    projection: Projection<'_>,
+) -> Result<(String, String)> {
     clear_in(
         projection.custody,
         journal,
@@ -366,7 +466,7 @@ pub(super) fn project(
         projection.sender,
     )?;
     let name = sidecar(projection.name);
-    if io::child(outbox, Path::new(&name), false).is_ok() {
+    if occupied(outbox, &name)? {
         return Err(MailError::Invalid(
             "unsafe-storage: sidecar destination collision",
         ));
@@ -374,7 +474,7 @@ pub(super) fn project(
     let reason = Sidecar {
         version: 1,
         filename: projection.name.to_str().map(str::to_owned),
-        filename_hex: hex(projection.name.as_bytes()),
+        filename_hex: hex(&encoded(projection.name)),
         bytes: projection.observation.as_ref().map(|value| value.0),
         digest: projection.observation.as_ref().map(|value| value.1.clone()),
         code: projection.code.into(),
@@ -395,52 +495,32 @@ pub(super) fn project(
     }
     let key = key(projection.sender, projection.name);
     let temporary = temporary(&key);
-    let mut file = File::from(openat2(
-        staging,
-        temporary.as_str(),
-        OpenHow::new()
-            .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
-            .mode(Mode::S_IRUSR | Mode::S_IWUSR)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    )?);
+    #[cfg(unix)]
+    let mut file = io::create_new(staging, &temporary)?;
+    #[cfg(windows)]
+    let mut file = projection.custody.create(staging, &temporary)?;
     #[cfg(test)]
     boundary(1)?;
+    #[cfg(unix)]
     projection.custody.grant(&file)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    staging.sync_all()?;
+    io::sync_directory(staging)?;
     #[cfg(test)]
     boundary(2)?;
-    let info = file.metadata()?;
     let binding = Binding {
         version: 1,
         sender: projection.sender.into(),
-        source_hex: hex(projection.name.as_bytes()),
+        source_hex: hex(&encoded(projection.name)),
         sidecar: name.clone(),
-        identity: Identity {
-            device: info.dev(),
-            inode: info.ino(),
-        },
+        identity: io::identified(&file)?,
         digest: digest(&bytes),
         source_digest: reason.digest,
     };
     journal.write_private(journal.publication_root(), &key, &binding, false)?;
     #[cfg(test)]
     boundary(3)?;
-    renameat2(
-        staging,
-        temporary.as_str(),
-        outbox,
-        name.as_str(),
-        RenameFlags::RENAME_NOREPLACE,
-    )?;
-    #[cfg(test)]
-    boundary(4)?;
-    outbox.sync_all()?;
-    staging.sync_all()?;
-    #[cfg(test)]
-    boundary(5)?;
-    Ok(())
+    Ok((temporary, name))
 }
 
 #[cfg(test)]
@@ -452,3 +532,7 @@ fn boundary(point: u8) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+#[path = "refusal_windows_tests.rs"]
+mod tests;

@@ -1,19 +1,36 @@
 //! The host registry supplies loops; only the loop-owned mail file supplies workers.
-use super::journal::{MailError, Result, digest};
+#[cfg(unix)]
+use super::journal::digest;
+use super::journal::{MailError, Result};
+#[cfg(unix)]
 use super::publication::{Durability, Endpoint};
 use super::refusal::{HostRefusalReadCustody, RefusalReadCustody};
-use super::{
-    Address, acl,
-    configuration::{Configuration, WorkerState},
-    io,
-};
+use super::{Address, configuration::WorkerState};
+#[cfg(unix)]
+use super::{acl, configuration::Configuration, io};
+#[cfg(unix)]
 use crate::{LoopRecord, Registry, allocations::Allocations};
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+
+#[cfg(windows)]
+#[path = "directory_windows.rs"]
+mod host;
+#[cfg(windows)]
+pub(super) use host::{
+    Actor, Decision, Directory, Snapshot, configuration_file, loop_identity, mail_home,
+    verify_outbox, worker_identity,
+};
 
 /// Implementation bound on loop mail configuration; the specification declares no maximum.
 pub(super) const MAX_CONFIGURATION_BYTES: u64 = 1_048_576;
@@ -25,6 +42,7 @@ fn directory_bound(error: MailError, reason: &'static str) -> MailError {
     }
 }
 
+#[cfg(unix)]
 fn inventory_failure(error: MailError, label: &str, failures: &mut Vec<String>) -> Result<()> {
     if matches!(error, MailError::Entry(_)) {
         return Err(error);
@@ -33,6 +51,7 @@ fn inventory_failure(error: MailError, label: &str, failures: &mut Vec<String>) 
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) struct Snapshot {
     pub config: Configuration,
     pub digest: String,
@@ -44,6 +63,7 @@ pub(super) struct Snapshot {
     service: u32,
     owner: u32,
 }
+#[cfg(unix)]
 impl Snapshot {
     fn open(row: &LoopRecord, service: u32) -> Result<Self> {
         Self::open_with(row, service, None)
@@ -124,6 +144,7 @@ impl Snapshot {
         Ok(())
     }
 }
+#[cfg(unix)]
 fn held_file(anchor: &crate::anchor::Anchor, path: &Path, search: bool) -> Result<File> {
     let (_, descriptor) = anchor.relay()?;
     let root = File::from(descriptor);
@@ -133,6 +154,7 @@ fn held_file(anchor: &crate::anchor::Anchor, path: &Path, search: bool) -> Resul
         io::child(&root, path, true)
     }
 }
+#[cfg(unix)]
 fn snapshot_file(
     path: &Path,
     home: &Path,
@@ -161,11 +183,13 @@ fn snapshot_file(
         io::absolute(path, false)
     }
 }
+#[cfg(unix)]
 pub(super) struct LoopCustody {
     pub row: LoopRecord,
     pub storage: Arc<crate::anchor::Anchor>,
     pub private: Arc<crate::anchor::Anchor>,
 }
+#[cfg(unix)]
 impl LoopCustody {
     fn open(&self, path: &Path, search: bool) -> Result<File> {
         let relative = path
@@ -182,6 +206,7 @@ impl LoopCustody {
         )
     }
 }
+#[cfg(unix)]
 fn storage_file(path: &Path, custody: Option<&LoopCustody>, search: bool) -> Result<File> {
     custody.map_or_else(
         || {
@@ -195,6 +220,7 @@ fn storage_file(path: &Path, custody: Option<&LoopCustody>, search: bool) -> Res
     )
 }
 
+#[cfg(unix)]
 pub(super) struct Actor {
     pub endpoint: Endpoint,
     pub outbox: File,
@@ -204,6 +230,7 @@ pub(super) struct Actor {
     pub group: u32,
     pub active: bool,
 }
+#[cfg(unix)]
 pub(super) struct Directory {
     pub configuration: Option<Arc<crate::anchor::Anchor>>,
     pub home: PathBuf,
@@ -258,6 +285,7 @@ impl KeyedInventory {
 pub(super) fn refusal_read_custody(_sender: &str) -> &'static dyn RefusalReadCustody {
     &HostRefusalReadCustody
 }
+#[cfg(unix)]
 pub(super) struct Decision {
     configuration: Option<Arc<crate::anchor::Anchor>>,
     pub registry_digest: String,
@@ -265,6 +293,7 @@ pub(super) struct Decision {
     registry_path: PathBuf,
     registry_identity: (u64, u64),
 }
+#[cfg(unix)]
 impl Decision {
     pub fn current(&self) -> Result<()> {
         let file = configuration_file(&self.registry_path, self.configuration.as_deref())?;
@@ -291,6 +320,7 @@ impl Decision {
             .collect()
     }
 }
+#[cfg(unix)]
 fn configuration_file(path: &Path, anchor: Option<&crate::anchor::Anchor>) -> Result<File> {
     if let Some(anchor) = anchor {
         let name = path
@@ -345,6 +375,10 @@ impl Directory {
             .map_err(|_| MailError::Invalid("invalid-directory: recipient address"))?;
         self.decision(&sender, &recipient)
     }
+}
+
+#[cfg(unix)]
+impl Directory {
     pub(super) fn watch_configuration(
         &self,
         notifications: &mut super::notify::Notifications,
@@ -833,12 +867,19 @@ fn inventory_trace(loops: usize, actors: usize, skipped: usize, retired: usize) 
     tracing::debug!(loops, actors, skipped, retired, "inventory refreshed");
 }
 
+#[cfg(unix)]
 const fn admission_action(error: &MailError) -> &'static str {
     if matches!(error, MailError::Entry(_)) {
         "refused"
     } else {
         "skipped"
     }
+}
+
+/// No refusal of one endpoint ends the scan on this host, whatever its kind.
+#[cfg(windows)]
+const fn admission_action(_error: &MailError) -> &'static str {
+    "skipped"
 }
 
 fn observe_admission(result: &Result<()>, loop_name: &str, address: &str, kind: &str) {
@@ -850,11 +891,12 @@ fn observe_admission(result: &Result<()>, loop_name: &str, address: &str, kind: 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "configuration_tests.rs"]
 mod tests;
 
 /// Recheck the held outbox at admission rather than trusting scan-time metadata.
+#[cfg(unix)]
 pub(super) fn verify_outbox(outbox: &File, uid: u32, service: u32, active: bool) -> Result<()> {
     let info = outbox.metadata()?;
     if info.uid() != uid || info.gid() != uid || info.mode() & 0o007 != 0 {
@@ -871,5 +913,5 @@ pub(super) fn verify_outbox(outbox: &File, uid: u32, service: u32, active: bool)
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use tests::bounded;

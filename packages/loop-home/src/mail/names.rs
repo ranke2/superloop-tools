@@ -1,14 +1,20 @@
 //! The single lexical identity production from ``reg:mail:identity-names``.
 
 use std::fmt;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 
 /// Admit exactly a lowercase ASCII letter or digit followed by letters, digits
-/// or hyphens. Filesystem limits are checked when opening the complete endpoint.
+/// or hyphens.
+///
+/// Filesystem limits are checked when opening the complete endpoint. On Windows,
+/// ``validate_name`` and the worker birth check them first.
 #[must_use]
 pub fn valid_identity_name(name: &str) -> bool {
     name.as_bytes()
@@ -122,7 +128,7 @@ impl AddressDomain for HostAddressDomain {
         address: &str,
         instant: &super::instant::Instant,
     ) -> Result<String, NameError> {
-        Ok(format!("{address}.{instant}.letter"))
+        Ok(format!("{address}.{}.letter", instant.component()))
     }
 }
 
@@ -181,6 +187,7 @@ impl Address {
     /// # Errors
     /// Reports an unavailable endpoint, retaining the filesystem error (including
     /// an unrepresentable component or path); it never reclassifies a valid name.
+    #[cfg(unix)]
     pub fn open_mailbox(&self, loops_root: &File) -> io::Result<File> {
         openat2(
             loops_root,

@@ -1,4 +1,5 @@
 //! Public owner-side driver entry with isolated executable stand-ins.
+#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
