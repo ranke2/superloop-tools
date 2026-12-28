@@ -73,6 +73,11 @@ impl Runner for ScriptedRunner {
             wall: Duration::from_millis(5),
         })
     }
+
+    #[cfg(windows)]
+    fn require_program(&self, _name: &str) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 pub(super) fn missing_surface_replies(account: &str) -> Vec<Reply> {

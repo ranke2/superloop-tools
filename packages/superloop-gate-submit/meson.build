@@ -3,6 +3,7 @@ pkg_superloop_gate_submit_rust = files(
   'src/lib.rs',
   'tests/subprocess_contract.rs',
   'tests/support/mod.rs',
+  'tests/windows_contract.rs',
 )
 
 pkg_superloop_gate_submit_prose = files(
@@ -68,6 +69,8 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-gate-submit/tests/subprocess_contract.rs:\"/bin/bash\"#1","caller":"superloop-gate-submit","owner":"SUPERLOOPGATESUBMIT","selector":"\"/bin/bash\"","callee":"external:/bin/bash","lookup":"configured-external","contract":"Bash script or command execution with the supplied arguments, streams and exit status"}
 {"kind":"call","site":"packages/superloop-gate-submit/tests/subprocess_contract.rs:\"/bin/bash\"#2","caller":"superloop-gate-submit","owner":"SUPERLOOPGATESUBMIT","selector":"\"/bin/bash\"","callee":"external:/bin/bash","lookup":"configured-external","contract":"Bash script or command execution with the supplied arguments, streams and exit status"}
 {"kind":"call","site":"packages/superloop-gate-submit/tests/support/mod.rs:env ! (\"CARGO_BIN_EXE_superloop-gate-submit\")#1","caller":"superloop-gate-submit","owner":"SUPERLOOPGATESUBMIT","selector":"env ! (\"CARGO_BIN_EXE_superloop-gate-submit\")","callee":"bin/superloop-gate-submit","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-gate-submit"}
+{"kind":"call","site":"packages/superloop-gate-submit/tests/windows_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-gate-submit\")#1","caller":"superloop-gate-submit","owner":"SUPERLOOPGATESUBMIT","selector":"env ! (\"CARGO_BIN_EXE_superloop-gate-submit\")","callee":"bin/superloop-gate-submit","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-gate-submit"}
+{"kind":"call","site":"packages/superloop-gate-submit/tests/windows_contract.rs:\"git\"#1","caller":"superloop-gate-submit","owner":"SUPERLOOPGATESUBMIT","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
 ''']
 
 dependency_ledger += ['''
@@ -78,9 +81,9 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-gate-submit/meson.build:custom_target#1","sha256":"af0e53df6cc66e091d58a08e602b4b79a8dfb4c60021b9c52a5401176d8c3791","caller":"meson:superloop-gate-submit","owner":"superloop-gate-submit","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"108d5a6714b2e09b889d6232581814357aa0593188707984d3470b42a2b42723"}
+{"kind":"meson-call","site":"packages/superloop-gate-submit/meson.build:custom_target#1","sha256":"af0e53df6cc66e091d58a08e602b4b79a8dfb4c60021b9c52a5401176d8c3791","caller":"meson:superloop-gate-submit","owner":"superloop-gate-submit","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"6a181956545559b63465ca235b56de0d055938b2c68a3ac6d243dbc3782d31f0"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-gate-submit/meson.build:find_program#1","caller":"meson:superloop-gate-submit","owner":"superloop-gate-submit","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"108d5a6714b2e09b889d6232581814357aa0593188707984d3470b42a2b42723"}
+{"kind":"meson-call","site":"packages/superloop-gate-submit/meson.build:find_program#1","caller":"meson:superloop-gate-submit","owner":"superloop-gate-submit","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"6a181956545559b63465ca235b56de0d055938b2c68a3ac6d243dbc3782d31f0"}
 ''']

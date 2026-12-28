@@ -37,6 +37,7 @@ fn fictional_loop_output() -> LoopOutputInput {
 }
 
 /// ´test:crate:loop-keygen-existing-file-refusal-uses-runner-probe´
+#[cfg(unix)]
 #[test]
 fn loop_keygen_existing_file_refusal_uses_runner_probe() {
     let path = "/keys/example-loop_ed25519";
@@ -213,7 +214,7 @@ fn check_missing_account_exits_zero_with_report() {
             .expect("UTF-8 report")
             .contains("exists: no")
     );
-    assert_eq!(error, Vec::new());
+    assert_eq!(error, b"");
     runner.assert_done();
 }
 
@@ -295,11 +296,12 @@ fn loop_keygen_help_is_stable_and_runs_no_commands() {
     ] {
         assert!(String::from_utf8_lossy(&output).contains(variable));
     }
-    assert_eq!(error, Vec::new());
+    assert_eq!(error, b"");
     assert_eq!(runner.commands, Vec::new());
 }
 
 /// ´test:crate:loop-keygen-happy-path-uses-only-scripted-commands´
+#[cfg(unix)]
 #[test]
 fn loop_keygen_happy_path_uses_only_scripted_commands() {
     let paths = [
@@ -354,6 +356,61 @@ fn loop_keygen_happy_path_uses_only_scripted_commands() {
             .filter(|command| command.mutation)
             .count(),
         2
+    );
+    runner.assert_done();
+}
+
+/// ´test:crate:windows-loop-keygen-refuses-existing-file-without-commands´
+#[cfg(windows)]
+#[test]
+fn windows_loop_keygen_refuses_existing_file_without_commands() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let existing = fixture.path().join("example-loop-codex_ed25519.pub");
+    std::fs::write(&existing, "kept\n").expect("existing key");
+    let mut runner = ScriptedRunner::default();
+    let options = LoopOptions {
+        loop_name: String::from("example-loop"),
+        directory: fixture.path().into(),
+    };
+    let error = run_loop_keygen_with_input(
+        &options,
+        &fictional_loop_output(),
+        &mut runner,
+        &mut Vec::new(),
+    )
+    .expect_err("existing key path is refused");
+    assert_eq!((error.class(), error.status()), ("path_exists", 3));
+    assert!(
+        error
+            .diagnostic("account keygen")
+            .contains("example-loop-codex_ed25519.pub")
+    );
+    assert_eq!(runner.commands, Vec::new());
+    assert_eq!(std::fs::read(&existing).expect("existing key"), b"kept\n");
+}
+
+/// ´test:crate:windows-installed-key-fingerprint-reads-standard-input´
+#[cfg(windows)]
+#[test]
+fn windows_installed_key_fingerprint_reads_standard_input() {
+    let state = crate::AccountState {
+        name: String::from("example-loop"),
+        exists: true,
+        authorized_text: String::from(KEY),
+        ..crate::AccountState::default()
+    };
+    let mut runner = ScriptedRunner::new(vec![Reply::success(
+        "fingerprint-example-loop-1",
+        b"256 SHA256:example test@host (ED25519)\r\n".to_vec(),
+    )]);
+    let mut output = Vec::new();
+    crate::report::write_account_report(&state, &mut runner, &mut output).expect("report");
+    assert_eq!(runner.commands[0].argv, ["ssh-keygen", "-lf", "-"]);
+    assert_eq!(runner.commands[0].input, KEY.as_bytes());
+    assert!(
+        String::from_utf8(output)
+            .expect("UTF-8 report")
+            .ends_with("    1: 256 SHA256:example test@host (ED25519)\n")
     );
     runner.assert_done();
 }

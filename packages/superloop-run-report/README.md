@@ -22,8 +22,10 @@ Availability uses the deployed script's `df -h --output=avail` representation. W
 
 ## Exit behavior · `sec:runreport:exit-behavior`
 
-An ordinary child exit is passed through unchanged, including status 1 and 2. Following the workspace `superloop-execwrap` foundation, signal death is represented honestly as `128 + signal`; for example, `SIGTERM` produces report status and wrapper status 143. A missing executable has no child status and returns the conventional spawn status 127, while other spawn failures return 126. An empty command is wrapper usage status 2, and an otherwise unclassifiable wrapper setup failure is status 125. Every one of these paths attempts the same terminal report line.
+An ordinary child exit is passed through unchanged, including status 1 and 2. Following the workspace `superloop-execwrap` foundation, signal death is represented honestly as `128 + signal`; for example, `SIGTERM` produces report status and wrapper status 143. A missing executable has no child status and returns the conventional spawn status 127, while other spawn failures return 126. An empty command is wrapper usage status 2, and an otherwise unclassifiable wrapper setup failure is status 125. Every one of these paths attempts the same terminal report line. The Windows refusal below is the one exception.
 
 `superloop-execwrap` is used only for child launch, stream relay, wait, and signal normalization. Its routing features remain disabled, which preserves the deployed wrapper's direct child streams and avoids duplicating the workspace's subprocess semantics.
+
+The wrapper measures a Linux compute node and runs only there. On Windows every argument vector other than a sole `--version`, the empty one included, is refused with `host-unsupported: superloop-run-report requires a Linux compute node` on standard error and status 2. No child is started, no mount variable is read and no report line is written; `--version` answers as on Linux. The library has no items there.
 
 The complete command surface is `--version` or `COMMAND [ARG]...`. This package remains a separate tier 2 consumer of `superloop-execwrap`; its executable is available in the build tree. Installing the gate submitter does not replace any configured server wrapper.

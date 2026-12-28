@@ -6,15 +6,25 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, Output, Stdio};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
+#[cfg(unix)]
 use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
 use nix::unistd::Pid;
 
 use crate::{resolve_tag, run_git, validate_checkout, validate_repository, write_terminal_report};
@@ -246,6 +256,7 @@ fn destination(request: &CutRequest<'_>) -> Result<PathBuf, CutError> {
 /// Refuses an unclean source, invalid manifest, missing licence, invalid identity,
 /// unsafe output, unsupported Git entry, moved tag, or failed publication.
 pub fn cut(request: CutRequest<'_>) -> Result<CutReport, CutError> {
+    crate::admit_host(crate::HostCommand::Cut).map_err(|error| CutError(error.to_string()))?;
     let (name, email) = author(request.author)?;
     let message = publication_message(request.public_tag, request.message)?;
     if request.tag_message.is_some() && request.public_tag.is_none() {
@@ -1745,18 +1756,35 @@ pub fn write_projection(stage: &Path, projected: &Projection) -> Result<(usize, 
     }
     batch_git(stage, &["update-index", "-z", "--index-info"], &index)?;
     for (path, (mode, content)) in projected {
-        let target = stage.join(path);
-        if mode == "120000" {
-            fs::remove_file(&target)?;
-            symlink(std::ffi::OsStr::from_bytes(content), &target)?;
-        } else {
-            fs::set_permissions(
-                &target,
-                fs::Permissions::from_mode(if mode == "100755" { 0o755 } else { 0o644 }),
-            )?;
-        }
+        restore_entry(&stage.join(path), mode, content)?;
     }
     Ok((projected.len(), bytes))
+}
+
+/// Give a staged file the symbolic-link or permission form of its Git mode.
+#[cfg(unix)]
+fn restore_entry(target: &Path, mode: &str, content: &[u8]) -> Result<(), CutError> {
+    if mode == "120000" {
+        fs::remove_file(target)?;
+        symlink(std::ffi::OsStr::from_bytes(content), target)?;
+    } else {
+        fs::set_permissions(
+            target,
+            fs::Permissions::from_mode(if mode == "100755" { 0o755 } else { 0o644 }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Give a staged file the symbolic-link or permission form of its Git mode.
+///
+/// Windows files carry no Unix mode, so a projected tree cannot take its
+/// declared form and the projection refuses.
+#[cfg(windows)]
+fn restore_entry(_target: &Path, mode: &str, _content: &[u8]) -> Result<(), CutError> {
+    Err(CutError(format!(
+        "host-unsupported: projection requires Git file mode {mode}"
+    )))
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1837,6 +1865,7 @@ enum CitationSurface {
     Unpublished,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct CitationFailure {
     reason: String,
@@ -1846,6 +1875,7 @@ struct CitationFailure {
 
 const CITATION_LINTER_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(unix)]
 fn citation_output(mut child: Child, bound: Duration) -> Result<Output, CitationFailure> {
     let started = Instant::now();
     let mut stdout = Vec::new();
@@ -1900,6 +1930,7 @@ fn citation_output(mut child: Child, bound: Duration) -> Result<Output, Citation
     }
 }
 
+#[cfg(unix)]
 fn citation_chunk(reader: &mut impl io::Read, bytes: &mut Vec<u8>) -> Result<bool, String> {
     let mut chunk = [0; 8192];
     match reader.read(&mut chunk) {
@@ -1931,6 +1962,32 @@ fn resolved_sites(
     let linter =
         fs::canonicalize(linter).map_err(|_| refuse("unreadable citation-sites linter"))?;
     let scratch = historical_tree(root, commit)?;
+    let stdout = citation_report(
+        linter,
+        scratch,
+        bound,
+        #[cfg(test)]
+        ready_marker,
+    )?;
+    let report: CitationSites =
+        serde_json::from_slice(&stdout).map_err(|_| refuse("invalid citation-sites JSON"))?;
+    if report.namespace != "class.linter.citation-sites" || report.version != [1, 0, 0] {
+        return Err(refuse("unknown citation-sites protocol"));
+    }
+    Ok(report)
+}
+
+/// Run the citation-sites linter over a scratch tree and return its output.
+///
+/// The linter leads its own process group, so a deadline ends it together
+/// with every descendant. A refusal retains the scratch tree and both streams.
+#[cfg(unix)]
+fn citation_report(
+    linter: PathBuf,
+    scratch: tempfile::TempDir,
+    bound: Duration,
+    #[cfg(test)] ready_marker: Option<&Path>,
+) -> Result<Vec<u8>, CutError> {
     let child = Command::new(linter)
         .arg("citation-sites")
         .arg("--root")
@@ -1955,8 +2012,8 @@ fn resolved_sites(
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let output = match citation_output(child, bound) {
-        Ok(output) if output.status.success() => output,
+    match citation_output(child, bound) {
+        Ok(output) if output.status.success() => Ok(output.stdout),
         result => {
             let (reason, stdout, stderr) = match result {
                 Ok(output) => (
@@ -1969,18 +2026,28 @@ fn resolved_sites(
             let retained = scratch.keep();
             fs::write(retained.join("citation-sites.stdout"), stdout)?;
             fs::write(retained.join("citation-sites.stderr"), stderr)?;
-            return Err(refuse(&format!(
+            Err(refuse(&format!(
                 "{reason}; diagnostic scratch={}",
                 retained.display()
-            )));
+            )))
         }
-    };
-    let report: CitationSites = serde_json::from_slice(&output.stdout)
-        .map_err(|_| refuse("invalid citation-sites JSON"))?;
-    if report.namespace != "class.linter.citation-sites" || report.version != [1, 0, 0] {
-        return Err(refuse("unknown citation-sites protocol"));
     }
-    Ok(report)
+}
+
+/// Run the citation-sites linter over a scratch tree and return its output.
+///
+/// The standard library cannot end a Windows process together with its
+/// descendants, so the deadline cannot be kept and the linter is not started.
+#[cfg(windows)]
+fn citation_report(
+    _linter: PathBuf,
+    _scratch: tempfile::TempDir,
+    _bound: Duration,
+    #[cfg(test)] _ready_marker: Option<&Path>,
+) -> Result<Vec<u8>, CutError> {
+    Err(refuse(
+        "host-unsupported: citation-sites requires a process group deadline",
+    ))
 }
 
 fn unpublished_register<'a>(
@@ -2355,11 +2422,17 @@ pub fn write_cut_report<W: io::Write>(
 
 #[cfg(test)]
 mod guard_tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt as _;
+    #[cfg(unix)]
     use std::path::Path;
+    #[cfg(unix)]
     use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     /// ´test:unit:route-citation-timeout-is-pinned´
     #[test]
@@ -2372,6 +2445,7 @@ mod guard_tests {
     /// # Panics
     /// Panics only if the fixture cannot be built or the timeout loses its refusal or evidence.
     /// ´test:unit:resolved-sites-timeout-retains-diagnostics-and-reaps-group´
+    #[cfg(unix)]
     #[test]
     fn resolved_sites_timeout_retains_diagnostics_and_reaps_group() {
         let root = tempfile::tempdir().expect("repository fixture");
@@ -2451,6 +2525,7 @@ mod guard_tests {
         std::fs::remove_dir_all(diagnostic).expect("retained scratch cleanup");
     }
 
+    #[cfg(unix)]
     fn citation_fixture(script: &str) -> (tempfile::TempDir, Child) {
         let root = tempfile::tempdir().expect("fixture");
         let child = Command::new("/bin/sh")
@@ -2479,6 +2554,7 @@ mod guard_tests {
     /// # Panics
     /// Panics only if fixture IO fails or a timed-out process remains running.
     /// ´test:unit:citation-deadline-reaps-the-invocation-group´
+    #[cfg(unix)]
     #[test]
     fn citation_deadline_reaps_the_invocation_group() {
         for script in [
@@ -2524,6 +2600,7 @@ mod guard_tests {
     /// # Panics
     /// Panics only if fixture IO fails or successful stream bytes change.
     /// ´test:unit:citation-collection-drains-both-streams´
+    #[cfg(unix)]
     #[test]
     fn citation_collection_drains_both_streams() {
         let (root, child) = citation_fixture(
@@ -2539,6 +2616,53 @@ mod guard_tests {
         assert_eq!(output.stdout, stdout_chunk.repeat(32));
         assert_eq!(output.stderr, stderr_chunk.repeat(32));
         drop(root);
+    }
+
+    /// A projected entry refuses by its Git mode and leaves the staged file alone.
+    ///
+    /// # Panics
+    /// Panics only if fixture IO fails, a mode is accepted, or the staged file changes.
+    /// ´test:unit:windows-projection-entry-refuses-by-git-mode´
+    #[cfg(windows)]
+    #[test]
+    fn windows_projection_entry_refuses_by_git_mode() {
+        let root = tempfile::tempdir().expect("fixture");
+        let target = root.path().join("entry");
+        std::fs::write(&target, "staged bytes").expect("staged fixture");
+        for mode in ["100644", "100755", "120000"] {
+            assert_eq!(
+                super::restore_entry(&target, mode, b"other bytes")
+                    .expect_err("a Git mode must refuse")
+                    .to_string(),
+                format!("cut refused: host-unsupported: projection requires Git file mode {mode}")
+            );
+        }
+        assert_eq!(
+            std::fs::read(&target).expect("staged bytes"),
+            b"staged bytes"
+        );
+    }
+
+    /// The citation report refuses by name before it starts the linter.
+    ///
+    /// # Panics
+    /// Panics only if fixture IO fails or the refusal loses its wording.
+    /// ´test:unit:windows-citation-report-refuses-without-a-process-group´
+    #[cfg(windows)]
+    #[test]
+    fn windows_citation_report_refuses_without_a_process_group() {
+        // An absent linter tells this refusal apart from a failed start.
+        let error = super::citation_report(
+            std::path::PathBuf::from("absent-linter"),
+            tempfile::tempdir().expect("scratch fixture"),
+            Duration::from_secs(1),
+            None,
+        )
+        .expect_err("a citation report must refuse");
+        assert_eq!(
+            error.to_string(),
+            "cut refused: host-unsupported: citation-sites requires a process group deadline"
+        );
     }
 
     use super::{cut_burn_register, guard_unpublished};

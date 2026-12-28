@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use superloop_machine_output::{ControlPlaneFields, ExitClass, parse_args_from};
 use superloop_pack::{
-    BuildRequest, VerifyRequest, build, verify, write_build_report, write_verify_report,
+    BuildRequest, HostCommand, VerifyRequest, admit_host, build, verify, write_build_report,
+    write_verify_report,
 };
 
 const USAGE_DIAGNOSTIC: &[u8] = b"superloop-pack: usage_error: invalid command-line arguments\n";
@@ -95,6 +96,19 @@ enum PackCommand {
     },
 }
 
+impl PackCommand {
+    /// Host dependency of the command, absent for one that every host carries.
+    const fn host_command(&self) -> Option<HostCommand> {
+        match self {
+            Self::Replay(_) => Some(HostCommand::Replay),
+            Self::Release(_) => Some(HostCommand::Release),
+            Self::Cut { .. } => Some(HostCommand::Cut),
+            Self::StageVerify { .. } => Some(HostCommand::StageVerify),
+            Self::Build { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct ReleaseArgs {
     #[arg(long)]
@@ -169,6 +183,14 @@ fn run_main(started: Instant) -> ExitCode {
         Ok(args) => args,
         Err(exit) => return publish_parse_exit(exit, started.elapsed()),
     };
+    if let Some(Err(refusal)) = args.command.host_command().map(admit_host) {
+        return publish_control_text(
+            refusal.to_string().as_bytes(),
+            started.elapsed(),
+            ExitClass::Usage.code(),
+            "refused",
+        );
+    }
     run_command(args.command, started)
 }
 

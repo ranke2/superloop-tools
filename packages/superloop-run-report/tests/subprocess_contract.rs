@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::process::{Command, Output};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_superloop-run-report");

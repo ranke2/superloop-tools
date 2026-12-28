@@ -1,6 +1,7 @@
 //! The loop registry: one `*.env` file per loop naming the loop and the
 //! working directory its sessions are recorded under.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -67,6 +68,22 @@ pub fn project_slug(cwd: &str) -> String {
         .collect()
 }
 
+/// The form in which two folder or file names are compared: the name itself,
+/// since the host tells names apart by their bytes.
+#[cfg(unix)]
+pub(crate) const fn folder_key(name: &str) -> Cow<'_, str> {
+    Cow::Borrowed(name)
+}
+
+/// The form in which two folder or file names are compared: lower case, since
+/// the host takes names that differ only in case for one, and the harness
+/// records the drive letter in either. A slug and every name the program
+/// writes hold ASCII alone.
+#[cfg(windows)]
+pub(crate) fn folder_key(name: &str) -> Cow<'_, str> {
+    Cow::Owned(name.to_ascii_lowercase())
+}
+
 /// The loop's own project folder followed by its worktree folders in name
 /// order.
 ///
@@ -81,7 +98,9 @@ pub fn project_folders(
     slug: &str,
     registered: &[String],
 ) -> io::Result<Vec<String>> {
-    let marker = format!("{slug}--claude-worktrees-");
+    let own = folder_key(slug);
+    let registered: Vec<_> = registered.iter().map(|slug| folder_key(slug)).collect();
+    let marker = format!("{own}--claude-worktrees-");
     let mut worktrees = Vec::new();
     for entry in fs::read_dir(projects)? {
         let entry = entry?;
@@ -89,8 +108,9 @@ pub fn project_folders(
         let Some(name) = name.to_str() else {
             continue;
         };
-        let belongs = name == slug
-            || name
+        let key = folder_key(name);
+        let belongs = key == own
+            || key
                 .strip_prefix(&marker)
                 .is_some_and(|rest| !rest.is_empty());
         if !belongs {
@@ -99,14 +119,14 @@ pub fn project_folders(
         let longest = registered
             .iter()
             .filter(|candidate| {
-                name == candidate.as_str()
-                    || name
+                key == **candidate
+                    || key
                         .strip_prefix(&format!("{candidate}--claude-worktrees-"))
                         .is_some_and(|rest| !rest.is_empty())
             })
-            .map(String::len)
+            .map(|candidate| candidate.len())
             .max();
-        if longest == Some(slug.len()) && name != slug {
+        if longest == Some(slug.len()) && key != own {
             worktrees.push(name.to_owned());
         }
     }

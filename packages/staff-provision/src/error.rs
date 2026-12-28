@@ -57,6 +57,10 @@ pub const DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
         "a changed account fails post-change verification",
     ),
     (
+        "host-unsupported",
+        "the host cannot establish a property the command requires",
+    ),
+    (
         "publication_failure",
         "the tool cannot publish its report or diagnostic",
     ),
@@ -92,6 +96,15 @@ impl ProvisionError {
             class,
             detail: detail.into(),
             status: 3,
+        }
+    }
+
+    /// Refuse a command whose required property the host cannot establish.
+    pub(crate) fn host_unsupported(command: &str, property: &str) -> Self {
+        Self {
+            class: "host-unsupported",
+            detail: format!("{command} requires {property}"),
+            status: 2,
         }
     }
 

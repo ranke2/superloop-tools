@@ -13,7 +13,7 @@ pub mod staff;
 pub mod state;
 
 pub use app::{loop_keygen_entry, staff_provision_entry};
-pub use config::{LOOP_KEYGEN_HELP, STAFF_PROVISION_HELP};
+pub use config::{LOOP_KEYGEN_HELP, STAFF_PROVISION_HELP, ssh_option_path};
 pub use error::{DIAGNOSTIC_CLASSES, ProvisionError};
 pub use planner::validate_create_prestate;
 pub use runner::{CommandOutput, CommandSpec, ProcessRunner, RunError, Runner};

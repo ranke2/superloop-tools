@@ -1,12 +1,15 @@
 # Tier 2; package.version is the version authority; release group steward.
 pkg_superloop_steward_rust = files(
   'src/cursor.rs',
+  'src/host.rs',
   'src/main.rs',
   'src/protocol.rs',
   'src/polling_tests.rs',
   'src/ssh.rs',
   'src/transcript.rs',
+  'src/windows_tests.rs',
   'tests/subprocess_contract.rs',
+  'tests/windows_contract.rs',
 )
 pkg_superloop_steward_prose = files('README.md')
 pkg_superloop_steward_toml = []
@@ -47,12 +50,16 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-steward/tests/subprocess_contract.rs:\"python3\"#1","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"\"python3\"","callee":"external:python3","lookup":"public-command","contract":"Python 3 payload execution; the caller supplies the program and its bounded input/output contract"}
 {"kind":"call","site":"packages/superloop-steward/tests/subprocess_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-steward\")#2","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"env ! (\"CARGO_BIN_EXE_superloop-steward\")","callee":"bin/superloop-steward","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-steward"}
 {"kind":"call","site":"packages/superloop-steward/tests/subprocess_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-steward\")#3","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"env ! (\"CARGO_BIN_EXE_superloop-steward\")","callee":"bin/superloop-steward","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-steward"}
+{"kind":"call","site":"packages/superloop-steward/src/ssh.rs:program#1","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"program","callee":"external:ssh","lookup":"configured-external","setting":"platform::process::system_directory","contract":"Windows system OpenSSH client as the noninteractive remote command transport; an absent client refuses"}
+{"kind":"call","site":"packages/superloop-steward/src/windows_tests.rs:\"ssh\"#1","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"\"ssh\"","callee":"external:ssh","lookup":"public-command","contract":"Program name without a path; the bounded start refuses it and runs nothing"}
+{"kind":"call","site":"packages/superloop-steward/src/windows_tests.rs:interpreter#1","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"interpreter","callee":"external:cmd","lookup":"configured-external","setting":"platform::process::system_directory","contract":"Windows command interpreter as a test child with chosen streams, exit status and descendant"}
+{"kind":"call","site":"packages/superloop-steward/tests/windows_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-steward\")#1","caller":"superloop-steward","owner":"SUPERLOOPSTEWARD","selector":"env ! (\"CARGO_BIN_EXE_superloop-steward\")","callee":"bin/superloop-steward","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-steward"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-steward/meson.build:custom_target#1","sha256":"66e294e0b8a4f1c5a35501e4dd171bc8fa8ce6c58819fc209911c47e9e948e60","caller":"meson:superloop-steward","owner":"superloop-steward","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"9f3c8ccbbcdef5fa1d8b61aacbf9e73c26892f497b04b39da321feb3e26b2458"}
+{"kind":"meson-call","site":"packages/superloop-steward/meson.build:custom_target#1","sha256":"66e294e0b8a4f1c5a35501e4dd171bc8fa8ce6c58819fc209911c47e9e948e60","caller":"meson:superloop-steward","owner":"superloop-steward","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"8f77cc8d285e93acd8168e2eeeba1f7ea48d852cba4e1decd618f46a0df20429"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-steward/meson.build:find_program#1","caller":"meson:superloop-steward","owner":"superloop-steward","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"9f3c8ccbbcdef5fa1d8b61aacbf9e73c26892f497b04b39da321feb3e26b2458"}
+{"kind":"meson-call","site":"packages/superloop-steward/meson.build:find_program#1","caller":"meson:superloop-steward","owner":"superloop-steward","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"8f77cc8d285e93acd8168e2eeeba1f7ea48d852cba4e1decd618f46a0df20429"}
 ''']

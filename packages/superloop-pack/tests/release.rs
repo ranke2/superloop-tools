@@ -1,5 +1,8 @@
 //! Built-command releases and refusal atomicity.
 
+// Windows refuses these commands; subprocess_contract.rs covers the refusals.
+#![cfg(unix)]
+
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;

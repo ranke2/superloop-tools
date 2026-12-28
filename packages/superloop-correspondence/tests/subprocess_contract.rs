@@ -1,8 +1,14 @@
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 
+#[cfg(unix)]
 const FIXTURE_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[track_caller]
@@ -22,6 +28,7 @@ fn assert_child_success_with_stdout(output: &Output, stdout: &[u8]) {
     );
 }
 
+#[cfg(unix)]
 #[track_caller]
 fn assert_child_failure(output: &Output) {
     let tail = &output.stdout[output.stdout.len().saturating_sub(512)..];
@@ -59,6 +66,7 @@ fn assert_text_omits(text: &[u8], needle: &str) {
     assert!(!text.contains(needle), "unexpected {needle:?} in {text:?}");
 }
 
+#[cfg(unix)]
 fn kill_and_capture(mut child: Child) -> Output {
     child.kill().expect("hung fixture is killed");
     child.wait_with_output().expect("hung fixture is reaped")
@@ -66,6 +74,7 @@ fn kill_and_capture(mut child: Child) -> Output {
 
 // Close our writer before any spawn; another test's fork can still hold its
 // inherited descriptor until exec, so readiness retries only ETXTBSY.
+#[cfg(unix)]
 fn write_executable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -81,10 +90,12 @@ fn write_executable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
+#[cfg(unix)]
 fn fixture_output(command: &mut Command) -> std::io::Result<std::process::Output> {
     fixture_output_after_busy(command, std::thread::yield_now)
 }
 
+#[cfg(unix)]
 fn fixture_output_after_busy(
     command: &mut Command,
     mut after_busy: impl FnMut(),
@@ -109,6 +120,7 @@ fn fixture_output_after_busy(
 
 /// # Panics
 /// Panics if the fixture cannot run, exceeds the 120-second hang bound, or exits without the named transport event.
+#[cfg(unix)]
 fn output_after_exit_event(command: &mut Command, event: impl Fn() -> bool) -> Output {
     let mut child = command
         .stdout(Stdio::piped())
@@ -144,6 +156,7 @@ fn output_after_exit_event(command: &mut Command, event: impl Fn() -> bool) -> O
 /// # Panics
 /// Panics only if the hung child's output is lost when it is killed.
 /// ´test:integration:killed-fixture-keeps-partial-output´
+#[cfg(unix)]
 #[test]
 fn killed_fixture_keeps_partial_output() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -183,6 +196,7 @@ fn killed_fixture_keeps_partial_output() {
 /// Panics only if fixture setup, executable retry or readiness verification fails.
 ///
 /// ´test:integration:fixture-readiness-retries-held-executable-writer´
+#[cfg(unix)]
 #[test]
 fn fixture_readiness_retries_held_executable_writer() {
     let f = Fixture::new();
@@ -204,10 +218,12 @@ fn fixture_readiness_retries_held_executable_writer() {
     assert_eq!(output.stdout, b"transport-ready\n");
 }
 
+#[cfg(unix)]
 struct Fixture {
     root: tempfile::TempDir,
 }
 
+#[cfg(unix)]
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -329,6 +345,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$r/$mode.reply"
     }
 }
 
+#[cfg(unix)]
 fn metadata(path: &std::path::Path) -> Vec<i128> {
     let m = fs::metadata(path).unwrap();
     vec![
@@ -348,6 +365,7 @@ fn metadata(path: &std::path::Path) -> Vec<i128> {
 }
 
 /// ´test:integration:bare-reads-and-second-caller-preserve-and-resume-shared-cursor´
+#[cfg(unix)]
 #[test]
 fn bare_reads_and_second_caller_preserve_and_resume_shared_cursor() {
     let f = Fixture::new();
@@ -373,6 +391,7 @@ fn bare_reads_and_second_caller_preserve_and_resume_shared_cursor() {
 }
 
 /// ´test:integration:failure-isolation-admin-publication-and-deadlines´
+#[cfg(unix)]
 #[test]
 fn failure_isolation_admin_publication_and_deadlines() {
     let f = Fixture::new();
@@ -412,6 +431,7 @@ fn failure_isolation_admin_publication_and_deadlines() {
 }
 
 /// ´test:integration:output-failure-unknown-alias-and-key-do-not-acknowledge´
+#[cfg(unix)]
 #[test]
 fn output_failure_unknown_alias_and_key_do_not_acknowledge() {
     let f = Fixture::new();
@@ -448,6 +468,7 @@ fn output_failure_unknown_alias_and_key_do_not_acknowledge() {
 /// # Panics
 /// Panics only if a real transport failure loses its status or diagnostic.
 /// ´test:integration:transport-failures-name-their-exit-and-diagnostic´
+#[cfg(unix)]
 #[test]
 fn transport_failures_name_their_exit_and_diagnostic() {
     let f = Fixture::new();
@@ -548,6 +569,7 @@ fn transport_failures_name_their_exit_and_diagnostic() {
 }
 
 /// ´test:integration:release-harness-keeps-all-correspondence-pins´
+#[cfg(unix)]
 #[test]
 fn release_harness_keeps_all_correspondence_pins() {
     let output = Command::new("bash")
@@ -569,6 +591,7 @@ fn release_harness_keeps_all_correspondence_pins() {
 }
 
 /// ´test:integration:empty-cursor-refuses-before-transport´
+#[cfg(unix)]
 #[test]
 fn empty_cursor_refuses_before_transport() {
     let f = Fixture::new();
@@ -590,6 +613,7 @@ fn empty_cursor_refuses_before_transport() {
 /// # Panics
 /// Panics only if fixture setup or lock, publication and recovery assertions fail.
 /// ´test:integration:cursor-lock-contention-and-killed-holder-recovery´
+#[cfg(unix)]
 #[test]
 fn cursor_lock_contention_and_killed_holder_recovery() {
     let f = Fixture::new();
@@ -654,6 +678,7 @@ fn cursor_lock_contention_and_killed_holder_recovery() {
 }
 
 /// ´test:integration:publication-is-visible-before-cursor-save´
+#[cfg(unix)]
 #[test]
 fn publication_is_visible_before_cursor_save() {
     let f = Fixture::new();
@@ -680,6 +705,7 @@ fn publication_is_visible_before_cursor_save() {
 }
 
 /// ´test:integration:argument-validation-poll-floor-and-include-aliases´
+#[cfg(unix)]
 #[test]
 fn argument_validation_poll_floor_and_include_aliases() {
     let f = Fixture::new();
@@ -759,5 +785,277 @@ fn usage_refuses_without_measuring_and_help_succeeds() {
             .output()
             .unwrap();
         assert_child_success(&output);
+    }
+}
+
+/// Contracts of the client as a Windows process. The fixture's `ssh` is a copy
+/// of the client itself, which refuses ssh's arguments with status 1.
+#[cfg(windows)]
+mod windows {
+    use super::{assert_text_contains, assert_text_omits};
+    use std::fs;
+    use std::io::BufRead as _;
+    use std::path::PathBuf;
+    use std::process::{Command, Output, Stdio};
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        keys: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("fixture directory");
+            fs::write(root.path().join("config"), "Include hosts-*\n").expect("ssh config");
+            fs::write(
+                root.path().join("hosts-fixture"),
+                "Host a* !absent\n HostName fixture.invalid\n",
+            )
+            .expect("included ssh config");
+            let keys = root.path().join("keys");
+            fs::write(&keys, "fixture host key\n").expect("known hosts");
+            fs::copy(
+                env!("CARGO_BIN_EXE_superloop-correspondence"),
+                root.path().join("ssh.exe"),
+            )
+            .expect("ssh stand-in");
+            Self { root, keys }
+        }
+
+        fn state(&self) -> PathBuf {
+            self.root.path().join("state")
+        }
+
+        fn run(&self, action: &str, arguments: &[&str]) -> Output {
+            self.command(action, arguments)
+                .output()
+                .expect("client exits")
+        }
+
+        fn command(&self, action: &str, arguments: &[&str]) -> Command {
+            let inherited = std::env::var_os("PATH").expect("PATH");
+            let path = std::env::join_paths(
+                std::iter::once(self.root.path().to_path_buf())
+                    .chain(std::env::split_paths(&inherited)),
+            )
+            .expect("fixture PATH");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-correspondence"));
+            command
+                .arg(action)
+                .arg("--ssh-config")
+                .arg(self.root.path().join("config"))
+                .arg("--known-hosts")
+                .arg(&self.keys)
+                .arg("--state-dir")
+                .arg(self.state())
+                .args(arguments)
+                .env("PATH", path)
+                .env("CORRESPONDENCE_FEED_DEADLINE_MS", "5000")
+                .env("CORRESPONDENCE_FEED_POLL_MS", "1000")
+                .env("CORRESPONDENCE_FEED_POLL_FLOOR_MS", "150")
+                .env("CORRESPONDENCE_WATCH_DEADLINE_MS", "5000");
+            command
+        }
+    }
+
+    #[track_caller]
+    fn assert_refusal(output: &Output, code: i32, words: &str) {
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_text_contains(&output.stderr, words);
+        assert_eq!(output.stdout, [] as [u8; 0]);
+    }
+
+    /// # Panics
+    /// Panics only if a failed advancing call changes a cursor, or refuses a present one.
+    /// ´test:integration:windows-failed-advance-keeps-the-cursor-and-its-lock-file´
+    #[test]
+    fn windows_failed_advance_keeps_the_cursor_and_its_lock_file() {
+        let f = Fixture::new();
+        let cursor = f.state().join("cursor-alpha");
+        for action in ["poll", "watch"] {
+            for saved in [None, Some(b"position-one".as_slice())] {
+                if let Some(bytes) = saved {
+                    fs::write(&cursor, bytes).expect("saved cursor");
+                }
+                let output = f.run(action, &["--advance-cursor", "alpha"]);
+                assert_eq!(output.status.code(), Some(1));
+                assert_text_contains(&output.stdout, "FEED-FAILED all ssh polls failed");
+                assert_eq!(fs::read(&cursor).ok().as_deref(), saved);
+                assert!(f.state().join(".cursor-alpha.lock").is_file());
+            }
+            fs::remove_file(&cursor).expect("cursor is removed");
+        }
+    }
+
+    /// # Panics
+    /// Panics only if a second process enters a held cursor or a killed holder keeps it.
+    /// ´test:integration:windows-cursor-lock-contention-and-killed-holder-recovery´
+    #[test]
+    fn windows_cursor_lock_contention_and_killed_holder_recovery() {
+        let f = Fixture::new();
+        let mut holder = f
+            .command("poll", &["--advance-cursor", "alpha"])
+            .env("CORRESPONDENCE_FEED_DEADLINE_MS", "120000")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("holder starts");
+        // The first poll follows the lock, so its report proves that the lock is held.
+        let mut reports = std::io::BufReader::new(holder.stdout.take().expect("holder stdout"));
+        let mut line = String::new();
+        reports.read_line(&mut line).expect("holder report");
+        let contending = f.run("poll", &["--advance-cursor", "alpha"]);
+        holder.kill().expect("holder is killed");
+        holder.wait().expect("holder is reaped");
+        assert!(line.starts_with("host=alpha SSH-FAILED"), "{line}");
+        assert_refusal(&contending, 1, "FEED-FAILED cursor lock ");
+
+        let successor = f.run("poll", &["--advance-cursor", "alpha"]);
+        assert_text_contains(&successor.stdout, "FEED-FAILED all ssh polls failed");
+        assert_text_omits(&successor.stderr, "cursor lock");
+    }
+
+    /// # Panics
+    /// Panics only if an unusable cursor is read or changed, or loses its refusal.
+    /// ´test:integration:windows-present-cursor-refuses-by-kind-content-or-host´
+    #[test]
+    fn windows_present_cursor_refuses_by_kind_content_or_host() {
+        let f = Fixture::new();
+        let cursor = f.state().join("cursor-alpha");
+        fs::write(f.state(), "not a directory").expect("misplaced state");
+        assert_refusal(
+            &f.run("poll", &["alpha"]),
+            1,
+            "cursor parent is not a directory",
+        );
+        fs::remove_file(f.state()).expect("misplaced state is removed");
+        fs::create_dir(f.state()).expect("state directory");
+        for action in ["poll", "watch"] {
+            fs::write(&cursor, "position-one").expect("saved cursor");
+            assert_refusal(
+                &f.run(action, &["Alpha"]),
+                2,
+                "FEED-FAILED name-not-representable: the host differs only in case",
+            );
+            assert_eq!(fs::read(&cursor).expect("cursor remains"), b"position-one");
+            fs::write(&cursor, []).expect("empty cursor");
+            assert_refusal(
+                &f.run(action, &["alpha"]),
+                1,
+                &format!("empty cursor: {}", cursor.display()),
+            );
+        }
+        fs::remove_file(&cursor).expect("cursor is removed");
+        fs::create_dir(&cursor).expect("directory in the cursor's place");
+        assert_refusal(
+            &f.run("poll", &["alpha"]),
+            1,
+            "cursor is not a regular file",
+        );
+        fs::remove_dir(&cursor).expect("directory is removed");
+        // A followed junction without a target would pass for an absent cursor.
+        let linked = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&cursor)
+            .arg(f.root.path().join("absent"))
+            .output()
+            .expect("junction command runs");
+        assert!(linked.status.success(), "{linked:?}");
+        assert_refusal(
+            &f.run("poll", &["alpha"]),
+            1,
+            "cursor is not a regular file",
+        );
+    }
+
+    /// # Panics
+    /// Panics only if a bare call refuses a saved cursor, changes its bytes or its access
+    /// time, or creates a file beside it.
+    /// ´test:integration:windows-bare-read-uses-a-saved-cursor-without-a-trace´
+    #[test]
+    fn windows_bare_read_uses_a_saved_cursor_without_a_trace() {
+        let f = Fixture::new();
+        let cursor = f.state().join("cursor-alpha");
+        fs::create_dir(f.state()).expect("state directory");
+        fs::write(&cursor, "position-one").expect("saved cursor");
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(300_000);
+        fs::File::options()
+            .write(true)
+            .open(&cursor)
+            .expect("cursor")
+            .set_times(fs::FileTimes::new().set_accessed(past))
+            .expect("aged access time");
+        for action in ["poll", "watch"] {
+            let output = f.run(action, &["alpha"]);
+            assert_eq!(output.status.code(), Some(1));
+            assert_text_contains(
+                &output.stdout,
+                "host=alpha SSH-FAILED failure=exit status=1",
+            );
+            let accessed = fs::metadata(&cursor).and_then(|found| found.accessed());
+            assert_eq!(accessed.expect("access time"), past);
+        }
+        assert_eq!(fs::read(&cursor).expect("cursor remains"), b"position-one");
+        assert_eq!(fs::read_dir(f.state()).expect("state").count(), 1);
+    }
+
+    /// # Panics
+    /// Panics only if an unusable known-hosts path loses its named refusal, its status 2 or leaves state behind.
+    /// ´test:integration:windows-known-hosts-path-refuses-by-name-without-effects´
+    #[test]
+    fn windows_known_hosts_path_refuses_by_name_without_effects() {
+        let mut f = Fixture::new();
+        // Canonical paths carry the verbatim prefix, which an ssh option cannot.
+        f.keys = fs::canonicalize(&f.keys).expect("canonical known hosts");
+        for action in ["poll", "watch"] {
+            assert_refusal(
+                &f.run(action, &["alpha"]),
+                2,
+                "FEED-FAILED name-not-representable: known-hosts path ",
+            );
+            assert!(!f.state().exists());
+        }
+    }
+
+    /// # Panics
+    /// Panics only if a bare read misses the `ssh` on `PATH`, loses its status or writes state.
+    /// ´test:integration:windows-bare-read-names-the-transport-exit-and-writes-no-state´
+    #[test]
+    fn windows_bare_read_names_the_transport_exit_and_writes_no_state() {
+        let f = Fixture::new();
+        for action in ["poll", "watch"] {
+            let output = f.run(action, &["alpha"]);
+            assert_eq!(output.status.code(), Some(1));
+            assert_text_contains(
+                &output.stdout,
+                "host=alpha SSH-FAILED failure=exit status=1 stderr_last_line=\"",
+            );
+            assert_text_contains(&output.stdout, "FEED-FAILED all ssh polls failed");
+            assert!(!f.state().exists());
+        }
+    }
+
+    /// # Panics
+    /// Panics only if an unusable host list reaches the transport.
+    /// ´test:integration:windows-host-list-refuses-before-transport´
+    #[test]
+    fn windows_host_list_refuses_before_transport() {
+        let f = Fixture::new();
+        for arguments in [
+            &[][..],
+            &[""],
+            &["alpha", ""],
+            &["alpha", "alpha"],
+            &["absent"],
+            &["-invalid"],
+        ] {
+            let output = f.run("poll", arguments);
+            assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+            assert_text_omits(&output.stdout, "SSH-FAILED");
+        }
     }
 }

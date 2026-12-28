@@ -22,6 +22,31 @@ pub fn is_segment(text: &str) -> bool {
             .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Checks that the host stores a folder or a file under exactly `name`; the
+/// grammar alone admits a device's name, such as `nul`, and a final dot.
+///
+/// # Errors
+///
+/// Returns the rule of the host that the name breaks.
+#[cfg(windows)]
+pub fn storable(name: &str) -> Result<(), superloop_cli_common::platform::NameRefusal> {
+    superloop_cli_common::platform::validate_component(name.as_ref()).map(drop)
+}
+
+/// Whether the pages of a transcript can carry `text`, its stem or its id: a
+/// segment.
+#[cfg(unix)]
+pub(crate) fn names_pages(text: &str) -> bool {
+    is_segment(text)
+}
+
+/// Whether the pages of a transcript can carry `text`, its stem or its id: a
+/// segment whose numbered page is no device's name, as `nul.a-01.html` is.
+#[cfg(windows)]
+pub(crate) fn names_pages(text: &str) -> bool {
+    is_segment(text) && storable(&format!("{text}-01.html")).is_ok()
+}
+
 /// `text` with every byte outside a URL's unreserved set percent-encoded; a
 /// segment comes back unchanged.
 #[must_use]

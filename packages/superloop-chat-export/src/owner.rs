@@ -11,12 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(windows)]
+use std::io::{Seek as _, SeekFrom};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 use crate::folder::{Folder, Kind};
 use crate::pool;
+use crate::registry::folder_key;
 
 /// One file a manifest records: its path and the SHA-256 digest, as
 /// lower-case hex, of the bytes the run wrote there.
@@ -146,15 +149,29 @@ impl Holdings {
     }
 
     /// The first foreign entry in the way of a path in `needed`: at that path,
-    /// at a folder it lies in, or a directory standing where it is a file.
+    /// at a folder it lies in, or a directory standing where it is a file. A
+    /// directory the host takes for a folder it lies in although its stored
+    /// name differs is in the way too: what is written there would be listed
+    /// under a path no record names.
     #[must_use]
     pub fn in_the_way(&self, needed: &BTreeSet<String>) -> Option<String> {
+        let foreign: BTreeSet<_> = self.foreign.iter().map(|path| folder_key(path)).collect();
+        let directories: BTreeMap<_, _> = self
+            .directories
+            .iter()
+            .map(|path| (folder_key(path), path.as_str()))
+            .collect();
         needed.iter().find_map(|path| {
             let parents = path.match_indices('/').map(|(at, _)| &path[..at]);
             std::iter::once(path.as_str())
                 .chain(parents)
-                .find(|at| self.foreign.contains(*at))
-                .or_else(|| self.directories.contains(path).then_some(path.as_str()))
+                .find(|at| {
+                    let key = folder_key(at);
+                    foreign.contains(&key)
+                        || directories
+                            .get(&key)
+                            .is_some_and(|stored| at == path || stored != at)
+                })
                 .map(str::to_owned)
         })
     }
@@ -198,6 +215,9 @@ impl<'f> Journal<'f> {
         if slot.is_none() {
             let file = self.folder.append(self.name)?;
             file.set_len(self.complete)?;
+            // Not every write goes to the end by itself on this host.
+            #[cfg(windows)]
+            (&file).seek(SeekFrom::Start(self.complete))?;
             *slot = Some(file);
         }
         let written = slot.as_mut().map_or(Ok(()), |file| {

@@ -72,7 +72,7 @@ pub(super) fn html_files(root: &Path) -> BTreeMap<String, String> {
                     .strip_prefix(root)
                     .expect("inside")
                     .to_string_lossy()
-                    .into_owned();
+                    .replace(std::path::MAIN_SEPARATOR, "/");
                 files.insert(name, fs::read_to_string(&path).expect("read"));
             }
         }

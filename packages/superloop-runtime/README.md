@@ -16,6 +16,26 @@
 
 The container is named `superloop-runtime`. Creation binds its image, calling uid and gid, home and preparation payload into an identity label. A different existing configuration refuses before mutation. A matching ready container repeats without changing preparation; it may raise a lower task limit, starting a stopped container first. An interrupted matching preparation can finish before the readiness record is published. The private temporary mount, shared host PID namespace and caller watchdog preserve the agent's sandbox and ensure a killed runtime client does not leave its agent running. Embedded shell payloads execute inside the container and version with this package.
 
+All five execution commands work on Linux hosts. On Windows only `run-host` starts an agent. The others refuse with status 2 before they read a setting or start a program: `create`, `status` and `exec` with `host-unsupported: <command> requires a Podman container engine`, and `run-toolbox` with `host-unsupported: run-toolbox requires a Toolbox container`. `--version`, `--help` and usage errors answer as on Linux.
+
+## Direct agent start on Windows · `sec:runtime:direct-agent-start-on-windows`
+
+Windows cannot replace the calling process, so `run-host` stays as the parent of the agent and holds it in a kill unit. The agent receives the caller's arguments, standard streams, directory and environment. A stream that the caller left out becomes the null device. The selectors `SUPERLOOP_RUNTIME_PORTAL`, `SUPERLOOP_RUNTIME_ENGINE_ARGV` and `SUPERLOOP_RUNTIME_CONTAINER_MARKER` are not read.
+
+`CODEX_REAL_BIN` is required, because no default location of the agent is established for Windows. It names an executable image by its absolute path. Package managers often install an agent as a `.cmd` file; such a file is refused, because a command interpreter would read the arguments by other rules. Name the native program that the file starts instead.
+
+The runtime follows the priority rule of Linux with the classes that `superloop-cli-common` defines in place of niceness. No class stands for a `SUPERLOOP_NICE_TARGET` above 10: the runtime names the value on standard error and starts the agent in the below-normal class. A runtime that already runs in the idle class starts its agent in the below-normal class. The runtime and its agent then get processor time after every program of the normal class. While such programs keep all cores busy, the start of the agent and the passing on of a stop request wait until a core is free. A caller that sets a time limit for them runs in the normal class or above and carries `SUPERLOOP_NICE_TARGET=0`. This value requests no lowering, and the agent then starts in the normal class. It does not raise the class of a caller that already runs lower, whose time limit still depends on the load.
+
+When the caller gave the runtime a stop event, the agent gets one of its own under the same name, and the runtime passes the request on. A killed runtime ends the agent and its descendants. Unlike on Linux, descendants also end when the agent itself ends, the agent has a process identifier of its own, and the runtime keeps the standard streams open until the agent has ended. Processes that a system service starts for the agent are outside the unit. The runtime ends with the agent's full 32-bit status, so the exception code of a crashed agent stays visible.
+
+These cases refuse with status 2 and `host-unsupported: run-host requires <property>`:
+
+- A standard stream is a terminal. A console interrupt would end the runtime before its agent, so an interactive agent is started directly. With redirected streams, an interrupt of the shared console ends the runtime and with it the agent.
+- `CODEX_REAL_BIN` is absent or names no executable image at an absolute path.
+- The arguments or the environment have no faithful form for the start.
+
+A program file that the host itself refuses to open or start, for example for missing access, ends with status 1 and a message that begins with `runtime exec`.
+
 ## Staged deployment and migration · `sec:runtime:staged-deployment-and-migration`
 
 Build and test the workspace, then review two native staging installs. The binary installs into `bindir` with its build record in the data directory, and the user unit installs into `share/systemd/user`. No staging step starts a container or a unit.

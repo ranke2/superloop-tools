@@ -1,5 +1,7 @@
 //! End-to-end contract tests for `superloop-gate-submit` using only PATH-injected Git and
-//! SSH executables. No test can address a real remote.
+//! SSH executables. No test can address a real remote. The executables are scripts,
+//! so `windows_contract.rs` carries the Windows counterparts.
+#![cfg(unix)]
 
 mod support;
 

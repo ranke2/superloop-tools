@@ -1,19 +1,26 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
+#[cfg(unix)]
 use nix::sys::stat::Mode;
+#[cfg(unix)]
 use nix::unistd::mkfifo;
 
+#[cfg(unix)]
 use super::super::input::{Project, Reached};
 use super::super::load::Heads;
 use super::super::output::SCHEMA;
 use super::super::plan::{PAGE_BUDGET, plan};
 use super::super::tree::Tree;
 use super::super::view::read_bodies;
+#[cfg(unix)]
+use super::paths;
 use super::render::{manifest_at, render};
-use super::{discover, id, paths};
+use super::{discover, id};
 
 fn record(number: u64) -> String {
     format!(
@@ -23,6 +30,7 @@ fn record(number: u64) -> String {
 }
 
 /// ´test:crate:links-and-pipes-in-the-input-tree-are-left-unread-and-counted´
+#[cfg(unix)]
 #[test]
 fn links_and_pipes_in_the_input_tree_are_left_unread_and_counted() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -87,6 +95,7 @@ fn links_and_pipes_in_the_input_tree_are_left_unread_and_counted() {
 }
 
 /// ´test:crate:a-transcript-replaced-after-its-scan-is-not-read-for-a-page´
+#[cfg(unix)]
 #[test]
 fn a_transcript_replaced_after_its_scan_is_not_read_for_a_page() {
     let root = tempfile::tempdir().expect("temporary directory");

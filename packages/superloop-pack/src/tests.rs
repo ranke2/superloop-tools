@@ -4,21 +4,25 @@
 //! |---|---:|---|
 //! | Archive construction | 3 | Object-database exclusions, dirty checkout, and moved tag |
 //! | Verification | 15 | Register binding, activation prerequisites, precise refusal families, and real-linter pack round trips, growth, debt, and kept private values |
+//! | Windows host | 6 | Tagged bytes under line-ending conversion and text attributes, pack replacement, worktree isolation, archive audit, and named refusals |
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(unix)]
 use serde_json::json;
 
 use super::{
-    BuildRefusal, BuildRequest, BuildStage, CheckEvidence, CheckOutcome, MANIFEST_PATH,
-    VerifyCheck, VerifyRefusal, VerifyRequest, audit_archive, build, build_with_hook,
-    extract_archive, path_option, read_manifest, run_git, run_git_archive, sha256_bytes,
-    sha256_file, verify,
+    BuildRefusal, BuildRequest, BuildStage, CheckOutcome, MANIFEST_PATH, VerifyCheck,
+    VerifyRefusal, VerifyRequest, audit_archive, build, build_with_hook, path_option, run_git,
+    sha256_bytes, sha256_file, verify,
 };
+#[cfg(unix)]
+use super::{CheckEvidence, extract_archive, read_manifest, run_git_archive};
 
 const TAG: &str = "release-1";
 
@@ -27,6 +31,7 @@ const TAG: &str = "release-1";
 /// For output callers with unconfigured streams, library/std/src/process.rs documents inherited stdio for spawn and noninherited stdin for output (lines 1063, 1095-1096, 1103, 1138-1139), library/std/src/sys/process/mod.rs selects `MakePipe` (lines 54-57), and library/std/src/sys/process/unix/common.rs selects null stdin (lines 358-365).
 static STUB_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(unix)]
 fn write_executable(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let _guard = STUB_PROCESS_LOCK
         .lock()
@@ -150,6 +155,7 @@ impl Fixture {
 /// # Panics
 /// Panics only if fixture operations fail or a packed manifest changes its metadata form.
 /// ´test:unit:packed-library-manifests-retain-declared-metadata´
+#[cfg(unix)]
 #[test]
 fn packed_library_manifests_retain_declared_metadata() {
     let fixture = Fixture::new();
@@ -239,6 +245,7 @@ fn git_line_test(root: &Path, arguments: &[&str]) -> String {
         .to_owned()
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct StubReport {
     clean: bool,
@@ -247,6 +254,7 @@ struct StubReport {
     owed: usize,
 }
 
+#[cfg(unix)]
 impl StubReport {
     const fn green() -> Self {
         Self {
@@ -258,6 +266,7 @@ impl StubReport {
     }
 }
 
+#[cfg(unix)]
 fn stub_linter(directory: &Path, burn_register: &Path, report: StubReport) -> PathBuf {
     let source = fs::canonicalize(burn_register).expect("canonical fixture register");
     let document = json!({
@@ -294,6 +303,7 @@ fn stub_linter(directory: &Path, burn_register: &Path, report: StubReport) -> Pa
     script
 }
 
+#[cfg(unix)]
 fn verify_with_stub(
     fixture: &Fixture,
     staging: &Path,
@@ -310,6 +320,7 @@ fn verify_with_stub(
 }
 
 /// ´test:unit:archive-uses-tagged-bytes-excludes-private-and-worktree-content-and-round-trips-provenance´
+#[cfg(unix)]
 #[test]
 fn archive_uses_tagged_bytes_excludes_private_and_worktree_content_and_round_trips_provenance() {
     let fixture = Fixture::new();
@@ -411,6 +422,7 @@ fn moved_tag_refuses_before_archive_publication() {
 }
 
 /// ´test:unit:verify-accepts-green-public-pack-report-and-prints-complete-evidence´
+#[cfg(unix)]
 #[test]
 fn verify_accepts_green_public_pack_report_and_prints_complete_evidence() {
     let fixture = Fixture::new();
@@ -453,6 +465,7 @@ fn verify_accepts_green_public_pack_report_and_prints_complete_evidence() {
 }
 
 /// ´test:unit:verify-refuses-an-archive-member-under-local´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_an_archive_member_under_local() {
     let fixture = Fixture::new();
@@ -487,6 +500,7 @@ fn verify_refuses_an_archive_member_under_local() {
 }
 
 /// ´test:unit:verify-refuses-a-register-digest-mismatch´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_a_register_digest_mismatch() {
     let fixture = Fixture::new();
@@ -543,6 +557,7 @@ fn verify_refuses_a_non_empty_staging_directory() {
 }
 
 /// ´test:unit:verify-refuses-owed-burn-debt´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_owed_burn_debt() {
     let fixture = Fixture::new();
@@ -566,6 +581,7 @@ fn verify_refuses_owed_burn_debt() {
 }
 
 /// ´test:unit:verify-refuses-a-false-public-pack-report´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_a_false_public_pack_report() {
     let fixture = Fixture::new();
@@ -588,6 +604,7 @@ fn verify_refuses_a_false_public_pack_report() {
     assert_eq!(error.exit_status(), 10);
 }
 
+#[cfg(unix)]
 fn deployed_linter() -> PathBuf {
     PathBuf::from(
         std::env::var_os("PUBLIC_PACK_TEST_LINTER")
@@ -595,6 +612,7 @@ fn deployed_linter() -> PathBuf {
     )
 }
 
+#[cfg(unix)]
 fn declared_fixture(external: bool, guide: &str, rows: &str) -> Fixture {
     let mut fixture = Fixture::new();
     let declaration = fixture.repository.join(".linter");
@@ -654,6 +672,7 @@ fn declared_fixture(external: bool, guide: &str, rows: &str) -> Fixture {
     fixture
 }
 
+#[cfg(unix)]
 fn pack_only_fixture(manifest_owned: bool) -> Fixture {
     let mut fixture = declared_fixture(true, "Fictional public guide.\n", "");
     git_ok(
@@ -727,6 +746,7 @@ fn pack_only_fixture(manifest_owned: bool) -> Fixture {
     fixture
 }
 
+#[cfg(unix)]
 fn supply_private_register(fixture: &Fixture) {
     fs::create_dir_all(fixture.repository.join("local/linter")).expect("private register home");
     fs::write(&fixture.burn_register, REGISTER).expect("private register");
@@ -750,6 +770,7 @@ fn supply_private_register(fixture: &Fixture) {
 /// Panics only if fixture operations fail, the registered linter is absent, or the declared ownership verdict differs.
 ///
 /// ´test:unit:pack-only-activation-builds-and-verifies-with-narrow-provenance-ownership´
+#[cfg(unix)]
 #[test]
 fn pack_only_activation_builds_and_verifies_with_narrow_provenance_ownership() {
     let linter = deployed_linter();
@@ -830,6 +851,7 @@ fn pack_only_activation_builds_and_verifies_with_narrow_provenance_ownership() {
 /// Panics only if fixture operations fail, the registered linter is absent, or verification disagrees.
 ///
 /// ´test:unit:verify-round-trips-clean-packs-through-the-real-linter´
+#[cfg(unix)]
 #[test]
 fn verify_round_trips_clean_packs_through_the_real_linter() {
     let linter = deployed_linter();
@@ -867,6 +889,7 @@ fn verify_round_trips_clean_packs_through_the_real_linter() {
 /// Panics only if fixture operations fail, the registered linter is absent, or a vacuous census is accepted.
 ///
 /// ´test:unit:verify-refuses-a-real-linter-verdict-without-register-binding´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_a_real_linter_verdict_without_register_binding() {
     let fixture = declared_fixture(false, "sagofink-loop is still present.\n", "");
@@ -885,6 +908,7 @@ fn verify_refuses_a_real_linter_verdict_without_register_binding() {
 /// Panics only if fixture operations fail, the registered linter is absent, or document selection disagrees.
 ///
 /// ´test:unit:activation-requires-local-values-for-plain-checks-and-external-values-for-packs´
+#[cfg(unix)]
 #[test]
 fn activation_requires_local_values_for_plain_checks_and_external_values_for_packs() {
     let fixture = declared_fixture(true, "Fictional public guide.\n", "");
@@ -942,6 +966,7 @@ fn activation_requires_local_values_for_plain_checks_and_external_values_for_pac
 /// Panics only if fixture operations fail, the registered linter is absent, or the refusal loses its family.
 ///
 /// ´test:unit:verify-names-the-real-linters-burn-occurrence-family´
+#[cfg(unix)]
 #[test]
 fn verify_names_the_real_linters_burn_occurrence_family() {
     let fixture = declared_fixture(true, "sagofink-loop is a derived name.\n", "");
@@ -969,6 +994,7 @@ fn verify_names_the_real_linters_burn_occurrence_family() {
 /// Panics only if fixture operations fail, the registered linter is absent, or owed debt is accepted.
 ///
 /// ´test:unit:verify-refuses-real-registered-burn-debt´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_real_registered_burn_debt() {
     let fixture = declared_fixture(
@@ -991,6 +1017,7 @@ fn verify_refuses_real_registered_burn_debt() {
 /// Panics only if fixture operations fail, the registered linter is absent, or a kept private value is accepted.
 ///
 /// ´test:unit:verify-refuses-real-kept-private-values´
+#[cfg(unix)]
 #[test]
 fn verify_refuses_real_kept_private_values() {
     let fixture = declared_fixture(
@@ -1097,4 +1124,316 @@ fn burn_details_name_only_families_causing_the_refusal() {
             vec!["kept built-in family".to_owned()]
         ))
     );
+}
+
+/// Windows cannot establish a staging device, so verification refuses and leaves staging empty.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail or the refusal loses its word, status or ledger.
+///
+/// ´test:unit:windows-verify-refuses-without-a-staging-device´
+#[cfg(windows)]
+#[test]
+fn windows_verify_refuses_without_a_staging_device() {
+    let fixture = Fixture::new();
+    fixture.build();
+    let staging = tempfile::tempdir().expect("staging fixture");
+    let error = with_process_lock(|| {
+        verify(VerifyRequest {
+            pack: &fixture.pack,
+            burn_register: &fixture.burn_register,
+            linter: Path::new("unused-linter"),
+            staging: staging.path(),
+        })
+    })
+    .expect_err("an unknown staging device must refuse");
+    assert_eq!(error.reason(), VerifyRefusal::HostUnsupported);
+    assert_eq!(error.reason().as_str(), "host_unsupported");
+    assert_eq!(error.exit_status(), 2);
+    assert_eq!(error.checks()[0].check, VerifyCheck::Staging);
+    assert!(
+        error
+            .checks()
+            .iter()
+            .skip(1)
+            .all(|check| check.outcome == CheckOutcome::Skipped)
+    );
+    assert_eq!(
+        fs::read_dir(staging.path())
+            .expect("staging listing")
+            .count(),
+        0
+    );
+}
+
+/// The archive audit refuses a private member on Windows without extracting it.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail or the audit accepts a member under `local/`.
+///
+/// ´test:unit:windows-archive-audit-refuses-a-member-under-local´
+#[cfg(windows)]
+#[test]
+fn windows_archive_audit_refuses_a_member_under_local() {
+    let fixture = Fixture::new();
+    let raw_pack = fixture.temporary.path().join("unsafe.zip");
+    let output = with_process_lock(|| {
+        run_git(
+            &fixture.repository,
+            &[
+                std::ffi::OsString::from("archive"),
+                std::ffi::OsString::from("--format=zip"),
+                path_option("--output=", &raw_pack),
+                std::ffi::OsString::from(TAG),
+            ],
+        )
+    })
+    .expect("raw archive process");
+    assert!(output.status.success());
+    assert_eq!(
+        audit_archive(&raw_pack).expect_err("local member must refuse"),
+        VerifyRefusal::ForbiddenMember
+    );
+}
+
+/// Digest a manifest-free archive of the fixture tag made under named Git settings.
+///
+/// Git applies the last configured value, so the settings override the repository and the host.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail.
+#[cfg(windows)]
+fn raw_archive_digest(fixture: &Fixture, name: &str, settings: &[&str]) -> String {
+    let identity = with_process_lock(|| super::resolve_tag(&fixture.repository, TAG))
+        .expect("fixture tag identity");
+    let output = fixture.temporary.path().join(format!("raw-{name}.zip"));
+    let mut arguments = Vec::new();
+    for setting in settings {
+        arguments.extend(["-c", setting].map(std::ffi::OsString::from));
+    }
+    arguments.extend([
+        std::ffi::OsString::from("archive"),
+        std::ffi::OsString::from("--format=zip"),
+        std::ffi::OsString::from(format!("--mtime=@{}", identity.commit_time)),
+        path_option("--output=", &output),
+        std::ffi::OsString::from(TAG),
+        std::ffi::OsString::from("--"),
+        std::ffi::OsString::from("."),
+        std::ffi::OsString::from(":!local"),
+    ]);
+    let archived = with_process_lock(|| run_git(&fixture.repository, &arguments))
+        .expect("raw archive process");
+    assert!(archived.status.success());
+    sha256_file(&output).expect("raw archive digest")
+}
+
+/// A build replaces an existing pack and ignores worktree changes made after its preflight.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail, worktree content reaches the pack, or the
+/// report disagrees with the published file or the burn register.
+///
+/// ´test:unit:windows-build-replaces-a-pack-and-ignores-later-worktree-changes´
+#[cfg(windows)]
+#[test]
+fn windows_build_replaces_a_pack_and_ignores_later_worktree_changes() {
+    let fixture = Fixture::new();
+    let clean = fixture.build();
+    let other = with_process_lock(|| {
+        build(BuildRequest {
+            linter_version: Some("fixture-linter-0"),
+            ..fixture.request()
+        })
+    })
+    .expect("replacing build");
+    assert_ne!(other.final_zip_sha256, clean.final_zip_sha256);
+    assert_eq!(
+        sha256_file(&fixture.pack).expect("replaced pack digest"),
+        other.final_zip_sha256
+    );
+
+    let report = with_process_lock(|| {
+        build_with_hook(fixture.request(), |stage| {
+            if stage == BuildStage::CheckoutValidated {
+                fs::write(fixture.repository.join("tracked.txt"), "modified bytes\n")
+                    .expect("modify tracked fixture");
+                fs::write(
+                    fixture.repository.join("untracked.txt"),
+                    "untracked bytes\n",
+                )
+                .expect("untracked fixture");
+            }
+            Ok(())
+        })
+    })
+    .expect("object database build");
+
+    // The same tag and inputs give the same pack, so equality excludes both worktree changes.
+    assert_eq!(report, clean);
+    assert_eq!(
+        sha256_file(&fixture.pack).expect("pack digest"),
+        report.final_zip_sha256
+    );
+    assert_eq!(
+        report.manifest.burn_register_sha256,
+        sha256_bytes(REGISTER.as_bytes())
+    );
+    assert_eq!(report.manifest.burn_register_count, 2);
+    let audit = audit_archive(&fixture.pack).expect("archive audit");
+    let names: Vec<&Path> = audit
+        .members
+        .iter()
+        .map(|member| member.path.as_path())
+        .collect();
+    assert!(names.contains(&Path::new("tracked.txt")));
+    assert!(!names.contains(&Path::new("ignored.txt")));
+    assert!(!names.contains(&Path::new("untracked.txt")));
+}
+
+/// Text attributes without a line ending still archive tagged bytes under the host's default.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail or the archive carries converted text.
+///
+/// ´test:unit:windows-build-archives-tagged-bytes-under-text-attributes´
+#[cfg(windows)]
+#[test]
+fn windows_build_archives_tagged_bytes_under_text_attributes() {
+    let fixture = Fixture::new();
+    fs::write(fixture.repository.join(".gitattributes"), "* text=auto\n")
+        .expect("attributes fixture");
+    git_ok(&fixture.repository, &["add", ".gitattributes"]);
+    git_ok(&fixture.repository, &["commit", "-qm", "text attributes"]);
+    git_ok(&fixture.repository, &["tag", "-f", TAG]);
+    // `native` names the host's ending, whatever the user's own Git settings say.
+    git_ok(&fixture.repository, &["config", "core.eol", "native"]);
+    let tagged = raw_archive_digest(&fixture, "lf", &["core.autocrlf=false", "core.eol=lf"]);
+    for ending in ["crlf", "native"] {
+        let setting = format!("core.eol={ending}");
+        assert_ne!(
+            tagged,
+            raw_archive_digest(&fixture, ending, &["core.autocrlf=false", &setting]),
+            "the oracle must observe conversion"
+        );
+    }
+
+    let report = fixture.build();
+
+    assert_eq!(report.manifest.archive_sha256, tagged);
+}
+
+/// A repository that converts line endings on checkout still archives its tagged bytes.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail or the archive carries converted text.
+///
+/// ´test:unit:windows-build-archives-tagged-line-endings´
+#[cfg(windows)]
+#[test]
+fn windows_build_archives_tagged_line_endings() {
+    let fixture = Fixture::new();
+    let tagged = raw_archive_digest(&fixture, "tagged", &["core.autocrlf=false"]);
+    assert_ne!(
+        tagged,
+        raw_archive_digest(&fixture, "converted", &["core.autocrlf=true"]),
+        "the oracle must observe conversion"
+    );
+
+    git_ok(&fixture.repository, &["config", "core.autocrlf", "true"]);
+    let report = fixture.build();
+
+    assert_eq!(report.manifest.archive_sha256, tagged);
+    assert_eq!(report.manifest.commit, fixture.commit);
+    assert_eq!(report.manifest.tree, fixture.tree);
+    let audit = audit_archive(&fixture.pack).expect("archive audit");
+    assert!(
+        audit
+            .members
+            .iter()
+            .any(|member| member.path == Path::new(MANIFEST_PATH))
+    );
+    assert!(
+        !audit
+            .members
+            .iter()
+            .any(|member| member.path.starts_with("local"))
+    );
+}
+
+/// The library entries refuse by name before they inspect any argument.
+///
+/// # Panics
+///
+/// Panics only if fixture operations fail, a refusal loses its word, or output appears.
+///
+/// ´test:unit:windows-publication-entries-refuse-by-name´
+#[cfg(windows)]
+#[test]
+fn windows_publication_entries_refuse_by_name() {
+    let root = tempfile::tempdir().expect("fixture");
+    let out = root.path().join("out");
+    let manifest = Path::new("public-set.toml");
+    let cut = crate::cut(crate::CutRequest {
+        repository_root: root.path(),
+        tag: TAG,
+        manifest,
+        out: &out,
+        previous: None,
+        author: "Fixture <fixture@example.invalid>",
+        date: None,
+        public_tag: None,
+        message: None,
+        tag_message: None,
+        burn_register: None,
+        linter: None,
+    })
+    .expect_err("cut must refuse");
+    assert_eq!(
+        cut.to_string(),
+        "cut refused: host-unsupported: cut requires exact source bytes and file modes"
+    );
+    let replay = crate::replay(crate::ReplayRequest {
+        author: None,
+        repository_root: root.path(),
+        since: TAG,
+        tag: TAG,
+        manifest,
+        out: &out,
+        previous: &out,
+        public_root: "unused",
+        burn_register: manifest,
+        linter: manifest,
+        accept_generated_drift: false,
+    })
+    .expect_err("replay must refuse");
+    assert_eq!(
+        replay.to_string(),
+        "replay refused: host-unsupported: replay requires exact source bytes and file modes"
+    );
+    let release = crate::release(crate::ReleaseRequest {
+        repository: root.path(),
+        version: "1.0.0",
+        manifest,
+        author: "Fixture <fixture@example.invalid>",
+        date: None,
+        tag_message: None,
+        changelog: Path::new("CHANGELOG.md"),
+        expected_main: None,
+        bootstrap: false,
+        expected_development: None,
+        dry_run: false,
+        check: true,
+    })
+    .expect_err("release must refuse");
+    assert_eq!(
+        release.to_string(),
+        "release refused: host-unsupported: release requires exact source bytes and file modes"
+    );
+    assert!(!out.exists());
 }

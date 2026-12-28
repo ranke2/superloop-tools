@@ -1,3 +1,6 @@
+//! End-to-end contract tests on Unix: the Python fixture needs `O_NOATIME` and POSIX record locks.
+#![cfg(unix)]
+
 use std::process::Command;
 
 fn fixture(case: &str) {

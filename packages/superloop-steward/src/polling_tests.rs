@@ -1,8 +1,12 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
+#[cfg(windows)]
+use std::os::windows::process::ExitStatusExt as _;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -27,6 +31,12 @@ impl Fixture {
     }
 
     fn run(&self, watch: bool, advance: bool) -> (u8, String) {
+        let result = self.attempt(watch, advance).unwrap();
+        assert!(self.reads.get() > 0, "the caller must observe the exporter");
+        result
+    }
+
+    fn attempt(&self, watch: bool, advance: bool) -> io::Result<(u8, String)> {
         self.elapsed.set(Duration::ZERO);
         self.reads.set(0);
         self.lists.set(0);
@@ -49,9 +59,8 @@ impl Fixture {
             tail: 4096,
         };
         let mut output = Vec::new();
-        let status = poll_with(args, watch, &mut output, &settings, self).unwrap();
-        assert!(self.reads.get() > 0, "the caller must observe the exporter");
-        (status, String::from_utf8(output).unwrap())
+        let status = poll_with(args, watch, &mut output, &settings, self)?;
+        Ok((status, String::from_utf8(output).unwrap()))
     }
 }
 
@@ -100,6 +109,7 @@ impl transcript::Runtime for Fixture {
     }
 }
 
+#[cfg(unix)]
 fn metadata(path: &std::path::Path) -> Vec<i128> {
     let m = fs::metadata(path).unwrap();
     vec![
@@ -118,6 +128,7 @@ fn metadata(path: &std::path::Path) -> Vec<i128> {
 }
 
 /// ´test:unit:controlled-clock-preserves-bare-inspection-and-second-caller-cursor´
+#[cfg(unix)]
 #[test]
 fn controlled_clock_preserves_bare_inspection_and_second_caller_cursor() {
     let f = Fixture::new();
@@ -152,6 +163,7 @@ fn controlled_clock_preserves_bare_inspection_and_second_caller_cursor() {
 }
 
 /// ´test:unit:controlled-clock-repeats-empty-feeds-before-watch-expiry´
+#[cfg(unix)]
 #[test]
 fn controlled_clock_repeats_empty_feeds_before_watch_expiry() {
     let fixture = Fixture::new();
@@ -160,4 +172,107 @@ fn controlled_clock_repeats_empty_feeds_before_watch_expiry() {
     assert_eq!(status, 2);
     assert_eq!(fixture.lists.get(), 3);
     assert_eq!(output, "STEWARD-TRANSCRIPT-DURATION-MS 300 server=alpha\n");
+}
+
+/// ´test:unit:windows-controlled-clock-inspects-without-creating-state´
+#[cfg(windows)]
+#[test]
+fn windows_controlled_clock_inspects_without_creating_state() {
+    let fixture = Fixture::new();
+    for watch in [false, true] {
+        let (status, output) = fixture.run(watch, false);
+        assert_eq!(status, 0, "watch={watch}: {output}");
+        assert!(output.contains("first"));
+        assert!(!fixture.root.path().join("state").exists());
+    }
+}
+
+/// ´test:unit:windows-controlled-clock-repeats-empty-feeds-before-watch-expiry´
+#[cfg(windows)]
+#[test]
+fn windows_controlled_clock_repeats_empty_feeds_before_watch_expiry() {
+    let fixture = Fixture::new();
+    fixture.data.borrow_mut().clear();
+    let (status, output) = fixture.run(true, false);
+    assert_eq!(status, 2);
+    assert_eq!(fixture.lists.get(), 3);
+    assert_eq!(output, "STEWARD-TRANSCRIPT-DURATION-MS 300 server=alpha\n");
+}
+
+/// ´test:unit:windows-advancing-callers-acknowledge-each-record-once´
+#[cfg(windows)]
+#[test]
+fn windows_advancing_callers_acknowledge_each_record_once() {
+    let fixture = Fixture::new();
+    let state = fixture.root.path().join("state");
+    let (status, output) = fixture.run(false, true);
+    assert_eq!(status, 0);
+    assert!(output.contains("first"));
+    let mut names: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".cursor-alpha.lock", "cursor-alpha"]);
+
+    // A replayed record would end the watch with status 0 after one listing.
+    let (status, output) = fixture.run(true, true);
+    assert_eq!(status, 2);
+    assert_eq!(fixture.lists.get(), 3);
+    assert_eq!(output, "STEWARD-TRANSCRIPT-DURATION-MS 300 server=alpha\n");
+
+    fixture
+        .data
+        .borrow_mut()
+        .extend_from_slice(b"{\"type\":\"user\",\"message\":\"second\"}\npartial");
+    fs::write(state.join("cursor-beta"), "unrelated").unwrap();
+    let (status, output) = fixture.run(false, true);
+    assert_eq!(status, 0);
+    assert!(output.contains("second"));
+    assert!(!output.contains("first") && !output.contains("partial"));
+    assert_eq!(fs::read(state.join("cursor-beta")).unwrap(), b"unrelated");
+    assert!(!fixture.run(false, true).1.contains("second"));
+}
+
+/// ´test:unit:windows-bare-callers-start-at-the-saved-cursor-and-keep-it´
+#[cfg(windows)]
+#[test]
+fn windows_bare_callers_start_at_the_saved_cursor_and_keep_it() {
+    let fixture = Fixture::new();
+    fixture.run(false, true);
+    let state = fixture.root.path().join("state");
+    let before = fs::read(state.join("cursor-alpha")).unwrap();
+    for watch in [false, true] {
+        let (status, output) = fixture.run(watch, false);
+        assert_eq!(status, if watch { 2 } else { 0 });
+        assert!(!output.contains("first"), "{output}");
+    }
+    fixture
+        .data
+        .borrow_mut()
+        .extend_from_slice(b"{\"type\":\"user\",\"message\":\"second\"}\n");
+    // An unacknowledged record comes again.
+    for watch in [false, true, false] {
+        let (status, output) = fixture.run(watch, false);
+        assert_eq!(status, 0);
+        assert!(output.contains("second") && !output.contains("first"));
+    }
+    assert_eq!(fs::read(state.join("cursor-alpha")).unwrap(), before);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 2);
+}
+/// ´test:unit:primary-session-paths-follow-posix-text-rules´
+#[test]
+fn primary_session_paths_follow_posix_text_rules() {
+    for path in ["project/session.jsonl", "a/b\\.jsonl", "C:/b.c.jsonl"] {
+        assert!(primary(path), "{path}");
+    }
+    for path in [
+        "session.jsonl",
+        "project/.jsonl",
+        "project/session.json",
+        "project/session/nested.jsonl",
+        "project\\session.jsonl",
+    ] {
+        assert!(!primary(path), "{path}");
+    }
 }

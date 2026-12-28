@@ -543,7 +543,7 @@ fn invalid_ssh_record_refuses_before_key_commands() {
         .expect_err("invalid configuration is refused before commands");
     assert_eq!(error.class(), "alias_only_addressing");
     assert_eq!(runner.commands, Vec::new());
-    assert_eq!(output, Vec::new());
+    assert_eq!(output, b"");
 }
 
 /// ´test:crate:rendered-hostnames-are-explicit-route-addresses´

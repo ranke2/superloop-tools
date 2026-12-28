@@ -18,6 +18,8 @@ mod ownership;
 mod paging;
 mod render;
 mod tree;
+#[cfg(windows)]
+mod windows;
 
 const LINEAR: &[u8] =
     include_bytes!("../../tests/fixtures/projects/-home-alpha-dev-alpha/SESSION-ID-LINEAR.jsonl");

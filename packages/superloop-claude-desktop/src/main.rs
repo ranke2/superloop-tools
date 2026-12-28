@@ -1,6 +1,10 @@
 mod codec;
 mod files;
+#[cfg(windows)]
+mod files_windows;
 mod groups;
+#[cfg(windows)]
+mod roots_windows;
 mod sessions;
 
 use clap::{Parser, Subcommand};
@@ -57,9 +61,11 @@ struct Paths {
     sessions: PathBuf,
     registry: PathBuf,
     projects: PathBuf,
+    #[cfg(unix)]
     proc_root: PathBuf,
 }
 
+#[cfg(unix)]
 fn configured(given: Option<PathBuf>, variable: &str, default: PathBuf, fixture: bool) -> PathBuf {
     given
         .or_else(|| {
@@ -74,6 +80,7 @@ fn configured(given: Option<PathBuf>, variable: &str, default: PathBuf, fixture:
         .unwrap_or(default)
 }
 
+#[cfg(unix)]
 impl Cli {
     fn resolve(&self) -> io::Result<Paths> {
         let fixture = self.fixture_root.is_some();
@@ -138,23 +145,9 @@ impl Cli {
     }
 }
 
-fn main() -> ExitCode {
-    superloop_machine_output::version_or_exit(
-        env!("CARGO_BIN_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        None,
-    );
-    let started = Instant::now();
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) => {
-            let code = if error.use_stderr() { 2 } else { 0 };
-            let _printed = error.print();
-            return ExitCode::from(code);
-        }
-    };
-    let check_mode = matches!(&cli.command, Action::MergeSessions { check: true, .. });
-    let result = cli.resolve().and_then(|paths| {
+/// Resolve the selected roots and run the command against them.
+fn dispatch(cli: &Cli) -> io::Result<u8> {
+    cli.resolve().and_then(|paths| {
         let mut out = io::stdout().lock();
         match cli.command {
             Action::SyncGroups { dry_run, migrate } => {
@@ -179,7 +172,40 @@ fn main() -> ExitCode {
                 &mut out,
             ),
         }
-    });
+    })
+}
+
+/// Status of a failed command: `--check` reserves 1 for divergence.
+#[cfg(unix)]
+const fn failure_status(check_mode: bool) -> u8 {
+    if check_mode { 2 } else { 1 }
+}
+
+/// Status of a failed command: every failure is a contractual refusal.
+#[cfg(windows)]
+const fn failure_status(_check_mode: bool) -> u8 {
+    2
+}
+
+fn main() -> ExitCode {
+    superloop_machine_output::version_or_exit(
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
+    let started = Instant::now();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = if error.use_stderr() { 2 } else { 0 };
+            let _printed = error.print();
+            return ExitCode::from(code);
+        }
+    };
+    let check_mode = matches!(&cli.command, Action::MergeSessions { check: true, .. });
+    let result = dispatch(&cli);
+    #[cfg(windows)]
+    let result = result.map_err(|error| files_windows::name_refusal(cli.command.name(), error));
     let _wall = writeln!(
         io::stdout().lock(),
         "CCD-DURATION-MS {}",
@@ -188,7 +214,7 @@ fn main() -> ExitCode {
     result.map_or_else(
         |error| {
             let _printed = writeln!(io::stderr().lock(), "CCD-FAILED {error}");
-            ExitCode::from(if check_mode { 2 } else { 1 })
+            ExitCode::from(failure_status(check_mode))
         },
         ExitCode::from,
     )

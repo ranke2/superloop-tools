@@ -22,6 +22,7 @@ use crate::output::{
 use crate::owner::{Claims, Holdings, Journal, Owned, claim, commit, journal_claims};
 use crate::plan::{PageKind, PagePlan, page_sequence, page_turns};
 use crate::pool;
+use crate::registry::folder_key;
 use crate::templates::{SCRIPT, STYLESHEET};
 use crate::tree::{Answer, Answers, CallPlace, Item, Place, Tree, Turn};
 use crate::view::{self, LINE_CHARS, Link, Links, PageView, PromptView, TurnView, read_bodies};
@@ -917,14 +918,23 @@ fn modified_ns(file: &SourceFile) -> u64 {
         })
 }
 
+/// A source's path as the manifest records it: the host's own, whose separator
+/// is `/`.
+#[cfg(unix)]
+pub(crate) fn source_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// A source's path as the manifest records it, its components separated by `/`
+/// on this host as well; no file name here holds a backslash.
+#[cfg(windows)]
+pub(crate) fn source_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn source_entry(project: &Path, file: &SourceFile) -> SourceEntry {
     SourceEntry {
-        path: file
-            .path
-            .strip_prefix(project)
-            .unwrap_or(&file.path)
-            .to_string_lossy()
-            .into_owned(),
+        path: source_path(file.path.strip_prefix(project).unwrap_or(&file.path)),
         bytes: file.bytes,
         modified_ns: modified_ns(file),
     }
@@ -1011,18 +1021,19 @@ fn produced_paths(
     pages: &[PagePlan],
     conversations: usize,
 ) -> Result<BTreeSet<String>, RenderError> {
-    let mut produced = BTreeSet::new();
+    let (mut produced, mut keys) = (BTreeSet::new(), BTreeSet::new());
     for path in pages
         .iter()
         .map(|page| page.path.clone())
         .chain(fixed_files(conversations))
     {
-        if let Some(path) = produced.replace(path) {
+        if !keys.insert(folder_key(&path).into_owned()) {
             return Err(RenderError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("two pages of the plan derive the path {path}"),
             )));
         }
+        produced.insert(path);
     }
     Ok(produced)
 }
@@ -1194,11 +1205,12 @@ fn settle(
     manifest: &Manifest,
     outcome: &mut Outcome,
 ) -> io::Result<()> {
+    let kept: BTreeSet<_> = produced.iter().map(|path| folder_key(path)).collect();
     let stale: Vec<&String> = survey
         .holdings
         .owned
         .keys()
-        .filter(|path| !produced.contains(*path))
+        .filter(|path| !kept.contains(&folder_key(path)))
         .collect();
     for path in &stale {
         folder.remove(path)?;

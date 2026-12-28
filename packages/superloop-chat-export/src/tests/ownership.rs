@@ -1,11 +1,16 @@
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use super::super::folder::{Folder, Kind, digest_of};
-use super::super::output::{JOURNAL, MANIFEST, parse_root_manifest};
-use super::super::owner::{Owned, journal_claims};
+#[cfg(unix)]
+use super::super::output::JOURNAL;
+use super::super::output::{MANIFEST, parse_root_manifest};
+use super::super::owner::Owned;
+#[cfg(unix)]
+use super::super::owner::journal_claims;
 use super::super::render::{RenderError, write_loops_index};
 use super::super::templates::{STYLESHEET, with_templates};
 use super::fixture_projects;
@@ -202,6 +207,7 @@ fn a_manifest_without_digests_owns_nothing() {
 }
 
 /// ´test:crate:an-interrupted-journal-append-keeps-every-complete-record´
+#[cfg(unix)]
 #[test]
 fn an_interrupted_journal_append_keeps_every_complete_record() {
     let root = tempfile::tempdir().expect("temporary directory");

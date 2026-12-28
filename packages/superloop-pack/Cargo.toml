@@ -17,7 +17,6 @@ release-group = "superloop-pack"
 superloop-machine-output.workspace = true
 tracing = { workspace = true }
 clap = { workspace = true }
-nix = { workspace = true }
 superloop-byte-match = { workspace = true }
 superloop-publication-profile = { workspace = true }
 serde = { workspace = true }
@@ -26,6 +25,9 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

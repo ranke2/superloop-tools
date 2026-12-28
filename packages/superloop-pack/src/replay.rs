@@ -916,6 +916,7 @@ fn clear_stage(stage: &Path) -> Result<(), ReplayError> {
 /// Refuses unsafe inputs, private values, drift without acceptance, non-linear
 /// history, metadata loss, linter failures or a concurrently changed destination.
 pub fn replay(request: ReplayRequest<'_>) -> Result<ReplayReport, ReplayError> {
+    crate::admit_host(crate::HostCommand::Replay).map_err(|error| refuse(error.to_string()))?;
     let started = Instant::now();
     let scratch = fs::canonicalize(std::env::temp_dir())?;
     for root in [request.repository_root, request.out] {

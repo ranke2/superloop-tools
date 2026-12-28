@@ -174,8 +174,12 @@ fn a_foreign_file_in_the_way_refuses_its_loop_and_the_run_goes_on() {
         told.contains("superloop-chat-export: refused loop alpha: "),
         "{told}"
     );
+    let foreign = chats.path().join("alpha").join("index.html");
     assert!(
-        told.contains("alpha/index.html\" stands where the run writes"),
+        told.contains(&format!(
+            "{:?} stands where the run writes",
+            foreign.display().to_string()
+        )),
         "{told}"
     );
     assert!(
@@ -405,6 +409,7 @@ fn an_unreadable_directory_fails_with_status_one() {
 }
 
 /// ´test:integration:the-home-defaults-need-home´
+#[cfg(unix)]
 #[test]
 fn the_home_defaults_need_home() {
     let output = Command::new(BINARY)
@@ -414,6 +419,210 @@ fn the_home_defaults_need_home() {
         .expect("run superloop-chat-export");
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("HOME is unset"));
+}
+
+/// ´test:integration:windows-refuses-folders-it-cannot-hold-with-status-two´
+#[cfg(windows)]
+#[test]
+fn windows_refuses_folders_it_cannot_hold_with_status_two() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (registry, projects, _) = delta(root.path());
+    let chats = root.path().join("chats");
+    let drive = root.path().ancestors().last().expect("drive root");
+    for (chats, projects, role) in [
+        (drive, projects.as_path(), "unusable chats directory"),
+        (chats.as_path(), drive, "unreadable projects directory"),
+    ] {
+        let output = run_into(chats, &registry, projects, &["--loop", "delta"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            told.starts_with(&format!("superloop-chat-export: {role} "))
+                && told.ends_with(": host-unsupported: superloop-chat-export requires a folder below the root of a local NTFS drive\n"),
+            "{told}"
+        );
+    }
+    let unstored = root.path().join("chats.");
+    let output = run_into(&unstored, &registry, &projects, &["--loop", "delta"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        told.starts_with("superloop-chat-export: unwritable chats directory ")
+            && told.contains(": name-not-representable: "),
+        "{told}"
+    );
+    assert!(!chats.exists());
+}
+
+/// ´test:integration:windows-refuses-a-loop-without-a-folder-of-its-own´
+#[cfg(windows)]
+#[test]
+fn windows_refuses_a_loop_without_a_folder_of_its_own() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (registry, projects, _) = delta(root.path());
+    let chats = root.path().join("chats");
+    for (file, name) in [("other", "epsilon"), ("case", "Epsilon"), ("device", "nul")] {
+        std::fs::write(
+            registry.join(format!("{file}.env")),
+            format!("LOOP_NAME={name}\nLOOP_CWD=D:\\dev\\{file}\n"),
+        )
+        .expect("registry entry");
+    }
+    for (name, message) in [
+        ("nul", "registered loop \"nul\": name-not-representable: "),
+        (
+            "epsilon",
+            "host-unsupported: superloop-chat-export requires loop names that differ in more than case, found \"epsilon\" and \"Epsilon\"",
+        ),
+    ] {
+        let output = run_into(&chats, &registry, &projects, &["--loop", name]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains(message), "{told}");
+        assert!(!chats.exists());
+    }
+    let output = run_into(&chats, &registry, &projects, &["--loop", "delta"]);
+    assert!(output.status.success(), "{output:?}");
+    // Every registered loop: the others are exported all the same.
+    let chats = root.path().join("every");
+    let output = run_into(&chats, &registry, &projects, &["--all"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let lines = stdout_lines(&output);
+    assert_eq!(lines.len(), 2, "{output:?}");
+    assert!(lines[0].starts_with("loop=delta "), "{output:?}");
+    assert_eq!(without_wall(&lines[1]), "loops=1");
+    let told = String::from_utf8_lossy(&output.stderr);
+    for name in ["Epsilon", "epsilon", "nul"] {
+        assert!(
+            told.contains(&format!("left out registered loop {name:?}: ")),
+            "{told}"
+        );
+    }
+    assert!(told.contains("left out 3 registered loops"), "{told}");
+    assert!(chats.join("delta").join("p0001.html").is_file());
+    assert!(!chats.join("epsilon").exists());
+}
+
+/// The defaults lie below the profile folder the system names, not `HOME`.
+///
+/// ´test:integration:a-windows-export-takes-its-defaults-from-the-profile-folder´
+#[cfg(windows)]
+#[test]
+fn a_windows_export_takes_its_defaults_from_the_profile_folder() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (registry, projects, _) = delta(root.path());
+    let profile = root.path().join("profile");
+    let state = profile.join(".local").join("share").join("superloop-tools");
+    std::fs::create_dir_all(&state).expect("registry parent");
+    std::fs::create_dir_all(profile.join(".claude")).expect("projects parent");
+    std::fs::rename(&registry, state.join("loops.d")).expect("default registry");
+    std::fs::rename(&projects, profile.join(".claude").join("projects")).expect("default projects");
+    let output = Command::new(BINARY)
+        .arg("--all")
+        .env("USERPROFILE", &profile)
+        .env("HOME", root.path().join("absent"))
+        .output()
+        .expect("run superloop-chat-export");
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        profile
+            .join("chats")
+            .join("delta")
+            .join("p0001.html")
+            .is_file()
+    );
+}
+
+/// Makes a junction, the link that needs no privilege.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let made = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("junction command");
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// ´test:integration:junctions-in-the-projects-folder-are-named-and-left-unread´
+#[cfg(windows)]
+#[test]
+fn junctions_in_the_projects_folder_are_named_and_left_unread() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (registry, projects, project) = delta(root.path());
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside folder");
+    std::fs::write(
+        outside.join("OUTSIDE.jsonl"),
+        invented_record(9, None, "Outside"),
+    )
+    .expect("outside session");
+    std::fs::create_dir(project.join("SESSION-ID")).expect("session folder");
+    let links = [
+        projects.join("-home-alpha-dev-delta--claude-worktrees-linked"),
+        project.join("LINKED.jsonl"),
+        project.join("SESSION-ID").join("subagents"),
+    ];
+    for link in &links {
+        junction(link, &outside);
+    }
+    let chats = root.path().join("chats");
+    let output = run_into(&chats, &registry, &projects, &["--loop", "delta"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = &stdout_lines(&output)[0];
+    for field in [" folders=1 ", " files=1 ", " skipped=2 ", " agents=0 "] {
+        assert!(report.contains(field), "{report}");
+    }
+    let told = String::from_utf8_lossy(&output.stderr);
+    for link in &links {
+        let named = format!("{:?}", link.display().to_string());
+        assert!(told.contains(&named), "{told}");
+    }
+    let page = std::fs::read_to_string(chats.join("delta").join("p0001.html")).expect("page");
+    assert!(!page.contains("Outside"));
+}
+
+/// ´test:integration:a-windows-render-error-still-exports-later-loops´
+#[cfg(windows)]
+#[test]
+fn a_windows_render_error_still_exports_later_loops() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (registry, projects, _) = delta(root.path());
+    std::fs::write(
+        registry.join("epsilon.env"),
+        "LOOP_NAME=epsilon\nLOOP_CWD=/home/alpha/dev/epsilon\n",
+    )
+    .expect("later registry entry");
+    let epsilon = projects.join("-home-alpha-dev-epsilon");
+    std::fs::create_dir(&epsilon).expect("later project folder");
+    std::fs::write(
+        epsilon.join("SESSION-ID.jsonl"),
+        invented_record(8, None, "Later loop"),
+    )
+    .expect("later session");
+    let chats = root.path().join("chats");
+    let blocked = chats.join("delta");
+    std::fs::create_dir_all(&blocked).expect("blocked output folder");
+    // Shares reading alone and opens a directory, so nobody creates an entry.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x0200_0000)
+        .open(&blocked)
+        .expect("held output folder");
+    let output = run_into(&chats, &registry, &projects, &["--all"]);
+    drop(holder);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let lines = stdout_lines(&output);
+    assert!(without_wall(&lines[0]).starts_with("loop=delta folders=1 status=failed"));
+    assert!(lines[1].starts_with("loop=epsilon folders=1 files=1 "));
+    assert!(chats.join("epsilon").join("p0001.html").is_file());
 }
 
 /// A registry naming the loop `delta` and a projects folder holding its one
@@ -510,11 +719,20 @@ fn a_worktree_resume_joins_session_and_agent_records_once() {
         invented_record(4, Some(3), "Agent resumed"),
     )
     .expect("resumed agent");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(
         &base_meta,
         worktree.join("SESSION-ID/subagents/agent-a.meta.json"),
     )
     .expect("linked second meta");
+    #[cfg(windows)]
+    junction(
+        &worktree
+            .join("SESSION-ID")
+            .join("subagents")
+            .join("agent-a.meta.json"),
+        &base,
+    );
     let chats = root.path().join("chats");
     let output = run_into(&chats, &registry, &projects, &["--loop", "delta"]);
     assert!(output.status.success(), "{output:?}");
@@ -824,6 +1042,7 @@ fn a_worktree_alone_is_read_without_borrowing_a_prefix_neighbour() {
 }
 
 /// ´test:integration:a-linked-worktree-folder-is-named-without-being-read´
+#[cfg(unix)]
 #[test]
 fn a_linked_worktree_folder_is_named_without_being_read() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -927,6 +1146,7 @@ fn two_branches_of_one_session_do_not_stop_later_loops() {
 }
 
 /// ´test:integration:a-render-error-still-exports-later-loops´
+#[cfg(unix)]
 #[test]
 fn a_render_error_still_exports_later_loops() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1001,7 +1221,10 @@ fn an_agent_id_in_another_session_stays_separate() {
         invented_record(8, None, "Other session"),
     )
     .expect("other session");
-    let repeated = worktree.join("OTHER/subagents/agent-a.jsonl");
+    let repeated = worktree
+        .join("OTHER")
+        .join("subagents")
+        .join("agent-a.jsonl");
     std::fs::write(&repeated, invented_record(4, None, "Other agent")).expect("other agent");
     let chats = root.path().join("chats");
     let output = run_into(&chats, &registry, &projects, &["--loop", "delta"]);
@@ -1009,7 +1232,10 @@ fn an_agent_id_in_another_session_stays_separate() {
     let report = &stdout_lines(&output)[0];
     assert!(report.contains(" ignored=1 "), "{report}");
     assert!(report.contains(" agents=1 "), "{report}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains(&repeated.display().to_string()));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("{:?}", repeated.display().to_string()))
+    );
     let agent =
         std::fs::read_to_string(chats.join("delta/agents/a-01.html")).expect("base agent page");
     assert!(agent.contains("Base agent"));
@@ -1039,6 +1265,7 @@ fn a_long_worktree_remainder_is_still_read() {
 }
 
 /// ´test:integration:links-and-pipes-in-a-project-are-named-counted-and-left-unread´
+#[cfg(unix)]
 #[test]
 fn links_and_pipes_in_a_project_are_named_counted_and_left_unread() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -1078,6 +1305,7 @@ fn links_and_pipes_in_a_project_are_named_counted_and_left_unread() {
 }
 
 /// ´test:integration:a-run-under-a-umask-of-0777-leaves-no-staging-folder´
+#[cfg(unix)]
 #[test]
 fn a_run_under_a_umask_of_0777_leaves_no_staging_folder() {
     use std::os::unix::fs::PermissionsExt as _;

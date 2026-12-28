@@ -1,15 +1,30 @@
+#[cfg(windows)]
+use crate::files_windows::open;
+#[cfg(windows)]
+pub use crate::files_windows::{app_running, backup, list};
+#[cfg(unix)]
 use nix::dir::Dir;
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
+#[cfg(unix)]
 use nix::sys::stat::Mode;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Open one input without following a link; `O_NOATIME` preserves its access time.
+#[cfg(unix)]
 pub fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -30,6 +45,8 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// List a directory in name order; `O_NOATIME` preserves its access time.
+#[cfg(unix)]
 pub fn list(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut directory = match Dir::open(
         path,
@@ -57,6 +74,8 @@ pub fn list(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Ask the kernel for a POSIX record lock on the application's lock file.
+#[cfg(unix)]
 pub fn app_running(path: &Path) -> io::Result<bool> {
     let file = match open(path) {
         Ok(file) => file,
@@ -74,6 +93,8 @@ pub fn app_running(path: &Path) -> io::Result<bool> {
     Ok(i32::from(lock.l_type) != libc::F_UNLCK)
 }
 
+/// Archive the folder beside itself with the host's tar.
+#[cfg(unix)]
 pub fn backup(root: &Path, prefix: &str) -> io::Result<PathBuf> {
     let root = std::path::absolute(root)?;
     let parent = root
@@ -100,6 +121,7 @@ pub fn backup(root: &Path, prefix: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(unix)]
 pub fn json(path: &Path) -> io::Result<serde_json::Value> {
     serde_json::from_slice(&read(path)?).map_err(io::Error::other)
 }

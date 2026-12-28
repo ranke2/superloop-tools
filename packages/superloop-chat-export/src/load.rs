@@ -11,7 +11,10 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -20,8 +23,9 @@ use sha2::{Digest as _, Sha256};
 use crate::agents::AgentThread;
 use crate::head::{Compaction, Kind, RawHead, RecordId, parse_timestamp};
 use crate::input::{EntryKind, InputFile, Project, Reached};
-use crate::names::is_segment;
+use crate::names::names_pages;
 use crate::pool;
+use crate::registry::folder_key;
 
 /// The most bytes of one transcript line the first pass holds; a longer line
 /// is read through without being kept, and counted.
@@ -293,8 +297,8 @@ pub struct SourceFile {
     pub bytes: u64,
     pub modified: Option<SystemTime>,
     pub scan: FileScan,
-    /// Where the scan read the file, and the device and inode it read; none
-    /// for a scan made in memory.
+    /// Where the scan read the file, and the identity of the file it read;
+    /// none for a scan made in memory.
     pub origin: Option<Origin>,
 }
 
@@ -302,13 +306,35 @@ pub struct SourceFile {
 #[derive(Clone, Debug)]
 pub struct Origin {
     pub input: InputFile,
-    pub device: u64,
-    pub inode: u64,
+    pub identity: Identity,
+}
+
+/// Which file an open file is: its device and inode.
+#[cfg(unix)]
+pub type Identity = (u64, u64);
+
+/// Which file an open file is: its volume and 128-bit file number.
+#[cfg(windows)]
+pub type Identity = superloop_cli_common::platform::dir::FileIdentity;
+
+/// The device and inode of an open file.
+#[cfg(unix)]
+fn identity(file: &File) -> io::Result<Identity> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The volume and file number of an open file. Like an inode, the number can
+/// be given again once the file is gone; the record digests decide then.
+#[cfg(windows)]
+fn identity(file: &File) -> io::Result<Identity> {
+    superloop_cli_common::platform::dir::identity(file.as_handle())
+        .map_err(|error| crate::folder::host_error(&error))
 }
 
 impl SourceFile {
     /// Opens the file again the way the scan reached it, as the file the scan
-    /// read: the same device and inode, no shorter than it was.
+    /// read: of the same identity, no shorter than it was.
     ///
     /// # Errors
     ///
@@ -330,9 +356,7 @@ impl SourceFile {
             return Err(changed());
         };
         let metadata = file.metadata()?;
-        if (metadata.dev(), metadata.ino()) != (origin.device, origin.inode)
-            || metadata.len() < self.bytes
-        {
+        if identity(&file)? != origin.identity || metadata.len() < self.bytes {
             return Err(changed());
         }
         Ok(file)
@@ -362,7 +386,7 @@ pub struct LoopSource {
 fn session_named(path: &Path) -> bool {
     path.file_stem()
         .and_then(|stem| stem.to_str())
-        .is_some_and(is_segment)
+        .is_some_and(names_pages)
 }
 
 /// A subagent file's id: its name is `agent-ID.jsonl` with ID a segment.
@@ -371,7 +395,7 @@ pub fn agent_id(path: &Path) -> Option<&str> {
     path.file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.strip_prefix("agent-"))
-        .filter(|id| is_segment(id))
+        .filter(|id| names_pages(id))
 }
 
 fn is_transcript(name: &OsStr) -> bool {
@@ -394,10 +418,9 @@ impl LoopSource {
                     .and_then(Path::file_name)
                     .map(OsStr::to_owned)
             };
-            let first = self
-                .agents
-                .iter()
-                .find(|earlier| agent_id(&earlier.path) == agent_id(&input.path));
+            let first = self.agents.iter().find(|earlier| {
+                agent_id(&earlier.path).map(folder_key) == agent_id(&input.path).map(folder_key)
+            });
             if let Some(first) = first
                 && session(first) != session(&input)
             {
@@ -465,7 +488,7 @@ impl LoopSource {
                     source.skipped.push(path);
                     continue;
                 }
-                let Some(id) = agent_id(&path).map(str::to_owned) else {
+                let Some(id) = agent_id(&path).map(|id| folder_key(id).into_owned()) else {
                     source.ignored.push(path);
                     continue;
                 };
@@ -517,6 +540,7 @@ pub fn scan_file(input: &InputFile) -> io::Result<Option<SourceFile>> {
         return Ok(None);
     };
     let metadata = file.metadata()?;
+    let identity = identity(&file)?;
     let scan = FileScan::read(BufReader::with_capacity(1 << 20, file))?;
     Ok(Some(SourceFile {
         path: input.path.clone(),
@@ -526,8 +550,7 @@ pub fn scan_file(input: &InputFile) -> io::Result<Option<SourceFile>> {
         scan,
         origin: Some(Origin {
             input: input.clone(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            identity,
         }),
     }))
 }

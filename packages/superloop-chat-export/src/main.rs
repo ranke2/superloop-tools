@@ -9,10 +9,14 @@ use std::time::Instant;
 use clap::{CommandFactory as _, Parser};
 use minijinja::Environment;
 use superloop_chat_export::agents::{attach, load_agents};
-use superloop_chat_export::folder::{Folder, create_apart};
+#[cfg(windows)]
+use superloop_chat_export::folder::holdable;
+use superloop_chat_export::folder::{Folder, create_apart, create_folders};
 use superloop_chat_export::input::{Project, Reached};
 use superloop_chat_export::load::{Heads, LoopSource};
 use superloop_chat_export::names::is_segment;
+#[cfg(windows)]
+use superloop_chat_export::names::storable;
 use superloop_chat_export::plan::{PAGE_BUDGET, Summary, plan, write_dump};
 use superloop_chat_export::registry::{project_folders, project_slug, read_registry};
 use superloop_chat_export::render::{
@@ -71,9 +75,12 @@ fn block_limit(text: &str) -> Result<u64, String> {
     Ok(limit)
 }
 
-/// A failure that ends the run: a usage error (status 2) or an unreadable
-/// input (status 1).
+/// A failure that ends the run: a usage error (status 2), an unreadable input
+/// (status 1) or, on Windows, a property the host does not give the program
+/// (status 2).
 enum Failure {
+    #[cfg(windows)]
+    Host(String),
     Usage(String),
     Io(String),
 }
@@ -84,20 +91,55 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// The failure `message` tells of `error`: an unreadable input, whatever the
+/// error's kind.
+#[cfg(unix)]
+const fn failed(_error: &io::Error, message: String) -> Failure {
+    Failure::Io(message)
+}
+
+/// The failure `message` tells of `error`: the host's refusal when the error
+/// is `Unsupported`, else an unreadable input.
+#[cfg(windows)]
+fn failed(error: &io::Error, message: String) -> Failure {
+    if error.kind() == io::ErrorKind::Unsupported {
+        Failure::Host(message)
+    } else {
+        Failure::Io(message)
+    }
+}
+
 /// Writes a message to the error stream; the stream failing leaves nothing
 /// else to tell.
 fn tell(message: &str) {
     let _ignored = writeln!(io::stderr().lock(), "superloop-chat-export: {message}");
 }
 
+/// The user's root folder: what `HOME` names.
+#[cfg(unix)]
+fn user_root() -> Result<PathBuf, &'static str> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is unset")
+}
+
+/// The user's root folder: the profile folder the system names; `HOME` is not
+/// read.
+#[cfg(windows)]
+fn user_root() -> Result<PathBuf, &'static str> {
+    std::env::home_dir().ok_or("the profile folder is unknown")
+}
+
+/// The directory given, or the one at the `/`-separated `relative` below the
+/// user's root folder.
 fn home_default(given: Option<PathBuf>, relative: &str) -> Result<PathBuf, Failure> {
     given.map_or_else(
         || {
-            std::env::var_os("HOME")
-                .map(|home| Path::new(&home).join(relative))
-                .ok_or_else(|| {
-                    Failure::Usage(format!("HOME is unset; pass the directory for {relative}"))
-                })
+            let mut path = user_root().map_err(|missing| {
+                Failure::Usage(format!("{missing}; pass the directory for {relative}"))
+            })?;
+            path.extend(relative.split('/'));
+            Ok(path)
         },
         Ok,
     )
@@ -149,12 +191,71 @@ fn selected(
     Ok(names)
 }
 
+/// Checks that this host gives the loop `name` a folder of its own: it stores
+/// the name, and no other registered name equals it but for case.
+#[cfg(windows)]
+fn own_folder(name: &str, registered: &BTreeMap<String, String>) -> Result<(), String> {
+    storable(name).map_err(|refusal| refusal.to_string())?;
+    registered
+        .keys()
+        .find(|other| *other != name && other.eq_ignore_ascii_case(name))
+        .map_or(Ok(()), |other| {
+            Err(format!(
+                "host-unsupported: superloop-chat-export requires loop names that differ in more than case, found {name:?} and {other:?}"
+            ))
+        })
+}
+
+/// The selected loops that this host gives a folder of their own, and the
+/// number of the others: under `all` each is named and left out, and one the
+/// command line names ends the run.
+#[cfg(windows)]
+fn with_own_folders(
+    names: Vec<String>,
+    all: bool,
+    registered: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, usize), Failure> {
+    let mut kept = Vec::new();
+    let mut left_out = 0;
+    for name in names {
+        match own_folder(&name, registered) {
+            Ok(()) => kept.push(name),
+            Err(refusal) if all => {
+                tell(&format!("left out registered loop {name:?}: {refusal}"));
+                left_out += 1;
+            }
+            Err(refusal) => {
+                return Err(Failure::Host(format!(
+                    "registered loop {name:?}: {refusal}"
+                )));
+            }
+        }
+    }
+    Ok((kept, left_out))
+}
+
+/// Refuses a projects folder the host layer does not hold, before anything is
+/// created.
+#[cfg(windows)]
+fn require_holdable(projects: &Path) -> Result<(), Failure> {
+    holdable(projects).map_err(|error| {
+        let message = format!(
+            "unreadable projects directory {}: {error}",
+            projects.display()
+        );
+        failed(&error, message)
+    })
+}
+
 /// Creates the plan dump through its checked folder's descriptor, refusing a
 /// folder under the projects or the output directory and any existing file.
 fn create_dump(path: &Path, projects: &Path, chats: &Path) -> Result<BufWriter<File>, Failure> {
     create_apart(path, &[(projects, "projects"), (chats, "output")])
         .map(BufWriter::new)
-        .map_err(|error| Failure::Io(format!("refused plan dump {}: {error}", path.display())))
+        .map_err(|error| {
+            let message = format!("refused plan dump {}: {error}", path.display());
+            failed(&error, message)
+        })
 }
 
 /// What every loop's export shares.
@@ -245,10 +346,11 @@ fn open_projects(
                 export.projects.join(&folder).display().to_string()
             )),
             Err(error) => {
-                return Err(Failure::Io(format!(
+                let message = format!(
                     "unreadable project folder {}: {error}",
                     export.projects.join(&folder).display()
-                )));
+                );
+                return Err(failed(&error, message));
             }
         }
     }
@@ -399,7 +501,7 @@ fn export_selected(
                 .map_err(Failure::from)?;
                 failed += 1;
             }
-            Err(Failure::Usage(message)) => return Err(Failure::Usage(message)),
+            Err(failure) => return Err(failure),
         }
     }
     Ok((refused, failed))
@@ -434,18 +536,18 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
         ));
     }
     let names = selected(loops, all, &registered)?;
+    #[cfg(windows)]
+    let (names, left_out) = with_own_folders(names, all, &registered)?;
+    #[cfg(windows)]
+    require_holdable(&projects)?;
     let registered_slugs: Vec<String> = registered.values().map(|cwd| project_slug(cwd)).collect();
-    std::fs::create_dir_all(&chats).map_err(|error| {
-        Failure::Io(format!(
-            "unwritable chats directory {}: {error}",
-            chats.display()
-        ))
+    create_folders(&chats).map_err(|error| {
+        let message = format!("unwritable chats directory {}: {error}", chats.display());
+        failed(&error, message)
     })?;
     let chats_folder = Folder::open(&chats).map_err(|error| {
-        Failure::Io(format!(
-            "unusable chats directory {}: {error}",
-            chats.display()
-        ))
+        let message = format!("unusable chats directory {}: {error}", chats.display());
+        failed(&error, message)
     })?;
     let mut dump = dump_plan
         .map(|path| create_dump(&path, &projects, &chats))
@@ -483,6 +585,12 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
         started.elapsed().as_millis()
     )
     .map_err(Failure::from)?;
+    #[cfg(windows)]
+    if left_out > 0 {
+        return Err(Failure::Host(format!(
+            "left out {left_out} registered loops this host gives no folder of their own, failed {failed} loops and refused {refused} loops; see the messages above"
+        )));
+    }
     if failed > 0 {
         return Err(Failure::Io(format!(
             "failed {failed} loops and refused {refused} loops; see the messages above"
@@ -517,5 +625,54 @@ fn main() -> ExitCode {
             tell(&message);
             ExitCode::FAILURE
         }
+        #[cfg(windows)]
+        Err(Failure::Host(message)) => {
+            tell(&message);
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::process::Command;
+
+    use super::home_default;
+
+    /// The defaults are taken in a child process whose `HOME` and profile
+    /// folder differ, so a default read from `HOME` fails.
+    ///
+    /// ´test:unit:the-windows-defaults-lie-below-the-profile-folder´
+    #[test]
+    fn the_windows_defaults_lie_below_the_profile_folder() {
+        const CHILD: &str = "SUPERLOOP_CHAT_EXPORT_PROFILE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::the_windows_defaults_lie_below_the_profile_folder",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", r"D:\invented\home")
+                .env("USERPROFILE", r"D:\invented\profile")
+                .output()
+                .expect("run the test in a child process");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        let Ok(found) = home_default(None, ".claude/projects") else {
+            panic!("no default");
+        };
+        assert_eq!(found.as_os_str(), r"D:\invented\profile\.claude\projects");
+        let given = std::path::PathBuf::from(r"D:\dev\projects");
+        let Ok(kept) = home_default(Some(given.clone()), ".claude/projects") else {
+            panic!("the given directory is refused");
+        };
+        assert_eq!(kept, given);
     }
 }

@@ -6,6 +6,14 @@ use crate::keys::MergeResult;
 use crate::runner::{CommandSpec, Runner, invoke};
 use crate::state::{AccountState, SurfaceState};
 
+/// Name by which `ssh-keygen` reads a public key from standard input.
+#[cfg(unix)]
+const FINGERPRINT_INPUT: &str = "/dev/stdin";
+/// Name by which `ssh-keygen` reads a public key from standard input. `-` is
+/// the spelling in the OpenSSH manual; the bundled program is unmeasured.
+#[cfg(windows)]
+const FINGERPRINT_INPUT: &str = "-";
+
 fn write_surface<W: io::Write>(
     output: &mut W,
     label: &str,
@@ -93,7 +101,7 @@ pub(crate) fn write_account_report<R: Runner, W: io::Write>(
             vec![
                 String::from("ssh-keygen"),
                 String::from("-lf"),
-                String::from("/dev/stdin"),
+                String::from(FINGERPRINT_INPUT),
             ],
             format!("{line}\n").into_bytes(),
             false,

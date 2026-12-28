@@ -1,14 +1,31 @@
 use std::collections::BTreeSet;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 use std::path::{Path, PathBuf};
 
-use crate::config::LoopOptions;
+#[cfg(windows)]
+use superloop_cli_common::platform::access::{
+    AccessError, AccessPolicy, create_dir_with, create_new_with, verify_exact,
+};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError, Kind, identity};
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::Principal;
+
+use crate::config::{LoopOptions, ssh_option_path};
+#[cfg(windows)]
+use crate::config::{check_include_path, user_root};
 use crate::error::{ProvisionError, publication_error};
 use crate::keys::parse_key_text;
-use crate::runner::{CommandSpec, Runner, failed_command, invoke, require_success};
+#[cfg(unix)]
+use crate::runner::failed_command;
+use crate::runner::{CommandSpec, Runner, invoke, require_success};
 
 const COORDINATOR_ENV: &str = "LOOP_KEYGEN_COORDINATOR";
 const CLIENT_CONFIG_ENV: &str = "LOOP_KEYGEN_CLIENT_CONFIG";
@@ -111,6 +128,16 @@ pub(crate) fn plan_loop_keygen(
     Ok(LoopPlan { paths, commands })
 }
 
+/// The key directory between creation and reading; the Unix commands reach it by path.
+#[cfg(unix)]
+struct KeyDirectory;
+
+/// The key directory, held from before the first write until the public keys are read.
+#[cfg(windows)]
+type KeyDirectory = Dir;
+
+/// Report whether a name is taken, through `test -e` and `test -L`.
+#[cfg(unix)]
 fn probe_local_path<R: Runner, W: io::Write>(
     path: &str,
     runner: &mut R,
@@ -132,6 +159,69 @@ fn probe_local_path<R: Runner, W: io::Write>(
         }
     }
     Ok(false)
+}
+
+/// Report whether a name is taken, without following a link: a dangling link
+/// counts as present, and any failure other than absence is an error.
+#[cfg(windows)]
+fn probe_local_path<R: Runner, W: io::Write>(
+    path: &str,
+    _runner: &mut R,
+    _output: &mut W,
+) -> Result<bool, ProvisionError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_metadata) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ProvisionError::runtime(
+            "command_failure",
+            format!("probe-key-path-{path}: {error}"),
+        )),
+    }
+}
+
+/// Read a generated public key through `cat`.
+#[cfg(unix)]
+fn read_public_key<R: Runner, W: io::Write>(
+    _directory: &KeyDirectory,
+    label: &str,
+    path: &str,
+    runner: &mut R,
+    output: &mut W,
+) -> Result<Vec<u8>, ProvisionError> {
+    let command = CommandSpec::local(
+        label,
+        vec![String::from("cat"), path.to_owned()],
+        Vec::new(),
+        false,
+    );
+    let result = require_success(
+        &command,
+        invoke("account keygen", runner, &command, output)?,
+    )?;
+    Ok(result.stdout)
+}
+
+/// Read a generated public key from the held directory, without following a link.
+#[cfg(windows)]
+fn read_public_key<R: Runner, W: io::Write>(
+    directory: &KeyDirectory,
+    label: &str,
+    path: &str,
+    _runner: &mut R,
+    _output: &mut W,
+) -> Result<Vec<u8>, ProvisionError> {
+    let path = Path::new(path);
+    let mut file = directory
+        .open_file(Path::new(file_name(path)?), Access::Read)
+        .map_err(|error| directory_failure(path, &error))?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes).map_err(|error| {
+        ProvisionError::runtime(
+            "command_failure",
+            format!("{label}: {}: {error}", path.display()),
+        )
+    })?;
+    Ok(bytes)
 }
 
 fn write_verbatim<W: io::Write>(output: &mut W, text: &[u8]) -> Result<(), ProvisionError> {
@@ -300,6 +390,23 @@ fn routes_path(input: &LoopOutputInput) -> PathBuf {
     input.client_config.with_file_name("known_hosts.routes")
 }
 
+/// Whether the client configuration occupies the routes file's name.
+#[cfg(unix)]
+fn client_config_is_routes_file(input: &LoopOutputInput) -> bool {
+    routes_path(input) == input.client_config
+}
+
+/// Whether the client configuration occupies the routes file's name. Windows
+/// ignores case and trailing dots and spaces in a file name.
+#[cfg(windows)]
+fn client_config_is_routes_file(input: &LoopOutputInput) -> bool {
+    input.client_config.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case("known_hosts.routes")
+    })
+}
+
 fn render_known_hosts(input: &LoopOutputInput) -> String {
     let mut rendered = String::new();
     for route in &input.routes {
@@ -369,14 +476,24 @@ fn path_text<'a>(label: &str, path: &'a Path) -> Result<&'a str, ProvisionError>
     Ok(value)
 }
 
+/// Spell a path for the rendered configuration, or refuse the command.
+fn configuration_path(path: &Path) -> Result<String, ProvisionError> {
+    ssh_option_path(path)
+        .map_err(|property| ProvisionError::host_unsupported("account keygen", property))
+}
+
 fn validate_output_input(input: &LoopOutputInput) -> Result<(), ProvisionError> {
     validate_line_value("coordinator", &input.coordinator)?;
     path_text("client config", &input.client_config)?;
+    #[cfg(windows)]
+    check_include_path(&input.client_config)
+        .map_err(|property| ProvisionError::host_unsupported("account keygen", property))?;
     let mut aliases = BTreeSet::new();
     for record in &input.ssh_records {
         validate_alias_only("alias", &record.alias)?;
         validate_alias_only("user", &record.user)?;
         path_text("identity file", &record.identity_file)?;
+        configuration_path(&record.identity_file)?;
         if !aliases.insert(record.alias.as_str()) {
             return Err(route_error(&record.alias, "duplicate SSH record alias"));
         }
@@ -397,9 +514,8 @@ fn validate_output_input(input: &LoopOutputInput) -> Result<(), ProvisionError> 
         }
     }
     if input.routes.iter().any(|route| route.host_key.is_some()) {
-        let path = routes_path(input);
-        path_text("routes file", &path)?;
-        if path == input.client_config {
+        path_text("routes file", &routes_path(input))?;
+        if client_config_is_routes_file(input) {
             return Err(ProvisionError::usage(
                 "client config must differ from known_hosts.routes",
             ));
@@ -415,7 +531,7 @@ pub(crate) fn render_request_and_ssh(
     worker: &str,
 ) -> Result<String, ProvisionError> {
     validate_output_input(input)?;
-    let client_config = path_text("client config", &input.client_config)?;
+    let client_config = configuration_path(&input.client_config)?;
     let mut rendered = String::new();
     writeln!(
         &mut rendered,
@@ -429,7 +545,7 @@ pub(crate) fn render_request_and_ssh(
             .iter()
             .find(|route| route.alias == record.alias)
             .ok_or_else(|| route_error(&record.alias, "missing route"))?;
-        let identity_file = path_text("identity file", &record.identity_file)?;
+        let identity_file = configuration_path(&record.identity_file)?;
         writeln!(
             &mut rendered,
             "\nHost {}\n    HostName {}\n    Port {}\n    User {}\n    IdentityFile {identity_file}\n    IdentitiesOnly yes",
@@ -440,7 +556,7 @@ pub(crate) fn render_request_and_ssh(
             writeln!(
                 &mut rendered,
                 "    UserKnownHostsFile {}\n    StrictHostKeyChecking yes",
-                routes_path(input).display()
+                configuration_path(&routes_path(input))?
             )
             .expect("writing to a String cannot fail");
         } else {
@@ -453,6 +569,268 @@ pub(crate) fn render_request_and_ssh(
         }
     }
     Ok(rendered)
+}
+
+/// Class a failed open below a key or routes directory.
+#[cfg(windows)]
+fn directory_failure(path: &Path, error: &DirError) -> ProvisionError {
+    let detail = format!("{}: {error}", path.display());
+    match error {
+        DirError::AlreadyExists => ProvisionError::refusal(
+            "path_exists",
+            format!("refusing to overwrite existing path: {}", path.display()),
+        ),
+        DirError::LinkRefused(_) | DirError::KindMismatch => {
+            ProvisionError::refusal("unsafe_path", detail)
+        }
+        DirError::NameRefused(_) => ProvisionError::usage(detail),
+        DirError::PathForm | DirError::StorageUnsupported(_) => ProvisionError::host_unsupported(
+            "account keygen",
+            &format!("an NTFS directory below a local drive: {detail}"),
+        ),
+        _ => ProvisionError::runtime("command_failure", detail),
+    }
+}
+
+/// Class a failed creation under the owner-only rule.
+#[cfg(windows)]
+fn creation_failure(path: &Path, error: &AccessError) -> ProvisionError {
+    match error {
+        AccessError::Dir(error) => directory_failure(path, error),
+        AccessError::Mismatch { .. } => ProvisionError::host_unsupported(
+            "account keygen",
+            &format!(
+                "owner-only access at file creation: {}: {error}",
+                path.display()
+            ),
+        ),
+        _ => ProvisionError::runtime("command_failure", format!("{}: {error}", path.display())),
+    }
+}
+
+/// Class a failed creation and remove the empty object that a refused rule leaves,
+/// because its name would refuse the next attempt.
+#[cfg(windows)]
+fn withdraw_creation(
+    parent: &Dir,
+    name: &OsStr,
+    kind: Kind,
+    path: &Path,
+    error: &AccessError,
+) -> ProvisionError {
+    let mut failure = creation_failure(path, error);
+    if matches!(error, AccessError::Mismatch { .. })
+        && let Err(kept) = parent.remove(name, kind)
+        && !matches!(kept, DirError::NotFound)
+    {
+        write!(&mut failure.detail, "; the empty object remains: {kept}")
+            .expect("writing to a String cannot fail");
+    }
+    failure
+}
+
+/// The rule of modes 0600 and 0700: the calling user alone.
+#[cfg(windows)]
+fn owner_only(path: &Path) -> Result<AccessPolicy, ProvisionError> {
+    Principal::current()
+        .map(AccessPolicy::owner_only)
+        .map_err(|error| creation_failure(path, &error.into()))
+}
+
+#[cfg(windows)]
+fn file_name(path: &Path) -> Result<&OsStr, ProvisionError> {
+    path.file_name()
+        .ok_or_else(|| directory_failure(path, &DirError::PathForm))
+}
+
+/// Hold the directory of a file, without following links, and name the file in it.
+#[cfg(windows)]
+fn hold_parent(path: &Path) -> Result<(Dir, OsString), ProvisionError> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| ProvisionError::usage(format!("{}: {error}", path.display())))?;
+    let name = file_name(&absolute)?.to_owned();
+    let parent = absolute.parent().unwrap_or(&absolute);
+    let directory = Dir::open_root(parent).map_err(|error| directory_failure(parent, &error))?;
+    Ok((directory, name))
+}
+
+/// Check every host requirement of key generation, then hold the key directory.
+///
+/// The generator and the directory of the routes file are checked first: a missing
+/// key directory can be created here, and a refused command must leave nothing.
+#[cfg(windows)]
+fn prepare_generation<R: Runner>(
+    directory: &Path,
+    user_root: Option<&Path>,
+    routes: Option<&str>,
+    runner: &R,
+) -> Result<KeyDirectory, ProvisionError> {
+    runner
+        .require_program("ssh-keygen")
+        .map_err(|property| ProvisionError::host_unsupported("account keygen", property))?;
+    if let Some(routes) = routes {
+        hold_parent(Path::new(routes))?;
+    }
+    prepare_key_directory(directory, user_root)
+}
+
+/// Hold the key directory.
+///
+/// `ssh-keygen` creates a missing `.ssh` of the user, but no other directory. The
+/// keys are prepared before it runs, so that directory is created here instead, and
+/// its rule passes to the files that other programs create in it later.
+#[cfg(windows)]
+fn prepare_key_directory(
+    directory: &Path,
+    user_root: Option<&Path>,
+) -> Result<KeyDirectory, ProvisionError> {
+    let absolute = std::path::absolute(directory)
+        .map_err(|error| ProvisionError::usage(format!("{}: {error}", directory.display())))?;
+    match Dir::open_root(&absolute) {
+        Ok(held) => Ok(held),
+        Err(DirError::NotFound) if user_root.is_some_and(|root| absolute == root.join(".ssh")) => {
+            let (parent, name) = hold_parent(&absolute)?;
+            create_dir_with(&parent, &name, &owner_only(&absolute)?.for_subtree()).map_err(
+                |error| withdraw_creation(&parent, &name, Kind::Directory, &absolute, &error),
+            )
+        }
+        Err(error) => Err(directory_failure(&absolute, &error)),
+    }
+}
+
+/// Write the pinned routes file once, through a shell with `umask` and noclobber.
+#[cfg(unix)]
+fn write_pinned_routes<R: Runner, W: io::Write>(
+    path: &str,
+    known_hosts: String,
+    runner: &mut R,
+    output: &mut W,
+) -> Result<(), ProvisionError> {
+    let command = CommandSpec::local(
+        "write-pinned-routes",
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "umask 077; set -C; cat > \"$1\"".into(),
+            "write-pinned-routes".into(),
+            path.into(),
+        ],
+        known_hosts.into_bytes(),
+        true,
+    );
+    require_success(
+        &command,
+        invoke("account keygen", runner, &command, output)?,
+    )?;
+    Ok(())
+}
+
+/// Write the pinned routes file once, created exclusively under the owner-only rule.
+#[cfg(windows)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the Unix sibling passes the text to its command"
+)]
+fn write_pinned_routes<R: Runner, W: io::Write>(
+    path: &str,
+    known_hosts: String,
+    _runner: &mut R,
+    _output: &mut W,
+) -> Result<(), ProvisionError> {
+    let path = Path::new(path);
+    let (directory, name) = hold_parent(path)?;
+    let mut file = create_new_with(&directory, &name, &owner_only(path)?)
+        .map_err(|error| withdraw_creation(&directory, &name, Kind::File, path, &error))?;
+    io::Write::write_all(&mut file, known_hosts.as_bytes()).map_err(|error| {
+        ProvisionError::runtime(
+            "command_failure",
+            format!("write-pinned-routes: {}: {error}", path.display()),
+        )
+    })
+}
+
+/// Generate one key pair; `ssh-keygen` creates the private key with mode 0600.
+#[cfg(unix)]
+fn generate_key<R: Runner, W: io::Write>(
+    _directory: &KeyDirectory,
+    command: &CommandSpec,
+    _path: &str,
+    runner: &mut R,
+    output: &mut W,
+) -> Result<(), ProvisionError> {
+    let result = invoke("account keygen", runner, command, output)?;
+    require_success(command, result)?;
+    Ok(())
+}
+
+/// Generate one key pair into a private file that exists before the key does.
+///
+/// The empty file is created exclusively under the owner-only rule, and
+/// `ssh-keygen` is told to overwrite it. It is expected to keep the file and its
+/// rule, which is unmeasured for the bundled program and verified below: a program
+/// that replaced the file or changed the rule is refused, and the file stays for
+/// inspection, because it can hold a key.
+#[cfg(windows)]
+fn generate_key<R: Runner, W: io::Write>(
+    directory: &KeyDirectory,
+    command: &CommandSpec,
+    path: &str,
+    runner: &mut R,
+    output: &mut W,
+) -> Result<(), ProvisionError> {
+    let path = Path::new(path);
+    let failure = |detail: &str| {
+        ProvisionError::runtime(
+            "command_failure",
+            format!("{}: {}: {detail}", command.label, path.display()),
+        )
+    };
+    let name = file_name(path)?;
+    let open = || {
+        directory
+            .open_file(Path::new(name), Access::Traverse)
+            .map_err(|error| directory_failure(path, &error))
+    };
+    let rule = owner_only(path)?;
+    let created = create_new_with(directory, name, &rule)
+        .map_err(|error| withdraw_creation(directory, name, Kind::File, path, &error))?;
+    // This handle carries no content right, so it cannot exclude the writer.
+    let held = open()?;
+    drop(created);
+
+    let request = CommandSpec {
+        input: b"y\n".to_vec(),
+        ..command.clone()
+    };
+    let result = invoke("account keygen", runner, &request, output)
+        .and_then(|result| require_success(&request, result));
+    let in_place = open().is_ok_and(|found| {
+        matches!(
+            (identity(found.as_handle()), identity(held.as_handle())),
+            (Ok(found), Ok(held)) if found == held
+        )
+    });
+    let empty = in_place
+        && held
+            .metadata()
+            .map_err(|error| failure(&error.to_string()))?
+            .len()
+            == 0;
+    if empty {
+        // An empty file holds no key, and its name would refuse the next attempt.
+        let removed = directory.remove(name, Kind::File);
+        result?;
+        removed.map_err(|error| directory_failure(path, &error))?;
+        return Err(failure("ssh-keygen wrote no key into the prepared file"));
+    }
+    result?;
+    if !in_place {
+        return Err(failure(
+            "ssh-keygen replaced the prepared file; inspect and remove the key files",
+        ));
+    }
+    verify_exact(held.as_handle(), &rule)
+        .map_err(|error| failure(&format!("{error}; inspect and remove the key files")))
 }
 
 pub(crate) fn run_loop_keygen<R: Runner, W: io::Write>(
@@ -482,7 +860,9 @@ pub(crate) fn run_loop_keygen_with_input<R: Runner, W: io::Write>(
     let plan = plan_loop_keygen(options, existing)?;
     let known_hosts = render_known_hosts(output_input);
     let known_hosts_path = routes_path(output_input);
-    if !known_hosts.is_empty() {
+    let routes = if known_hosts.is_empty() {
+        None
+    } else {
         let path = path_text("routes file", &known_hosts_path)?;
         if probe_local_path(path, runner, output)? {
             return Err(ProvisionError::refusal(
@@ -490,43 +870,30 @@ pub(crate) fn run_loop_keygen_with_input<R: Runner, W: io::Write>(
                 format!("refusing to overwrite existing routes file: {path}"),
             ));
         }
-        let command = CommandSpec::local(
-            "write-pinned-routes",
-            vec![
-                "sh".into(),
-                "-c".into(),
-                "umask 077; set -C; cat > \"$1\"".into(),
-                "write-pinned-routes".into(),
-                path.into(),
-            ],
-            known_hosts.into_bytes(),
-            true,
-        );
-        require_success(
-            &command,
-            invoke("account keygen", runner, &command, output)?,
-        )?;
+        Some(path)
+    };
+    #[cfg(unix)]
+    let directory = KeyDirectory;
+    #[cfg(windows)]
+    let directory = prepare_generation(
+        &options.directory,
+        user_root().ok().as_deref(),
+        routes,
+        runner,
+    )?;
+    if let Some(path) = routes {
+        write_pinned_routes(path, known_hosts, runner, output)?;
     }
-    for command in &plan.commands {
-        let result = invoke("account keygen", runner, command, output)?;
-        require_success(command, result)?;
+    for (command, path) in plan.commands.iter().zip([&plan.paths[0], &plan.paths[2]]) {
+        generate_key(&directory, command, path, runner, output)?;
     }
     let mut public_keys = Vec::new();
     for (label, path) in [
         ("read-loop-master-public-key", &plan.paths[1]),
         ("read-codex-worker-public-key", &plan.paths[3]),
     ] {
-        let command = CommandSpec::local(
-            label,
-            vec![String::from("cat"), path.clone()],
-            Vec::new(),
-            false,
-        );
-        let result = require_success(
-            &command,
-            invoke("account keygen", runner, &command, output)?,
-        )?;
-        let text = String::from_utf8(result.stdout).map_err(|_error| {
+        let bytes = read_public_key(&directory, label, path, runner, output)?;
+        let text = String::from_utf8(bytes).map_err(|_error| {
             ProvisionError::runtime(
                 "command_failure",
                 format!("public key is not UTF-8: {path}"),
@@ -554,7 +921,9 @@ pub(crate) fn run_loop_keygen_with_input<R: Runner, W: io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Reply, ScriptedRunner};
+    #[cfg(unix)]
+    use crate::tests::Reply;
+    use crate::tests::ScriptedRunner;
 
     fn input(routes: &str) -> Result<LoopOutputInput, ProvisionError> {
         output_input_from_environment(|name| {
@@ -700,6 +1069,7 @@ mod tests {
     }
 
     /// ´test:unit:pinned-file-is-written-through-runner-before-keys´
+    #[cfg(unix)]
     #[test]
     fn pinned_file_is_written_through_runner_before_keys() {
         let input = input("node-worker\t192.0.2.1\t2222\tssh-ed25519 AAAA node")
@@ -747,5 +1117,418 @@ mod tests {
         );
         assert!(write.mutation);
         runner.assert_done();
+    }
+
+    /// Runner that plays `ssh-keygen` through a closure over the private key path.
+    #[cfg(windows)]
+    struct Generator<F> {
+        generate: F,
+        commands: Vec<CommandSpec>,
+    }
+
+    #[cfg(windows)]
+    impl<F: FnMut(&Path) -> i32> Runner for Generator<F> {
+        fn run(&mut self, command: &CommandSpec) -> Result<crate::CommandOutput, crate::RunError> {
+            self.commands.push(command.clone());
+            let path = command.argv.last().expect("key path");
+            Ok(crate::CommandOutput {
+                status: (self.generate)(Path::new(path)),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                wall: std::time::Duration::ZERO,
+            })
+        }
+
+        fn require_program(&self, _name: &str) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    /// Run key generation in `directory` with one pinned route beside it.
+    #[cfg(windows)]
+    fn generate(
+        directory: &Path,
+        generate: impl FnMut(&Path) -> i32,
+    ) -> (Result<(), ProvisionError>, Vec<CommandSpec>, String) {
+        let mut input = input("node-worker\t192.0.2.1\t2222\tssh-ed25519 AAAA node")
+            .expect("valid pinned route");
+        input.client_config = directory.join("ssh_config");
+        let options = LoopOptions {
+            loop_name: "new-loop".into(),
+            directory: directory.into(),
+        };
+        let mut runner = Generator {
+            generate,
+            commands: Vec::new(),
+        };
+        let mut output = Vec::new();
+        let result = run_loop_keygen_with_input(&options, &input, &mut runner, &mut output);
+        let output = String::from_utf8(output).expect("UTF-8 report");
+        (result, runner.commands, output)
+    }
+
+    #[cfg(windows)]
+    fn verify_owner_only(path: &Path) -> Result<(), AccessError> {
+        let (directory, name) = hold_parent(path).expect("held directory");
+        let file = directory
+            .open_file(Path::new(&name), Access::Traverse)
+            .expect("file");
+        verify_exact(file.as_handle(), &owner_only(path).expect("rule"))
+    }
+
+    #[cfg(windows)]
+    fn write_pair(path: &Path) -> i32 {
+        std::fs::write(path, "private fixture\n").expect("private key");
+        std::fs::write(path.with_extension("pub"), "ssh-ed25519 AAAA key\n").expect("public key");
+        0
+    }
+
+    /// ´test:unit:windows-keys-and-routes-carry-the-owner-rule-from-creation´
+    #[cfg(windows)]
+    #[test]
+    fn windows_keys_and_routes_carry_the_owner_rule_from_creation() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let (result, commands, output) = generate(fixture.path(), |path| {
+            assert_eq!(std::fs::read(path).expect("prepared file"), b"");
+            verify_owner_only(path).expect("rule before the key exists");
+            write_pair(path)
+        });
+        result.expect("key generation");
+        assert_eq!(commands.len(), 2);
+        for command in &commands {
+            assert_eq!(command.argv[0], "ssh-keygen");
+            assert_eq!(command.input, b"y\n");
+        }
+        for name in ["new-loop_ed25519", "new-loop-codex_ed25519"] {
+            let path = fixture.path().join(name);
+            verify_owner_only(&path).expect("rule of the finished key");
+            assert_eq!(std::fs::read(path).expect("key"), b"private fixture\n");
+        }
+        let routes = fixture.path().join("known_hosts.routes");
+        verify_owner_only(&routes).expect("rule of the routes file");
+        assert_eq!(
+            std::fs::read(routes).expect("routes"),
+            b"[192.0.2.1]:2222 ssh-ed25519 AAAA\n"
+        );
+        assert!(output.contains("loop master public key: ssh-ed25519 AAAA key\n"));
+    }
+
+    /// The public key in the same directory has no such rule, which shows that the
+    /// comparison tells the two apart.
+    /// ´test:unit:windows-replaced-private-key-file-is-refused´
+    #[cfg(windows)]
+    #[test]
+    fn windows_replaced_private_key_file_is_refused() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let (result, commands, output) = generate(fixture.path(), |path| {
+            std::fs::remove_file(path).expect("remove prepared file");
+            write_pair(path)
+        });
+        let error = result.expect_err("replaced key file");
+        assert_eq!((error.class(), error.status()), ("command_failure", 1));
+        assert!(
+            error
+                .diagnostic("keygen")
+                .contains("replaced the prepared file")
+        );
+        assert_eq!(commands.len(), 1, "the second key is not generated");
+        assert!(!output.contains("ssh-ed25519 AAAA key"));
+        let kept = fixture.path().join("new-loop_ed25519");
+        assert_eq!(std::fs::read(&kept).expect("kept"), b"private fixture\n");
+        assert!(matches!(
+            verify_owner_only(&kept.with_extension("pub")),
+            Err(AccessError::Mismatch { .. })
+        ));
+    }
+
+    /// ´test:unit:windows-key-file-under-a-changed-rule-is-refused´
+    #[cfg(windows)]
+    #[test]
+    fn windows_key_file_under_a_changed_rule_is_refused() {
+        use superloop_cli_common::platform::access::apply;
+
+        let fixture = tempfile::tempdir().expect("fixture");
+        let (result, _commands, _output) = generate(fixture.path(), |path| {
+            let (directory, name) = hold_parent(path).expect("held directory");
+            let file = directory
+                .open_file(Path::new(&name), Access::Manage)
+                .expect("file");
+            let owner = Principal::current().expect("user");
+            let readers = Principal::administrators().expect("administrators");
+            apply(
+                file.as_handle(),
+                &AccessPolicy::owner_and_readers(owner, readers),
+            )
+            .expect("wider rule");
+            write_pair(path)
+        });
+        let error = result.expect_err("changed rule");
+        assert_eq!(error.class(), "command_failure");
+        assert!(
+            error
+                .diagnostic("keygen")
+                .contains("access-policy-mismatch")
+        );
+    }
+
+    /// ´test:unit:windows-failed-or-silent-generator-leaves-no-key-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_failed_or_silent_generator_leaves_no_key_file() {
+        for (status, detail) in [(1, "exit 1"), (0, "wrote no key")] {
+            let fixture = tempfile::tempdir().expect("fixture");
+            let (result, commands, _output) = generate(fixture.path(), |_path| status);
+            let error = result.expect_err("no key was generated");
+            assert_eq!(error.class(), "command_failure");
+            assert!(error.diagnostic("keygen").contains(detail), "{detail}");
+            assert_eq!(commands.len(), 1);
+            assert!(!fixture.path().join("new-loop_ed25519").exists());
+            assert!(fixture.path().join("known_hosts.routes").exists());
+        }
+    }
+
+    /// ´test:unit:windows-routes-file-is-created-once´
+    #[cfg(windows)]
+    #[test]
+    fn windows_routes_file_is_created_once() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let path = fixture.path().join("known_hosts.routes");
+        let write = |text: &str| {
+            write_pinned_routes(
+                path.to_str().expect("UTF-8 fixture path"),
+                text.to_owned(),
+                &mut ScriptedRunner::default(),
+                &mut Vec::new(),
+            )
+        };
+        write("first\n").expect("first write");
+        let error = write("second\n").expect_err("existing routes file");
+        assert_eq!((error.class(), error.status()), ("path_exists", 3));
+        assert_eq!(std::fs::read(&path).expect("routes"), b"first\n");
+    }
+
+    /// ´test:unit:windows-only-the-user-key-directory-is-created´
+    #[cfg(windows)]
+    #[test]
+    fn windows_only_the_user_key_directory_is_created() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let other = fixture.path().join("keys");
+        let (result, commands, _output) = generate(&other, write_pair);
+        assert_eq!(
+            result.expect_err("missing directory").class(),
+            "command_failure"
+        );
+        assert_eq!(commands, Vec::new());
+        assert!(!other.exists());
+
+        let user = fixture.path().join(".ssh");
+        assert!(prepare_key_directory(&user, None).is_err());
+        assert!(!user.exists());
+        let held = prepare_key_directory(&user, Some(fixture.path())).expect("user key directory");
+        let rule = owner_only(&user).expect("rule").for_subtree();
+        verify_exact(held.as_handle(), &rule).expect("rule of the directory");
+        prepare_key_directory(&user, Some(fixture.path())).expect("existing directory");
+    }
+
+    /// ´test:unit:windows-key-directory-without-a-held-form-is-refused´
+    #[cfg(windows)]
+    #[test]
+    fn windows_key_directory_without_a_held_form_is_refused() {
+        let error = prepare_key_directory(Path::new(r"\\server.invalid\share\keys"), None)
+            .expect_err("network directory");
+        assert_eq!((error.class(), error.status()), ("host-unsupported", 2));
+        let fixture = tempfile::tempdir().expect("fixture");
+        let file = fixture.path().join("keys");
+        std::fs::write(&file, "kept\n").expect("file");
+        let error = prepare_key_directory(&file, None).expect_err("file as the directory");
+        assert_eq!((error.class(), error.status()), ("unsafe_path", 3));
+    }
+
+    /// ´test:unit:windows-unusable-routes-directory-creates-no-key-directory´
+    #[cfg(windows)]
+    #[test]
+    fn windows_unusable_routes_directory_creates_no_key_directory() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let user = fixture.path().join(".ssh");
+        let missing = fixture.path().join("missing").join("known_hosts.routes");
+        for (routes, class) in [
+            (
+                r"\\server.invalid\share\known_hosts.routes",
+                "host-unsupported",
+            ),
+            (
+                missing.to_str().expect("UTF-8 fixture path"),
+                "command_failure",
+            ),
+        ] {
+            let error = prepare_generation(
+                &user,
+                Some(fixture.path()),
+                Some(routes),
+                &ScriptedRunner::default(),
+            )
+            .expect_err("unusable routes directory");
+            assert_eq!(error.class(), class);
+            assert!(!user.exists());
+        }
+    }
+
+    /// Runner on a host without the bundled programs.
+    #[cfg(windows)]
+    struct NoPrograms;
+
+    #[cfg(windows)]
+    impl Runner for NoPrograms {
+        fn run(&mut self, command: &CommandSpec) -> Result<crate::CommandOutput, crate::RunError> {
+            panic!("started {:?}", command.argv);
+        }
+
+        fn require_program(&self, _name: &str) -> Result<(), &'static str> {
+            Err("the bundled OpenSSH programs at their system directory path")
+        }
+    }
+
+    /// ´test:unit:windows-keygen-without-the-bundled-generator-creates-nothing´
+    #[cfg(windows)]
+    #[test]
+    fn windows_keygen_without_the_bundled_generator_creates_nothing() {
+        const REFUSAL: &str = "account keygen: host-unsupported: account keygen requires the bundled OpenSSH programs at their system directory path\n";
+        let fixture = tempfile::tempdir().expect("fixture");
+        let options = LoopOptions {
+            loop_name: "new-loop".into(),
+            directory: fixture.path().into(),
+        };
+        for key in ["", "\tssh-ed25519 AAAA node"] {
+            let mut input = input(&format!("node-worker\t192.0.2.1\t22{key}")).expect("route");
+            input.client_config = fixture.path().join("ssh_config");
+            let error =
+                run_loop_keygen_with_input(&options, &input, &mut NoPrograms, &mut Vec::new())
+                    .expect_err("missing generator");
+            assert_eq!(error.status(), 2);
+            assert_eq!(error.diagnostic("account keygen"), REFUSAL);
+        }
+        let error = prepare_generation(
+            &fixture.path().join(".ssh"),
+            Some(fixture.path()),
+            None,
+            &NoPrograms,
+        )
+        .expect_err("missing generator");
+        assert_eq!(error.diagnostic("account keygen"), REFUSAL);
+        let entries = std::fs::read_dir(fixture.path()).expect("fixture");
+        assert_eq!(entries.count(), 0);
+    }
+
+    /// ´test:unit:windows-refused-rule-leaves-no-empty-object´
+    #[cfg(windows)]
+    #[test]
+    fn windows_refused_rule_leaves_no_empty_object() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let file = fixture.path().join("key");
+        let directory = fixture.path().join(".ssh");
+        std::fs::write(&file, "").expect("file");
+        std::fs::create_dir(&directory).expect("directory");
+        let refused = AccessError::Mismatch {
+            expected: "owner".into(),
+            found: "everyone".into(),
+        };
+        for (path, kind) in [(&file, Kind::File), (&directory, Kind::Directory)] {
+            let (parent, name) = hold_parent(path).expect("held directory");
+            let taken = AccessError::Dir(DirError::AlreadyExists);
+            let error = withdraw_creation(&parent, &name, kind, path, &taken);
+            assert_eq!(error.class(), "path_exists");
+            assert!(path.exists(), "an object of another program stays");
+            let error = withdraw_creation(&parent, &name, kind, path, &refused);
+            assert_eq!((error.class(), error.status()), ("host-unsupported", 2));
+            assert!(!path.exists());
+        }
+
+        std::fs::create_dir(&directory).expect("directory");
+        std::fs::write(directory.join("entry"), "").expect("entry");
+        let (parent, name) = hold_parent(&directory).expect("held directory");
+        let error = withdraw_creation(&parent, &name, Kind::Directory, &directory, &refused);
+        assert!(error.diagnostic("keygen").contains("object remains"));
+    }
+
+    /// ´test:unit:windows-public-key-that-is-no-file-is-refused´
+    #[cfg(windows)]
+    #[test]
+    fn windows_public_key_that_is_no_file_is_refused() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let (result, commands, output) = generate(fixture.path(), |path| {
+            std::fs::write(path, "private fixture\n").expect("private key");
+            std::fs::create_dir(path.with_extension("pub")).expect("directory");
+            0
+        });
+        let error = result.expect_err("directory as the public key");
+        assert_eq!((error.class(), error.status()), ("unsafe_path", 3));
+        assert_eq!(commands.len(), 2);
+        assert!(!output.contains("provisioning request"));
+    }
+
+    /// ´test:unit:windows-configuration-paths-escape-percent-or-refuse´
+    #[cfg(windows)]
+    #[test]
+    fn windows_configuration_paths_escape_percent_or_refuse() {
+        let mut input = input("node-worker\t192.0.2.1\t22").expect("valid route");
+        input.ssh_records[0].identity_file = r"C:\100%d\key".into();
+        let rendered =
+            render_request_and_ssh(&input, "new-loop", "master", "worker").expect("render");
+        assert!(rendered.contains("    IdentityFile C:/100%%d/key\n"));
+
+        let mut variable = input.clone();
+        variable.ssh_records[0].identity_file = r"C:\${NAME}\key".into();
+        let mut refused = vec![variable];
+        for config in [
+            r"C:\100%d\config",
+            r"C:\[keys]\config",
+            r"C:\${NAME}\config",
+        ] {
+            let mut included = input.clone();
+            included.client_config = config.into();
+            refused.push(included);
+        }
+        for input in refused {
+            let error = validate_output_input(&input).expect_err("ambiguous path");
+            assert_eq!((error.class(), error.status()), ("host-unsupported", 2));
+        }
+    }
+
+    /// ´test:unit:windows-routes-file-name-collision-ignores-case-and-trailing-dots´
+    #[cfg(windows)]
+    #[test]
+    fn windows_routes_file_name_collision_ignores_case_and_trailing_dots() {
+        let mut input =
+            input("node-worker\t192.0.2.1\t22\tssh-ed25519 AAAA node").expect("valid pinned route");
+        for name in [
+            "known_hosts.routes",
+            "Known_Hosts.Routes",
+            "known_hosts.routes. ",
+        ] {
+            input.client_config = PathBuf::from(r"C:\scratch").join(name);
+            let error = validate_output_input(&input).expect_err("colliding name");
+            assert!(error.diagnostic("keygen").contains("must differ"), "{name}");
+        }
+    }
+
+    /// ´test:unit:windows-public-key-read-returns-bytes-and-names-missing-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_public_key_read_returns_bytes_and_names_missing_file() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let path = fixture.path().join("key.pub");
+        let path = path.to_str().expect("UTF-8 fixture path");
+        let directory = Dir::open_root(fixture.path()).expect("held directory");
+        let mut runner = ScriptedRunner::default();
+        let error = read_public_key(&directory, "read-key", path, &mut runner, &mut Vec::new())
+            .expect_err("missing public key");
+        assert_eq!(error.class(), "command_failure");
+        assert!(error.diagnostic("keygen").contains(path));
+        std::fs::write(path, b"ssh-ed25519 AAAA key\r\n").expect("public key");
+        assert_eq!(
+            read_public_key(&directory, "read-key", path, &mut runner, &mut Vec::new())
+                .expect("read"),
+            b"ssh-ed25519 AAAA key\r\n"
+        );
     }
 }

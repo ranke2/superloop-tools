@@ -54,6 +54,16 @@ fn refuse(code: &'static str, detail: impl Into<String>) -> ReleaseError {
     }
 }
 
+impl From<crate::HostUnsupported> for ReleaseError {
+    fn from(_unsupported: crate::HostUnsupported) -> Self {
+        let command = crate::HostCommand::Release;
+        refuse(
+            "host-unsupported",
+            format!("{} requires {}", command.name(), command.property()),
+        )
+    }
+}
+
 impl From<io::Error> for ReleaseError {
     fn from(error: io::Error) -> Self {
         refuse("io", error.to_string())
@@ -262,6 +272,7 @@ fn check_expected(
 /// # Errors
 /// Returns a named refusal for invalid inputs, stale refs, or failed object/ref IO.
 pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseError> {
+    crate::admit_host(crate::HostCommand::Release)?;
     validate_bootstrap_pins(request)?;
     let root = request.repository;
     let (main, development, tag) = validate_refs(request)?;

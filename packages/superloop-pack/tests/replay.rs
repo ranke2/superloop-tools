@@ -1,5 +1,8 @@
 //! Built-binary cut and replay contracts, deterministic mapping and no-write refusals.
 
+// Windows refuses these commands; subprocess_contract.rs covers the refusals.
+#![cfg(unix)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

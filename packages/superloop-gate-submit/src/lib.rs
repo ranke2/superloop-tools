@@ -4,17 +4,41 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use superloop_cli_common::platform::{process, unit};
 
 const DEFAULT_REMOTE: &str = "shared";
 const REPORT_FALLBACK_NAME: &str = "unknown";
 const TAIL_LINES: usize = 60;
+
+/// Longest wait for `ssh` on Windows, counted while the host is awake. No gate
+/// comes near it; it ends a session whose node vanished without closing it.
+#[cfg(windows)]
+const SESSION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest wait for the forced end of what the client leaves behind.
+#[cfg(windows)]
+const END_LIMIT: Duration = Duration::from_secs(10);
+
+/// Pause between two looks at the streams of an ended client.
+#[cfg(windows)]
+const SETTLE_PAUSE: Duration = Duration::from_millis(10);
+
+/// Looks at the streams of an ended client, at least ten seconds. Only a process outside
+/// its unit, or one whose end is unconfirmed, can hold them longer.
+#[cfg(windows)]
+const SETTLE_LOOKS: usize = 1_000;
 
 /// Process status for green gates followed by one or more failed branch pushes.
 pub const VERIFIED_PUSH_FAILURE_STATUS: u8 = 3;
@@ -83,6 +107,13 @@ pub const SEED_CHECK_DIAGNOSTIC: &[u8] =
 /// Fixed failure diagnostic for SSH execution or undeclared remote statuses.
 pub const REMOTE_DIAGNOSTIC: &[u8] =
     b"superloop-gate-submit: remote_failure: remote verification failed\n";
+
+/// Fixed status-two refusal when Windows has no OpenSSH client of its own.
+pub const HOST_UNSUPPORTED_DIAGNOSTIC: &[u8] = b"superloop-gate-submit: host-unsupported: superloop-gate-submit requires the OpenSSH client in the Windows system directory\n";
+
+/// Fixed status-two refusal when Git reports a name the host cannot represent.
+pub const NAME_NOT_REPRESENTABLE_DIAGNOSTIC: &[u8] =
+    b"superloop-gate-submit: name-not-representable: Git reported a name that is not Unicode\n";
 
 /// Fixed failure diagnostic emitted after a suppressed panic.
 pub const INTERNAL_DIAGNOSTIC: &[u8] =
@@ -153,6 +184,8 @@ pub enum ArgumentError {
     HeadMismatch,
     /// Git could not inspect the committed checkout.
     CommittedHead,
+    /// The branch to push has a name this host cannot represent.
+    NameNotRepresentable,
 }
 
 impl ArgumentError {
@@ -169,6 +202,7 @@ impl ArgumentError {
             Self::DirtyCheckout => DIRTY_CHECKOUT_DIAGNOSTIC,
             Self::HeadMismatch => HEAD_MISMATCH_DIAGNOSTIC,
             Self::CommittedHead => COMMITTED_HEAD_DIAGNOSTIC,
+            Self::NameNotRepresentable => NAME_NOT_REPRESENTABLE_DIAGNOSTIC,
         }
     }
 }
@@ -188,6 +222,10 @@ pub enum FailureKind {
     SeedCheck,
     /// SSH could not be run or returned an undeclared status.
     Remote,
+    /// The host lacks a property the submission needs.
+    HostUnsupported,
+    /// Git reported a name this host cannot represent.
+    NameNotRepresentable,
 }
 
 impl FailureKind {
@@ -201,6 +239,22 @@ impl FailureKind {
             Self::SeedAncestry => SEED_ANCESTRY_DIAGNOSTIC,
             Self::SeedCheck => SEED_CHECK_DIAGNOSTIC,
             Self::Remote => REMOTE_DIAGNOSTIC,
+            Self::HostUnsupported => HOST_UNSUPPORTED_DIAGNOSTIC,
+            Self::NameNotRepresentable => NAME_NOT_REPRESENTABLE_DIAGNOSTIC,
+        }
+    }
+
+    /// Verifier status for this stage: 2 for a host refusal, 1 for a failure.
+    #[must_use]
+    pub const fn status(self) -> u8 {
+        match self {
+            Self::HostUnsupported | Self::NameNotRepresentable => 2,
+            Self::Snapshot
+            | Self::Push
+            | Self::CommittedPush
+            | Self::SeedAncestry
+            | Self::SeedCheck
+            | Self::Remote => 1,
         }
     }
 }
@@ -267,8 +321,9 @@ impl VerifyFailure {
 /// # Errors
 ///
 /// Returns a named missing-profile error when any required server field is
-/// absent, [`ArgumentError::Invalid`] for invalid input, and
-/// [`ArgumentError::DetachedHead`] when a post-gate push has no source branch.
+/// absent, [`ArgumentError::Invalid`] for invalid input,
+/// [`ArgumentError::DetachedHead`] when a post-gate push has no source branch, and
+/// [`ArgumentError::NameNotRepresentable`] when the host cannot hold its name.
 pub fn parse_args<I, A>(arguments: I) -> Result<Config, ArgumentError>
 where
     I: IntoIterator<Item = A>,
@@ -280,7 +335,7 @@ where
         committed.object = inspect_committed_head(&config.worktree, &committed.ref_name)?;
     }
     if !config.push_remotes.is_empty() {
-        config.branch = Some(current_branch(&config.worktree).ok_or(ArgumentError::DetachedHead)?);
+        config.branch = Some(current_branch(&config.worktree)?);
     }
     Ok(config)
 }
@@ -401,6 +456,9 @@ fn required_environment(variable: &str, missing: ArgumentError) -> Result<OsStri
 /// completed by an owning guard on every return and unwind path.
 pub fn execute(config: &Config) -> Result<RemoteResult, VerifyFailure> {
     check_seed_ancestor(config)?;
+    if let Some(refusal) = client_refusal() {
+        return Err(refusal);
+    }
     let object = match &config.committed_head {
         Some(committed) => OsString::from(&committed.object),
         None => snapshot(config)?,
@@ -739,21 +797,38 @@ fn valid_remote_name(remote: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
 }
 
-fn current_branch(worktree: &Path) -> Option<OsString> {
+fn current_branch(worktree: &Path) -> Result<OsString, ArgumentError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .output()
-        .ok()?;
+        .map_err(|_error| ArgumentError::DetachedHead)?;
     if !output.status.success() {
-        return None;
+        return Err(ArgumentError::DetachedHead);
     }
     let branch = trim_line_end(&output.stdout);
     if branch.is_empty() {
-        return None;
+        return Err(ArgumentError::DetachedHead);
     }
-    Some(OsString::from_vec(branch.to_vec()))
+    git_text(branch).ok_or(ArgumentError::NameNotRepresentable)
+}
+
+/// Git output as an argument or path: Unix carries the bytes unchanged.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Windows refuses bytes that are not Unicode"
+)]
+fn git_text(bytes: &[u8]) -> Option<OsString> {
+    Some(OsString::from_vec(bytes.to_vec()))
+}
+
+/// Git output as an argument or path: Git for Windows writes UTF-8, and other
+/// bytes have no faithful Windows string, so they are refused.
+#[cfg(windows)]
+fn git_text(bytes: &[u8]) -> Option<OsString> {
+    std::str::from_utf8(bytes).ok().map(OsString::from)
 }
 
 fn snapshot(config: &Config) -> Result<OsString, VerifyFailure> {
@@ -771,22 +846,20 @@ fn snapshot(config: &Config) -> Result<OsString, VerifyFailure> {
             .args(["rev-parse", "--absolute-git-dir"]),
         "git rev-parse --absolute-git-dir",
     )?;
-    let mut temporary_index = TempIndex::create().map_err(|error| {
+    let (temporary_index, index_file) = TempIndex::create().map_err(|error| {
         classed_failure(
             FailureKind::Snapshot,
             "temporary index",
             error.to_string().as_bytes(),
         )
     })?;
-    temporary_index
-        .copy_from(Path::new(&git_dir).join("index"))
-        .map_err(|error| {
-            classed_failure(
-                FailureKind::Snapshot,
-                "temporary index",
-                error.to_string().as_bytes(),
-            )
-        })?;
+    copy_index(Path::new(&git_dir).join("index"), index_file).map_err(|error| {
+        classed_failure(
+            FailureKind::Snapshot,
+            "temporary index",
+            error.to_string().as_bytes(),
+        )
+    })?;
 
     require_success(
         Command::new("git")
@@ -832,7 +905,13 @@ fn git_value(command: &mut Command, step: &str) -> Result<OsString, VerifyFailur
             b"empty output",
         ));
     }
-    Ok(OsString::from_vec(value.to_vec()))
+    git_text(value).ok_or_else(|| {
+        classed_failure(
+            FailureKind::NameNotRepresentable,
+            step,
+            b"output is not Unicode",
+        )
+    })
 }
 
 fn push_snapshot(config: &Config, snapshot: &OsStr) -> Result<(), VerifyFailure> {
@@ -926,39 +1005,10 @@ fn run_remote(config: &Config) -> Result<RemoteResult, VerifyFailure> {
         .map(|_| probe_token())
         .transpose()?;
     let script = remote_script(config, probe.as_deref());
-    let (mut reader, writer) = UnixStream::pair().map_err(|_error| remote_failure(Vec::new()))?;
-    let stderr_writer = writer
-        .try_clone()
-        .map_err(|_error| remote_failure(Vec::new()))?;
-    let stdout_fd: OwnedFd = writer.into();
-    let stderr_fd: OwnedFd = stderr_writer.into();
-    let mut child = Command::new("ssh")
-        .arg(&config.server.ssh_alias)
-        .arg(&config.server.remote_runner)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(stdout_fd))
-        .stderr(Stdio::from(stderr_fd))
-        .spawn()
-        .map_err(|_error| remote_failure(Vec::new()))?;
-
-    let stdin_result = child
-        .stdin
-        .take()
-        .ok_or_else(|| remote_failure(Vec::new()))
-        .and_then(|mut stdin| {
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|_error| remote_failure(Vec::new()))
-        });
-    let mut output = Vec::new();
-    let read_result = reader.read_to_end(&mut output);
-    let status_result = child.wait();
-    if stdin_result.is_err() || read_result.is_err() || status_result.is_err() {
-        return Err(remote_failure(tail_lines(&output, TAIL_LINES)));
-    }
+    let (output, status) = remote_session(config, &script)?;
 
     let evidence = tail_lines(&output, TAIL_LINES);
-    match status_result.ok().and_then(|status| status.code()) {
+    match status {
         Some(status @ 0..=2) => {
             let object = config
                 .committed_head
@@ -998,6 +1048,175 @@ fn run_remote(config: &Config) -> Result<RemoteResult, VerifyFailure> {
         }
         _ => Err(remote_failure(evidence)),
     }
+}
+
+/// Run the script through `ssh` and return its merged output and exit code. The
+/// client that the program search finds runs until it closes its output.
+#[cfg(unix)]
+fn remote_session(config: &Config, script: &str) -> Result<(Vec<u8>, Option<i32>), VerifyFailure> {
+    let (mut reader, writer) = io::pipe().map_err(|_error| remote_failure(Vec::new()))?;
+    let stderr_writer = writer
+        .try_clone()
+        .map_err(|_error| remote_failure(Vec::new()))?;
+    let mut child = Command::new("ssh")
+        .arg(&config.server.ssh_alias)
+        .arg(&config.server.remote_runner)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(stderr_writer))
+        .spawn()
+        .map_err(|_error| remote_failure(Vec::new()))?;
+
+    let stdin_result = child
+        .stdin
+        .take()
+        .ok_or_else(|| remote_failure(Vec::new()))
+        .and_then(|mut stdin| {
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|_error| remote_failure(Vec::new()))
+        });
+    let mut output = Vec::new();
+    let read_result = reader.read_to_end(&mut output);
+    let status_result = child.wait();
+    if stdin_result.is_err() || read_result.is_err() || status_result.is_err() {
+        return Err(remote_failure(tail_lines(&output, TAIL_LINES)));
+    }
+    Ok((output, status_result.ok().and_then(|status| status.code())))
+}
+
+/// Run the script through `ssh` and return its merged output and exit code. The
+/// client of the Windows system directory runs in a unit that ends with it, with
+/// this process, or at [`SESSION_LIMIT`].
+#[cfg(windows)]
+fn remote_session(config: &Config, script: &str) -> Result<(Vec<u8>, Option<i32>), VerifyFailure> {
+    let program = system_client(client_directory())?;
+    let arguments = vec![
+        config.server.ssh_alias.clone(),
+        config.server.remote_runner.clone(),
+    ];
+    let pipe = io::pipe().map_err(|_error| remote_failure(Vec::new()))?;
+    unit_session(pipe, program, arguments, script, SESSION_LIMIT)
+}
+
+/// Run one program as a unit with `script` on its input and both output streams in
+/// `pipe`. When the program ends or `limit` passes, its descendants end too, so none of
+/// them can keep the output open. The run fails when that end stays unconfirmed, and
+/// when a process outside the unit still holds a stream after [`SETTLE_LOOKS`].
+///
+/// The runs of the platform layer do not fit. `collect` discards the output of a run that
+/// its deadline ends, which is evidence here, and it accepts a program that leaves the
+/// script unread. `gather` waits at most two seconds for a stream that a process outside
+/// the unit holds, and [`SETTLE_LOOKS`] grants it longer.
+#[cfg(windows)]
+fn unit_session(
+    (mut reader, writer): (io::PipeReader, io::PipeWriter),
+    program: PathBuf,
+    arguments: Vec<OsString>,
+    script: &str,
+    limit: Duration,
+) -> Result<(Vec<u8>, Option<i32>), VerifyFailure> {
+    let stderr_writer = writer
+        .try_clone()
+        .map_err(|_error| remote_failure(Vec::new()))?;
+    let mut session = unit::spawn(unit::StartRecord {
+        program,
+        arguments,
+        environment: unit::passed_environment(std::env::vars_os()),
+        directory: std::env::current_dir().map_err(|_error| remote_failure(Vec::new()))?,
+        inherited: Vec::new(),
+        stdin: unit::Stream::Pipe,
+        stdout: unit::Stream::Handle(writer.into()),
+        stderr: unit::Stream::Handle(stderr_writer.into()),
+        priority: process::priority().map_err(|_error| remote_failure(Vec::new()))?,
+        limits: unit::Limits::default(),
+        stop_event: false,
+        name: None,
+    })
+    .map_err(|_error| remote_failure(Vec::new()))?;
+
+    // The threads own what they use, because one that a held stream keeps waiting stays
+    // behind until the holder or this process ends.
+    let stdin = session.stdin.take();
+    let script = script.to_owned();
+    let sender = std::thread::spawn(move || {
+        stdin
+            .ok_or_else(|| io::Error::other("child input is not piped"))?
+            .write_all(script.as_bytes())
+    });
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&output);
+    let receiver = std::thread::spawn(move || -> io::Result<()> {
+        let mut chunk = vec![0; 1 << 16];
+        loop {
+            let count = reader.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(());
+            }
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(&chunk[..count]);
+        }
+    });
+
+    let ended = session.wait(Some(limit));
+    // Ends every process left in the unit, which releases both threads.
+    let gone = matches!(session.end(1, END_LIMIT), Ok(true));
+    drop(session);
+    let settled = (0..SETTLE_LOOKS).any(|_| {
+        let finished = sender.is_finished() && receiver.is_finished();
+        if !finished {
+            std::thread::sleep(SETTLE_PAUSE);
+        }
+        finished
+    });
+    let complete =
+        settled && matches!(sender.join(), Ok(Ok(()))) && matches!(receiver.join(), Ok(Ok(())));
+    let mut output = std::mem::take(&mut *output.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Ok(unit::Wait::Exited(code)) = ended
+        && gone
+        && complete
+    {
+        return Ok((output, i32::try_from(code).ok()));
+    }
+    let overrun = matches!(ended, Ok(unit::Wait::DeadlineReached)).then_some(limit);
+    let causes = session_causes(overrun, gone, settled);
+    if !causes.is_empty() && !output.is_empty() && !output.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    output.extend_from_slice(causes.as_bytes());
+    Err(remote_failure(tail_lines(&output, TAIL_LINES)))
+}
+
+/// The evidence lines of a failed session: the limit it reached, if it did, and what
+/// stayed open. Only a confirmed end is called an end.
+#[cfg(windows)]
+fn session_causes(overrun: Option<Duration>, gone: bool, settled: bool) -> String {
+    let mut causes = String::new();
+    if let Some(limit) = overrun {
+        let event = if gone {
+            "was ended"
+        } else {
+            "was still running"
+        };
+        writeln!(
+            causes,
+            "superloop-gate-submit: remote_deadline: ssh {event} after {}s",
+            limit.as_secs()
+        )
+        .expect("writing to a String cannot fail");
+    }
+    if !gone {
+        causes.push_str(
+            "superloop-gate-submit: end_unconfirmed: ssh or a process it started may still run\n",
+        );
+    } else if !settled {
+        causes.push_str(
+            "superloop-gate-submit: stream_held_open: a process outside the unit holds a stream of ssh\n",
+        );
+    }
+    causes
 }
 
 fn classified_remote_result(
@@ -1271,7 +1490,7 @@ fn remote_script(config: &Config, probe: Option<&str>) -> String {
     script
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::items_after_test_module)]
 mod seed_tests {
     use super::{
@@ -1403,11 +1622,62 @@ mod seed_tests {
     }
 }
 
+/// Refusal of a host without an SSH client before anything is pushed: none, because
+/// on Unix the program search decides when the remote run starts.
+#[cfg(unix)]
+const fn client_refusal() -> Option<VerifyFailure> {
+    None
+}
+
+/// Refusal of a host without an SSH client before anything is pushed: Windows takes
+/// only its own client, whose absence is known in advance.
+#[cfg(windows)]
+fn client_refusal() -> Option<VerifyFailure> {
+    system_client(client_directory()).err()
+}
+
+/// The Windows system directory as the host names it. The environment has no part in it,
+/// except that a debug build lets its tests put a directory with an SSH double there.
+#[cfg(windows)]
+fn client_directory() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(directory) = std::env::var_os("LANE_VERIFY_TEST_SYSTEM_DIRECTORY") {
+        return Some(directory.into());
+    }
+    process::system_directory().ok()
+}
+
+/// The OpenSSH client that Windows installs in its system `directory`, never one found by
+/// search: another build on `PATH` can split the runner argument differently.
+#[cfg(windows)]
+fn system_client(directory: Option<PathBuf>) -> Result<PathBuf, VerifyFailure> {
+    directory
+        .map(|directory| directory.join(r"OpenSSH\ssh.exe"))
+        .filter(|program| program.is_absolute() && program.is_file())
+        .ok_or(VerifyFailure {
+            kind: FailureKind::HostUnsupported,
+            evidence: Vec::new(),
+        })
+}
+
+/// Unpredictable invocation token, drawn from the kernel's random device.
+#[cfg(unix)]
 fn probe_token() -> Result<String, VerifyFailure> {
     let mut bytes = [0_u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
         .map_err(|_error| remote_failure(Vec::new()))?;
+    let mut token = String::with_capacity(32);
+    for byte in bytes {
+        write!(&mut token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(token)
+}
+
+/// Unpredictable invocation token, drawn from the system's cryptographic generator.
+#[cfg(windows)]
+fn probe_token() -> Result<String, VerifyFailure> {
+    let bytes = process::random_bytes::<16>().map_err(|_error| remote_failure(Vec::new()))?;
     let mut token = String::with_capacity(32);
     for byte in bytes {
         write!(&mut token, "{byte:02x}").expect("writing to a String cannot fail");
@@ -1469,11 +1739,10 @@ const fn remote_failure(evidence: Vec<u8>) -> VerifyFailure {
 
 struct TempIndex {
     path: PathBuf,
-    file: File,
 }
 
 impl TempIndex {
-    fn create() -> io::Result<Self> {
+    fn create() -> io::Result<(Self, File)> {
         let temporary_directory = std::env::temp_dir();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1491,7 +1760,7 @@ impl TempIndex {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(file) => return Ok(Self { path, file }),
+                Ok(file) => return Ok((Self { path }, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -1502,19 +1771,257 @@ impl TempIndex {
         ))
     }
 
-    fn copy_from(&mut self, source: impl AsRef<Path>) -> io::Result<()> {
-        let mut source = File::open(source)?;
-        io::copy(&mut source, &mut self.file)?;
-        self.file.flush()
-    }
-
     fn path(&self) -> &Path {
         &self.path
     }
 }
 
+/// Fill the temporary index and close it: Git replaces the file by rename, which
+/// Windows can refuse while a handle is open.
+fn copy_index(source: impl AsRef<Path>, mut target: File) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    io::copy(&mut source, &mut target)?;
+    target.flush()
+}
+
 impl Drop for TempIndex {
     fn drop(&mut self) {
         let _ignored = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{
+        FailureKind, client_directory, probe_token, process, session_causes, system_client, unit,
+        unit_session,
+    };
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use superloop_cli_common::platform::collect::collect;
+    use superloop_cli_common::platform::unit::passed_environment as child_environment;
+
+    /// A descendant of the shell that holds the output open for about half a minute.
+    const LINGER: [&str; 4] = ["ping", "-n", "30", "127.0.0.1"];
+    /// Well below the life of the descendant, well above a start on a busy host.
+    const SOON: Duration = Duration::from_secs(20);
+
+    fn shell(words: &[&str]) -> (PathBuf, Vec<OsString>) {
+        (
+            process::system_directory()
+                .expect("system directory")
+                .join("cmd.exe"),
+            ["/d", "/c"]
+                .iter()
+                .chain(words)
+                .map(OsString::from)
+                .collect(),
+        )
+    }
+
+    /// ´test:unit:windows-probe-tokens-are-fresh-hexadecimal´
+    #[test]
+    fn windows_probe_tokens_are_fresh_hexadecimal() {
+        let first = probe_token().expect("first token");
+        assert_eq!(first.len(), 32);
+        assert!(
+            first
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(first, probe_token().expect("second token"));
+    }
+
+    /// ´test:unit:windows-client-refuses-directories-without-a-system-client´
+    #[test]
+    fn windows_client_refuses_directories_without_a_system_client() {
+        let absent = std::env::temp_dir().join("superloop-gate-submit-no-such-directory");
+        for directory in [
+            None,
+            Some(PathBuf::new()),
+            Some("System32".into()),
+            Some(absent),
+        ] {
+            let refusal = system_client(directory).expect_err("no system client");
+            assert_eq!(refusal.kind(), FailureKind::HostUnsupported);
+            assert_eq!(refusal.kind().status(), 2);
+        }
+    }
+
+    /// The test starts itself again with another `SystemRoot`, and the second run compares.
+    ///
+    /// ´test:unit:windows-client-directory-ignores-the-environment´
+    #[test]
+    fn windows_client_directory_ignores_the_environment() {
+        const EXPECTED: &str = "SUBMIT_TEST_HOST_SYSTEM_DIRECTORY";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(client_directory(), Some(expected.into()));
+            return;
+        }
+        // The first of equal names stays, so these entries replace the inherited ones.
+        let replaced = [
+            (
+                EXPECTED,
+                process::system_directory().expect("system directory"),
+            ),
+            ("SystemRoot", std::env::temp_dir()),
+            ("windir", std::env::temp_dir()),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        let inherited = std::env::vars_os()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("LANE_VERIFY_TEST_SYSTEM_DIRECTORY"));
+        let second = unit::spawn(unit::StartRecord {
+            program: std::env::current_exe().expect("test executable"),
+            arguments: [
+                "--exact",
+                "windows_tests::windows_client_directory_ignores_the_environment",
+            ]
+            .map(OsString::from)
+            .to_vec(),
+            environment: child_environment(replaced.into_iter().chain(inherited)),
+            directory: std::env::current_dir().expect("working directory"),
+            inherited: Vec::new(),
+            stdin: unit::Stream::Null,
+            stdout: unit::Stream::Pipe,
+            stderr: unit::Stream::Pipe,
+            priority: unit::Priority::Normal,
+            limits: unit::Limits::default(),
+            stop_event: false,
+            name: None,
+        })
+        .expect("start the second run");
+        let output =
+            collect(second, None, 1 << 20, Duration::from_secs(300)).expect("run to its end");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.code == 0 && report.contains("1 passed"), "{report}");
+    }
+
+    /// ´test:unit:windows-child-environment-keeps-the-first-of-equal-names´
+    #[test]
+    fn windows_child_environment_keeps_the_first_of_equal_names() {
+        let entries = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .collect::<Vec<_>>()
+        };
+        let given = entries(&[
+            ("=C:", r"C:\work"),
+            ("http_proxy", "first"),
+            (&unit::STOP_EVENT_ENV.to_lowercase(), "7"),
+            (&unit::INHERITED_ENV.to_lowercase(), "8,9"),
+            ("HTTP_PROXY", "second"),
+            ("straße", "kept"),
+            ("STRASSE", "kept too"),
+            ("größe", "first"),
+            ("GRÖßE", "second"),
+        ]);
+        assert_eq!(
+            child_environment(given.into_iter()),
+            entries(&[
+                ("=C:", r"C:\work"),
+                ("http_proxy", "first"),
+                ("straße", "kept"),
+                ("STRASSE", "kept too"),
+                ("größe", "first"),
+            ])
+        );
+    }
+
+    /// ´test:unit:windows-session-deadline-ends-the-descendants´
+    #[test]
+    fn windows_session_deadline_ends_the_descendants() {
+        let (program, arguments) = shell(&LINGER);
+        let started = Instant::now();
+        let pipe = io::pipe().expect("pipe");
+        let failure = unit_session(pipe, program, arguments, "", Duration::from_secs(1))
+            .expect_err("the deadline passes first");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(started.elapsed() < SOON, "a descendant kept the output");
+        assert_eq!(failure.kind(), FailureKind::Remote);
+        assert!(
+            failure
+                .evidence()
+                .ends_with(b"superloop-gate-submit: remote_deadline: ssh was ended after 1s\n")
+        );
+    }
+
+    /// The shell starts the descendant without waiting for it and ends at once.
+    ///
+    /// ´test:unit:windows-session-ends-with-its-first-process´
+    #[test]
+    fn windows_session_ends_with_its_first_process() {
+        let (program, arguments) = shell(&[&["start", "/b"][..], &LINGER].concat());
+        let started = Instant::now();
+        let pipe = io::pipe().expect("pipe");
+        let (_, status) = unit_session(pipe, program, arguments, "", Duration::from_secs(300))
+            .expect("the shell ends by itself");
+        assert_eq!(status, Some(0));
+        assert!(started.elapsed() < SOON, "a descendant kept the output");
+    }
+
+    /// The test holds the output itself, like a process outside the unit. A wait without
+    /// a bound would never return.
+    ///
+    /// ´test:unit:windows-session-names-a-held-stream-and-keeps-the-output´
+    #[test]
+    fn windows_session_names_a_held_stream_and_keeps_the_output() {
+        let (program, arguments) = shell(&["echo", "evidence"]);
+        let (reader, writer) = io::pipe().expect("pipe");
+        let holder = writer.try_clone().expect("second writer");
+        let failure = unit_session(
+            (reader, writer),
+            program,
+            arguments,
+            "",
+            Duration::from_secs(300),
+        )
+        .expect_err("the output has no end");
+        drop(holder);
+        assert_eq!(failure.kind(), FailureKind::Remote);
+        assert_eq!(
+            String::from_utf8_lossy(failure.evidence()),
+            "evidence\r\nsuperloop-gate-submit: stream_held_open: a process outside the unit holds a stream of ssh\n"
+        );
+    }
+
+    /// ´test:unit:windows-session-causes-claim-only-a-confirmed-end´
+    #[test]
+    fn windows_session_causes_claim_only_a_confirmed_end() {
+        const ENDED: &str = "superloop-gate-submit: remote_deadline: ssh was ended after 5s\n";
+        const RUNNING: &str =
+            "superloop-gate-submit: remote_deadline: ssh was still running after 5s\n";
+        const UNCONFIRMED: &str =
+            "superloop-gate-submit: end_unconfirmed: ssh or a process it started may still run\n";
+        let limit = Some(Duration::from_secs(5));
+        assert_eq!(session_causes(limit, true, true), ENDED);
+        for settled in [true, false] {
+            assert_eq!(
+                session_causes(limit, false, settled),
+                [RUNNING, UNCONFIRMED].concat()
+            );
+            assert_eq!(session_causes(None, false, settled), UNCONFIRMED);
+        }
+        assert_eq!(session_causes(None, true, true), "");
+    }
+
+    /// ´test:unit:windows-session-keeps-status-and-both-streams´
+    #[test]
+    fn windows_session_keeps_status_and_both_streams() {
+        let (program, arguments) = shell(&["more&echo", "err", "1>&2&exit", "7"]);
+        let pipe = io::pipe().expect("pipe");
+        let (output, status) = unit_session(
+            pipe,
+            program,
+            arguments,
+            "script\n",
+            Duration::from_secs(300),
+        )
+        .expect("the shell ends by itself");
+        let output = String::from_utf8_lossy(&output);
+        let words = output.split_whitespace().collect::<Vec<_>>();
+        assert_eq!((words, status), (vec!["script", "err"], Some(7)));
     }
 }

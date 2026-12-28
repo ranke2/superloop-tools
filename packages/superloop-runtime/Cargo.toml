@@ -13,16 +13,19 @@ tier = 2
 release-group = "runtime"
 
 [dependencies]
+superloop-cli-common.workspace = true
 superloop-machine-output.workspace = true
 tracing = { workspace = true }
-superloop-cli-common.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 nix.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+serde_json.workspace = true
 superloop-test-support.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

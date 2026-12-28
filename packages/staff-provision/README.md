@@ -2,7 +2,7 @@
 
 The `staff-provision` package supplies the private `account` helper behind `superloop account`. It keeps key custody separate from privileged server changes: a superloop mints its own private keys locally with `superloop account keygen`, while the orchestrator alone runs `superloop account` through an owner SSH alias. The helper never transmits private key material.
 
-The package uses only the standard library. Pure planners turn probed state into ordered exact-argv command plans, and an injected `Runner` owns every external command. Unit tests use a scripted runner; they never contact a server or invoke a real `ssh-keygen`.
+The package uses the standard library and, on Windows, the shared platform layer for access rules, held directories and process starts. Pure planners turn probed state into ordered exact-argv command plans, and an injected `Runner` owns every external command. Unit tests use a scripted runner; they never contact a server or invoke a real `ssh-keygen`.
 
 ## Key generation · `sec:staffprovision:loop-keygen`
 
@@ -111,7 +111,7 @@ The block is intended for the external key-custody registry. Showcase registry k
 
 ## Exit codes and diagnostics · `sec:staffprovision:exit-codes-and-diagnostics`
 
-Exit status 0 means help or successful completion. Status 1 is a runtime, critical-divergence, or publication failure. Status 2 is invalid usage. Status 3 is a classed input or safety refusal.
+Exit status 0 means help or successful completion. Status 1 is a runtime, critical-divergence, or publication failure. Status 2 is invalid usage or a command the host does not support. Status 3 is a classed input or safety refusal.
 
 Every nonzero path writes ``PROGRAM: CLASS: DETAIL`` to standard error. The complete class list is:
 
@@ -136,7 +136,30 @@ Every nonzero path writes ``PROGRAM: CLASS: DETAIL`` to standard error. The comp
 |`guard_uid`|A mutation target UID is not greater than 1000.|
 |`unsafe_path`|A managed home or SSH path is nonstandard or has an unsafe file kind.|
 |`critical_divergence`|A changed account fails post-change verification.|
+|`host-unsupported`|The host cannot establish a property the command requires.|
 |`publication_failure`|The tool cannot publish its report or diagnostic.|
+
+## Windows hosts · `sec:staffprovision:windows-hosts`
+
+On Windows the tool starts only the OpenSSH programs that Windows installs, `OpenSSH\ssh.exe` and `OpenSSH\ssh-keygen.exe` below the system directory, each directly with its exact arguments. The host itself names that directory, which must have a drive letter; `SystemRoot` and `PATH` have no part in it. A `PATH` search can find another OpenSSH build whose command-line splitting may remove the quoting of a remote command, so no program is started by bare name. A missing program refuses with `host-unsupported: account requires the bundled OpenSSH programs at their system directory path` and status 2; `keygen` names itself in the same message. Each program runs in a unit that ends with the program or with the tool, whichever is first, together with everything the program started; output of such a descendant counts up to that moment. A run has no time limit, as on Unix. A program that ends while its input pipe still refuses part of the input is a `command_failure`, even with status 0. A smaller input that fits into the pipe and stays unread goes unnoticed, as on Unix; that covers the `y` for `ssh-keygen` and a single public key. An output that a process outside the unit keeps open is a `command_failure` too, never an endless wait.
+
+The planned remote commands are identical on every host; the local parts differ as follows. The Windows spellings of the fingerprint input, the null device and the option paths follow the OpenSSH manual and Windows naming; they are not measured against the bundled programs.
+
+|Property|Unix|Windows|
+|--------|----|-------|
+|Default key directory|`$HOME/.ssh`|`.ssh` in the user profile directory; `HOME` is not read|
+|Fingerprint input|`ssh-keygen -lf /dev/stdin`|`ssh-keygen -lf -`|
+|Empty global host-key list|`/dev/null`|`NUL`|
+|Paths in OpenSSH options and stanzas|verbatim|forward slashes; quoted when they contain a space or an apostrophe; `%` doubled|
+|Occupied key destination|`test -e` and `test -L`|a lookup that does not follow links|
+|Private keys and `known_hosts.routes`|mode 0600|a protected access rule for the calling user alone, present from creation|
+|Links in the key or client configuration path|followed|refused as `unsafe_path`|
+
+`keygen` creates each private key file empty, exclusively and under the owner-only rule in `KEYDIR`, then lets `ssh-keygen` overwrite it by answering its question with `y`. Afterwards the tool requires the same file, with content and with exactly that rule. A replaced file or a changed rule is a `command_failure`; the files remain and must be inspected and removed, because they can hold a key. When `ssh-keygen` fails without writing, or the host stores another rule at creation, the empty file is removed. The public key files carry the access that `ssh-keygen` gives them. How the bundled `ssh-keygen` answers a piped confirmation and treats the rule of an existing file is unmeasured; a deviation ends in one of these refusals.
+
+`KEYDIR` and the directory of `CLIENT_CONFIG` must lie on a local NTFS drive, or `keygen` refuses as `host-unsupported` with status 2. A missing `.ssh` in the profile directory is created for the calling user alone, and that rule passes to files created in it later; any other missing directory is an error. The presence of `ssh-keygen`, the directory of a routes file to be written and `KEYDIR` are checked, in this order, before anything is created. `KEYDIR` stays held until the public keys are read from it, and a public key that is a link or a directory is refused as `unsafe_path`.
+
+OpenSSH expands `${` in option paths and has no escape for it, so a path with `${` in `SUPERLOOP_ACCOUNT_KNOWN_HOSTS`, `CLIENT_CONFIG` or an identity file refuses as `host-unsupported` with status 2 before anything is written or started. `CLIENT_CONFIG` is also refused when it contains `[`, which `Include` reads as a pattern, or `%`, which only some OpenSSH releases expand there.
 
 ## Public account dispatch · `sec:staffprovision:public-account-dispatch`
 

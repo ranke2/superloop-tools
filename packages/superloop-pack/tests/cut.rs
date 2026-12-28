@@ -1,5 +1,8 @@
 //! The public cut's history, selection, reproducibility and refusal contract.
 
+// Windows refuses these commands; subprocess_contract.rs covers the refusals.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;

@@ -1,4 +1,6 @@
 #![doc = include_str!("../README.md")]
+// Every operation here needs the wrapped launch, `/proc/uptime` or `df` of a Linux compute node.
+#![cfg(unix)]
 
 use std::env;
 use std::ffi::{OsStr, OsString};

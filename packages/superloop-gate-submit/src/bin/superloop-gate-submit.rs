@@ -1,4 +1,4 @@
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -82,11 +82,12 @@ fn run_main(started: Instant) -> ExitCode {
         Err(failure) => (
             failure.evidence().to_vec(),
             Some(failure.kind().diagnostic()),
-            1,
+            failure.kind().status(),
             None,
         ),
     };
     let stdout = io::stdout();
+    let evidence = publishable(evidence, stdout.is_terminal());
     let mut output = stdout.lock();
     if publish_with_object(
         &mut output,
@@ -105,6 +106,25 @@ fn run_main(started: Instant) -> ExitCode {
     ExitCode::from(status)
 }
 
+/// Evidence in the form standard output accepts: Unix takes every byte, on a
+/// terminal too.
+#[cfg(unix)]
+const fn publishable(evidence: Vec<u8>, _terminal: bool) -> Vec<u8> {
+    evidence
+}
+
+/// Evidence in the form standard output accepts: a Windows console rejects bytes
+/// that are not UTF-8, which would lose the report, so there they are shown as
+/// U+FFFD. Redirected output keeps every byte.
+#[cfg(windows)]
+fn publishable(evidence: Vec<u8>, terminal: bool) -> Vec<u8> {
+    if terminal {
+        String::from_utf8_lossy(&evidence).into_owned().into_bytes()
+    } else {
+        evidence
+    }
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|_panic| {}));
 }
@@ -113,4 +133,17 @@ fn emit_stderr(diagnostic: &[u8]) {
     let stderr = io::stderr();
     let mut output = stderr.lock();
     let _ignored = output.write_all(diagnostic).and_then(|()| output.flush());
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::publishable;
+
+    /// ´test:unit:windows-console-evidence-replaces-only-bytes-outside-utf-8´
+    #[test]
+    fn windows_console_evidence_replaces_only_bytes_outside_utf_8() {
+        let evidence = b"gr\xc3\xbcn \xe9\n".to_vec();
+        assert_eq!(publishable(evidence.clone(), false), evidence);
+        assert_eq!(publishable(evidence, true), "grün \u{fffd}\n".as_bytes());
+    }
 }

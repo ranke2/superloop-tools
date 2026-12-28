@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::input::{InputFile, Reached};
 use crate::load::{Heads, agent_id, scan_file};
 use crate::pool;
+use crate::registry::folder_key;
 use crate::tree::{Answers, Turn, link, topological_order, turns_of};
 
 /// The most bytes an agent's meta file is read to; a larger one is skipped.
@@ -154,7 +155,7 @@ pub fn load_agents(inputs: &[InputFile]) -> io::Result<(Vec<AgentThread>, Vec<Pa
     let mut ids = HashMap::new();
     for input in inputs {
         let id = agent_id(&input.path).unwrap_or_default();
-        let index = *ids.entry(id.to_owned()).or_insert_with(|| {
+        let index = *ids.entry(folder_key(id).into_owned()).or_insert_with(|| {
             grouped.push(Vec::new());
             grouped.len() - 1
         });

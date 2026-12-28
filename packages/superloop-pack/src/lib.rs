@@ -6,6 +6,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -39,6 +40,68 @@ const ZIP_CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
 const ZIP_LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 const ZIP_END_MINIMUM: usize = 22;
 const ZIP_END_SEARCH: u64 = 65_557;
+
+/// A pack command whose contract depends on a property of its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostCommand {
+    Cut,
+    Release,
+    Replay,
+    StageVerify,
+}
+
+impl HostCommand {
+    /// Command-line spelling of the command.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cut => "cut",
+            Self::Release => "release",
+            Self::Replay => "replay",
+            Self::StageVerify => "stage-verify",
+        }
+    }
+
+    /// Host property without which the command refuses.
+    #[must_use]
+    pub const fn property(self) -> &'static str {
+        match self {
+            Self::Cut | Self::Release | Self::Replay => "exact source bytes and file modes",
+            Self::StageVerify => "a filesystem device identity",
+        }
+    }
+}
+
+/// The host lacks the property that a command's contract requires.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("host-unsupported: {} requires {}", .0.name(), .0.property())]
+pub struct HostUnsupported(HostCommand);
+
+/// Admit a command on this host before it reads or writes anything.
+///
+/// Unix hosts carry file modes, symbolic links and device IDs, so every
+/// command is admitted.
+///
+/// # Errors
+///
+/// Never refuses on Unix.
+#[cfg(unix)]
+pub const fn admit_host(_command: HostCommand) -> Result<(), HostUnsupported> {
+    Ok(())
+}
+
+/// Admit a command on this host before it reads or writes anything.
+///
+/// Windows files carry no Unix mode, and the standard library exposes no
+/// volume identity, so every command that depends on either is refused.
+///
+/// # Errors
+///
+/// Always names the command and the property it requires.
+#[cfg(windows)]
+pub const fn admit_host(command: HostCommand) -> Result<(), HostUnsupported> {
+    Err(HostUnsupported(command))
+}
 
 /// Strict provenance document embedded in the final archive.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -366,12 +429,13 @@ fn run_git_archive(
     output: &Path,
     manifest: Option<&Path>,
 ) -> Result<(), BuildError> {
-    let mut arguments = vec![
+    let mut arguments = archive_conversion_options();
+    arguments.extend([
         OsString::from("archive"),
         OsString::from("--format=zip"),
         OsString::from(format!("--mtime=@{}", identity.commit_time)),
         path_option("--output=", output),
-    ];
+    ]);
     if let Some(manifest) = manifest {
         arguments.push(OsString::from("--prefix=docs/"));
         arguments.push(path_option("--add-file=", manifest));
@@ -389,6 +453,27 @@ fn run_git_archive(
         return Err(BuildError::new(BuildRefusal::Archive));
     }
     Ok(())
+}
+
+/// Git options that keep archived text at its tagged bytes.
+///
+/// Unix Git converts no line endings unless a repository asks for it, so the
+/// archive needs no options.
+#[cfg(unix)]
+const fn archive_conversion_options() -> Vec<OsString> {
+    Vec::new()
+}
+
+/// Git options that keep archived text at its tagged bytes.
+///
+/// `git archive` applies the checkout's text conversion, and Git for Windows
+/// installs with that conversion enabled. The archive overrides it on the
+/// command line, so its members carry the same bytes as on a Unix host.
+#[cfg(windows)]
+fn archive_conversion_options() -> Vec<OsString> {
+    ["-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+        .map(OsString::from)
+        .into()
 }
 
 fn path_option(prefix: &str, path: &Path) -> OsString {
@@ -413,6 +498,9 @@ fn publish_archive(source: &Path, destination: &Path) -> Result<(), BuildError> 
         File::open(source).map_err(|_error| BuildError::new(BuildRefusal::Publication))?;
     io::copy(&mut input, staged.as_file_mut())
         .map_err(|_error| BuildError::new(BuildRefusal::Publication))?;
+    // A Unix temporary file is owner-only. A Windows one is created beside the
+    // destination and inherits that directory's access rules, as any new file does.
+    #[cfg(unix)]
     staged
         .as_file_mut()
         .set_permissions(fs::Permissions::from_mode(0o644))
@@ -650,6 +738,9 @@ pub enum VerifyRefusal {
     StagingUnsafe,
     StagingNotEmpty,
     StagingNotDiskBacked,
+    /// The host cannot establish the filesystem device of the staging directory.
+    #[cfg(windows)]
+    HostUnsupported,
     ArchiveRead,
     ArchiveFormat,
     ForbiddenMember,
@@ -680,6 +771,8 @@ impl VerifyRefusal {
             Self::StagingUnsafe => "staging_unsafe",
             Self::StagingNotEmpty => "staging_not_empty",
             Self::StagingNotDiskBacked => "staging_not_disk_backed",
+            #[cfg(windows)]
+            Self::HostUnsupported => "host_unsupported",
             Self::ArchiveRead => "archive_read",
             Self::ArchiveFormat => "archive_format",
             Self::ForbiddenMember => "forbidden_member",
@@ -708,6 +801,8 @@ impl VerifyRefusal {
             | Self::StagingUnsafe
             | Self::StagingNotEmpty
             | Self::StagingNotDiskBacked => VerifyCheck::Staging,
+            #[cfg(windows)]
+            Self::HostUnsupported => VerifyCheck::Staging,
             Self::ArchiveRead
             | Self::ArchiveFormat
             | Self::ForbiddenMember
@@ -799,7 +894,11 @@ impl VerifyError {
     /// Declared process status for the refusing check.
     #[must_use]
     pub const fn exit_status(&self) -> u8 {
-        self.reason.check().refusal_status()
+        match self.reason {
+            #[cfg(windows)]
+            VerifyRefusal::HostUnsupported => 2,
+            reason => reason.check().refusal_status(),
+        }
     }
 }
 
@@ -1006,12 +1105,7 @@ fn validate_staging(path: &Path) -> Result<StagingEvidence, VerifyRefusal> {
     let root = fs::canonicalize(path).map_err(|_error| VerifyRefusal::StagingUnavailable)?;
     let temporary_root = fs::canonicalize(std::env::temp_dir())
         .map_err(|_error| VerifyRefusal::StagingNotDiskBacked)?;
-    let staging_metadata =
-        fs::metadata(&root).map_err(|_error| VerifyRefusal::StagingUnavailable)?;
-    let temporary_metadata =
-        fs::metadata(&temporary_root).map_err(|_error| VerifyRefusal::StagingNotDiskBacked)?;
-    let staging_device = staging_metadata.dev();
-    let temporary_root_device = temporary_metadata.dev();
+    let (staging_device, temporary_root_device) = staging_devices(&root, &temporary_root)?;
     if staging_device != temporary_root_device {
         return Err(VerifyRefusal::StagingNotDiskBacked);
     }
@@ -1020,6 +1114,30 @@ fn validate_staging(path: &Path) -> Result<StagingEvidence, VerifyRefusal> {
         staging_device,
         temporary_root_device,
     })
+}
+
+/// Filesystem device IDs of the staging directory and the temporary root.
+///
+/// Unix reads both from the directory metadata.
+#[cfg(unix)]
+fn staging_devices(staging: &Path, temporary_root: &Path) -> Result<(u64, u64), VerifyRefusal> {
+    let staging_metadata =
+        fs::metadata(staging).map_err(|_error| VerifyRefusal::StagingUnavailable)?;
+    let temporary_metadata =
+        fs::metadata(temporary_root).map_err(|_error| VerifyRefusal::StagingNotDiskBacked)?;
+    Ok((staging_metadata.dev(), temporary_metadata.dev()))
+}
+
+/// Filesystem device IDs of the staging directory and the temporary root.
+///
+/// The Windows standard library exposes no volume identity, so the comparison
+/// cannot be made and verification refuses before it writes to staging.
+#[cfg(windows)]
+const fn staging_devices(
+    _staging: &Path,
+    _temporary_root: &Path,
+) -> Result<(u64, u64), VerifyRefusal> {
+    Err(VerifyRefusal::HostUnsupported)
 }
 
 fn validate_absolute_directory(path: &Path) -> Result<(), VerifyRefusal> {

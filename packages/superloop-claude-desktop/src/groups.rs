@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::files_windows::open_append;
 use crate::{Paths, codec, files};
 use serde::{
     Deserialize,
@@ -5,8 +7,10 @@ use serde::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -201,6 +205,14 @@ fn union(scopes: &[(String, Value)], sessions: &BTreeSet<String>) -> io::Result<
     ))
 }
 
+/// Spell `account/organization` with the application's separator on every host.
+fn scope_key(relative: &Path) -> io::Result<String> {
+    let names: Option<Vec<_>> = relative.iter().map(|name| name.to_str()).collect();
+    names
+        .map(|names| names.join("/"))
+        .ok_or_else(|| io::Error::other("scope encoding"))
+}
+
 fn scopes(paths: &Paths) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
     let mut scopes = BTreeSet::new();
     let mut sessions = BTreeSet::new();
@@ -208,12 +220,7 @@ fn scopes(paths: &Paths) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
         let relative = org
             .strip_prefix(&paths.sessions)
             .map_err(io::Error::other)?;
-        scopes.insert(
-            relative
-                .to_str()
-                .ok_or_else(|| io::Error::other("scope encoding"))?
-                .to_owned(),
-        );
+        scopes.insert(scope_key(relative)?);
         for path in files::sessions(&org)? {
             sessions.insert(
                 path.file_stem()
@@ -307,6 +314,15 @@ fn plan(paths: &Paths, values: &codec::Values, migrate: bool) -> io::Result<Plan
     })
 }
 
+/// Open the write-ahead log for appending; `O_NOFOLLOW` refuses a link.
+#[cfg(unix)]
+fn open_append(log: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)
+}
+
 pub fn run(paths: &Paths, dry: bool, migrate: bool, out: &mut impl io::Write) -> io::Result<u8> {
     if files::app_running(&paths.lock)? {
         writeln!(out, "CCD_GROUPS_APP_RUNNING")?;
@@ -345,10 +361,7 @@ pub fn run(paths: &Paths, dry: bool, migrate: bool, out: &mut impl io::Write) ->
         .checked_add(1)
         .ok_or_else(|| io::Error::other("sequence overflow"))?;
     let bytes = codec::append(sequence, &plan.entries, before.len())?;
-    let mut output = OpenOptions::new()
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log)?;
+    let mut output = open_append(&log)?;
     output.write_all(&bytes)?;
     output.sync_all()?;
     let (after, end) = codec::log(&files::read(&log)?)?;
@@ -375,4 +388,21 @@ pub fn run(paths: &Paths, dry: bool, migrate: bool, out: &mut impl io::Write) ->
         plan.assignments
     )?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scope_key;
+    use std::path::Path;
+
+    /// The host's own separator would create a second scope in the application's state.
+    /// ´test:unit:scope-key-uses-a-slash-on-every-host´
+    #[test]
+    fn scope_key_uses_a_slash_on_every_host() {
+        let relative = Path::new("account").join("organization");
+        assert_eq!(
+            scope_key(&relative).expect("scope key"),
+            "account/organization"
+        );
+    }
 }

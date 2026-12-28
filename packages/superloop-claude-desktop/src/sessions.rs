@@ -1,11 +1,20 @@
+#[cfg(windows)]
+use crate::files_windows::replace;
 use crate::{Paths, files};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, FileTimes};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{FileTimes, Metadata};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use superloop_cli_common::bound_roots::{ProcessObservation, pid_live_in_root};
+#[cfg(windows)]
+use superloop_cli_common::platform::process::{ProcessState, process_identity};
+#[cfg(windows)]
+use superloop_cli_common::platform::validate_component;
 
 #[derive(Clone)]
 struct Copy {
@@ -100,10 +109,13 @@ fn union(stores: &[PathBuf]) -> io::Result<(BTreeMap<String, Copy>, usize)> {
     Ok((winners, forks))
 }
 
+/// Collect the sessions whose registered process is live by its proc record.
+#[cfg(unix)]
 fn live(paths: &Paths) -> io::Result<BTreeSet<String>> {
     live_with_readers(paths, &files::read, &|path| fs::read(path))
 }
 
+#[cfg(unix)]
 fn live_with_readers(
     paths: &Paths,
     reader: &impl Fn(&Path) -> io::Result<Vec<u8>>,
@@ -176,6 +188,84 @@ fn live_with_readers(
         }
     }
     Ok(sessions)
+}
+
+/// Collect the sessions whose registered process has not provably ended.
+///
+/// The process evidence is the host's own process list.
+#[cfg(windows)]
+fn live(paths: &Paths) -> io::Result<BTreeSet<String>> {
+    let records = registry_records(&files::list(&paths.registry)?, &files::read)?;
+    Ok(held_sessions(&records, &process_identity))
+}
+
+/// Read every registry record; only a record that is gone is passed over.
+///
+/// An unreadable or malformed record is an error: skipping it would release the
+/// index of a process that may be live.
+#[cfg(windows)]
+fn registry_records(
+    paths: &[PathBuf],
+    reader: &impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<Value>> {
+    let mut records = Vec::new();
+    for path in paths {
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let bytes = fs::metadata(path)
+            .and_then(|metadata| metadata.is_file().then(|| reader(path)).transpose());
+        let bytes = match bytes {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            // A process removes its record when it ends.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        records.push(serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::other(format!("malformed process registry record: {error}"))
+        })?);
+    }
+    Ok(records)
+}
+
+/// Select the sessions that the host's process list does not release.
+///
+/// The recorded `procStart` has no measured meaning on Windows, so it never
+/// releases an index: a live process holds it even if the number was reused.
+#[cfg(windows)]
+fn held_sessions(records: &[Value], observe: &impl Fn(u32) -> ProcessState) -> BTreeSet<String> {
+    let mut sessions = BTreeSet::new();
+    let mut warned = BTreeSet::new();
+    for record in records {
+        if record.get("entrypoint").and_then(Value::as_str) != Some("claude-desktop") {
+            continue;
+        }
+        let Some(pid) = record.get("pid").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(session) = record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        match u32::try_from(pid).map_or(ProcessState::Dead, observe) {
+            ProcessState::Dead => continue,
+            ProcessState::Live(_) => {}
+            ProcessState::Unknown(cause) => {
+                if warned.insert(pid) {
+                    let _notice = writeln!(
+                        io::stderr().lock(),
+                        "session process {pid}: liveness unknown ({cause}); inspect it from an account that can observe it"
+                    );
+                }
+            }
+        }
+        sessions.insert(session.to_owned());
+    }
+    sessions
 }
 
 struct Change {
@@ -281,12 +371,25 @@ fn changes(
     Ok((changes, held))
 }
 
+/// Whether the text is one file name; Unix excludes the separator and NUL.
+#[cfg(unix)]
+fn is_file_name(name: &str) -> bool {
+    !name.contains(['/', '\0'])
+}
+
+/// Whether the text is one file name; Windows also excludes streams and devices.
+#[cfg(windows)]
+fn is_file_name(name: &str) -> bool {
+    validate_component(name.as_ref()).is_ok()
+}
+
 fn transcript_exists(paths: &Paths, id: &str) -> io::Result<bool> {
-    if id.is_empty() || id.contains(['/', '\0']) {
+    let transcript = format!("{id}.jsonl");
+    if id.is_empty() || !is_file_name(&transcript) {
         return Ok(false);
     }
     for project in files::list(&paths.projects)? {
-        if project.is_dir() && project.join(format!("{id}.jsonl")).is_file() {
+        if project.is_dir() && project.join(&transcript).is_file() {
             return Ok(true);
         }
     }
@@ -309,12 +412,17 @@ fn apply(change: &Change) -> io::Result<()> {
     if now != change.previous {
         return Err(io::Error::other("session changed before publication"));
     }
-    let parent = change
-        .destination
+    replace(&change.destination, &source, &metadata)
+}
+
+/// Rename a staged copy over the destination, with the source's mode and times.
+#[cfg(unix)]
+fn replace(destination: &Path, source: &[u8], metadata: &Metadata) -> io::Result<()> {
+    let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("session parent"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(&source)?;
+    staged.write_all(source)?;
     staged.as_file().set_permissions(metadata.permissions())?;
     staged.as_file().set_times(
         FileTimes::new()
@@ -322,9 +430,7 @@ fn apply(change: &Change) -> io::Result<()> {
             .set_modified(metadata.modified()?),
     )?;
     staged.as_file().sync_all()?;
-    staged
-        .persist(&change.destination)
-        .map_err(|error| error.error)?;
+    staged.persist(destination).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -342,6 +448,9 @@ pub fn run(
     prefer_successor: bool,
     out: &mut impl io::Write,
 ) -> io::Result<u8> {
+    // A listing holds its folder against renaming, so an open application is refused first.
+    #[cfg(windows)]
+    files::app_running(&paths.lock)?;
     let stores = files::stores(&paths.sessions)?;
     if stores.len() < 2 {
         writeln!(
@@ -426,7 +535,7 @@ pub fn run(
     Ok(if held == 0 { 0 } else { 3 })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod process_tests {
     use super::*;
 
@@ -496,5 +605,106 @@ mod process_tests {
         let impossible = live_with_readers(&paths, &|_| Ok(stat.clone()), &|path| fs::read(path))
             .expect("impossible process number");
         assert!(!impossible.contains("held"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_process_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use superloop_cli_common::platform::process::ProcessStamp;
+
+    fn record(pid: u64) -> Value {
+        serde_json::json!({"entrypoint":"claude-desktop","pid":pid,"sessionId":"held","procStart":73})
+    }
+
+    /// ´test:unit:windows-ended-process-alone-releases-its-session-index´
+    #[test]
+    fn windows_ended_process_alone_releases_its_session_index() {
+        let own = record(u64::from(std::process::id()));
+        assert!(held_sessions(&[own], &process_identity).contains("held"));
+
+        let mut child = Command::new("cmd")
+            .args(["/D", "/C", "exit"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("child process");
+        child.wait().expect("ended child");
+        // The open child handle keeps the number from being reused.
+        let ended = record(u64::from(child.id()));
+        assert!(held_sessions(&[ended], &process_identity).is_empty());
+        drop(child);
+    }
+
+    /// ´test:unit:windows-unknown-process-and-differing-start-keep-the-index-held´
+    #[test]
+    fn windows_unknown_process_and_differing_start_keep_the_index_held() {
+        let unknown = |_| ProcessState::Unknown("denied".to_owned());
+        assert!(held_sessions(&[record(7)], &unknown).contains("held"));
+        let other_start = |_| ProcessState::Live(ProcessStamp::from_raw(74));
+        assert!(held_sessions(&[record(7)], &other_start).contains("held"));
+    }
+
+    /// ´test:unit:windows-incomplete-registry-view-is-an-error´
+    #[test]
+    fn windows_incomplete_registry_view_is_an_error() {
+        let root = tempfile::tempdir().expect("registry");
+        let whole = root.path().join("whole.json");
+        let truncated = root.path().join("truncated.json");
+        let folder = root.path().join("folder.json");
+        let note = root.path().join("note.txt");
+        let absent = root.path().join("absent.json");
+        fs::write(&whole, record(7).to_string()).expect("whole record");
+        fs::write(&truncated, r#"{"entrypoint":"claude-desktop","pid":7"#)
+            .expect("truncated record");
+        fs::create_dir(&folder).expect("folder");
+        fs::write(&note, "note").expect("note");
+        let read = |path: &Path| fs::read(path);
+
+        let only_whole = [whole.clone()];
+        let others = [whole.clone(), folder, note, absent];
+        assert_eq!(
+            registry_records(&others, &read).expect("complete view"),
+            [record(7)]
+        );
+
+        registry_records(&[whole, truncated], &read).expect_err("truncated record");
+        // The host refuses to query this name, which is not the answer for an absent file.
+        registry_records(&[root.path().join("a?.json")], &read).expect_err("failed query");
+        let denied = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        registry_records(&only_whole, &denied).expect_err("denied read");
+        let removed = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(
+            registry_records(&only_whole, &removed).expect("removed record"),
+            Vec::<Value>::new()
+        );
+    }
+
+    /// ´test:unit:windows-foreign-records-and-impossible-numbers-hold-nothing´
+    #[test]
+    fn windows_foreign_records_and_impossible_numbers_hold_nothing() {
+        let live = |_| ProcessState::Live(ProcessStamp::from_raw(73));
+        let mut foreign = record(7);
+        foreign["entrypoint"] = Value::from("cli");
+        let mut unnamed = record(7);
+        unnamed["sessionId"] = Value::from("");
+        let impossible = record(u64::from(u32::MAX) + 1);
+        assert!(held_sessions(&[foreign, unnamed, impossible], &live).is_empty());
+    }
+
+    /// Each refused identity would otherwise address a stream, a device or another folder.
+    /// ´test:unit:windows-transcript-identity-is-one-plain-file-name´
+    #[test]
+    fn windows_transcript_identity_is_one_plain_file_name() {
+        assert!(is_file_name("0f3c-session.jsonl"));
+        for name in [
+            "..\\other.jsonl",
+            "a/b.jsonl",
+            "file:stream.jsonl",
+            "NUL.jsonl",
+            "a\0.jsonl",
+        ] {
+            assert!(!is_file_name(name), "{name:?}");
+        }
     }
 }

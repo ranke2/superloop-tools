@@ -1,20 +1,30 @@
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, ErrorKind};
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(unix)]
 use nix::sys::stat::Mode;
 use serde_json::Value;
 
-use super::super::agents::{MAX_META_BYTES, MetaFile, attach, load_agents};
-use super::super::folder::{Folder, create_apart, staging_name, temporaries_drawn};
+#[cfg(unix)]
+use super::super::agents::{MAX_META_BYTES, MetaFile};
+use super::super::agents::{attach, load_agents};
+use super::super::folder::Folder;
+#[cfg(unix)]
+use super::super::folder::{create_apart, staging_name, temporaries_drawn};
 use super::super::load::{FileScan, Heads};
 use super::super::names::{generated, is_segment, url_segment};
+#[cfg(unix)]
 use super::super::output::JOURNAL;
 use super::super::plan::{PAGE_BUDGET, plan};
 use super::super::pool;
@@ -22,8 +32,12 @@ use super::super::render::{RenderError, Settings, render_loop};
 use super::super::templates::with_templates;
 use super::super::tree::Tree;
 use super::super::view::{STRUCTURE_BYTES, read_bodies};
-use super::render::{attempt, attempt_paged, html_files, manifest_at, render};
-use super::{discover, fixture_projects, id, paths};
+#[cfg(unix)]
+use super::fixture_projects;
+#[cfg(unix)]
+use super::render::attempt;
+use super::render::{attempt_paged, html_files, manifest_at, render};
+use super::{discover, id, paths};
 
 /// ´test:crate:names-follow-one-grammar-and-links-need-no-escaping´
 #[test]
@@ -85,6 +99,7 @@ fn names_follow_one_grammar_and_links_need_no_escaping() {
 }
 
 /// ´test:crate:a-symbolic-link-redirects-no-write´
+#[cfg(unix)]
 #[test]
 fn a_symbolic_link_redirects_no_write() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -236,6 +251,7 @@ fn many_files_are_scanned_a_bounded_number_at_once() {
 }
 
 /// ´test:crate:a-run-that-fails-midway-leaves-nothing-the-next-run-refuses´
+#[cfg(unix)]
 #[test]
 fn a_run_that_fails_midway_leaves_nothing_the_next_run_refuses() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -289,6 +305,7 @@ fn answer(text: &str) -> String {
 }
 
 /// ´test:crate:an-agent-meta-file-is-read-only-as-a-bounded-regular-file´
+#[cfg(unix)]
 #[test]
 fn an_agent_meta_file_is_read_only_as_a_bounded_regular_file() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -555,6 +572,7 @@ fn two_subagent_files_of_one_id_render_one_thread_and_the_other_is_named() {
 }
 
 /// ´test:crate:the-plan-dump-is-created-in-the-folder-it-checked´
+#[cfg(unix)]
 #[test]
 fn the_plan_dump_is_created_in_the_folder_it_checked() {
     let root = tempfile::tempdir().expect("temporary directory");

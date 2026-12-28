@@ -1,10 +1,14 @@
 mod cursor;
+#[cfg(windows)]
+mod host;
 mod protocol;
 mod ssh;
 mod transcript;
 
 #[cfg(test)]
 mod polling_tests;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write as _};
@@ -79,11 +83,23 @@ impl Connection {
         let alias = format!("{}-steward", self.server);
         let transport = ssh::Transport::new(
             self.ssh_config.clone(),
-            self.known_hosts.clone(),
+            &self.known_hosts,
             std::slice::from_ref(&alias),
         )?;
         Ok((transport, alias))
     }
+}
+
+/// Whether a listed path names a primary session: `PROJECT/SESSION.jsonl`.
+///
+/// Server paths are POSIX text and never pass through the host's path rules.
+fn primary(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(_, name)| {
+        !name.contains('/')
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(stem, extension)| !stem.is_empty() && extension == "jsonl")
+    })
 }
 
 fn send(args: Send) -> io::Result<u8> {
@@ -107,12 +123,7 @@ fn send(args: Send) -> io::Result<u8> {
         }
         let rows = protocol::list(&output.stdout)?;
         rows.iter()
-            .filter(|row| {
-                row.path.split('/').count() == 2
-                    && std::path::Path::new(&row.path)
-                        .extension()
-                        .is_some_and(|extension| extension == "jsonl")
-            })
+            .filter(|row| primary(&row.path))
             .max_by_key(|row| {
                 (
                     row.stamp
@@ -213,13 +224,13 @@ fn poll_with(
         || ssh::home_path("dev/superloop-tools/steward-transcript-watch"),
         Ok,
     )?;
-    let _guard = if args.advance_cursor {
+    let guard = if args.advance_cursor {
         Some(cursor::Guard::acquire(&state, &args.connection.server)?)
     } else {
         None
     };
     let path = state.join(format!("cursor-{}", args.connection.server));
-    let mut positions = cursor::read(&path)?
+    let mut positions = cursor::read(&path, guard.as_ref())?
         .as_deref()
         .map(protocol::load)
         .transpose()?
@@ -284,8 +295,10 @@ fn poll_with(
                 )?;
             }
             out.flush()?;
-            if args.advance_cursor && changed {
-                cursor::save(&path, &protocol::encode(&batch.positions)?)?;
+            if let Some(guard) = &guard
+                && changed
+            {
+                cursor::save(guard, &path, &protocol::encode(&batch.positions)?)?;
             }
         }
         positions = batch.positions;
@@ -297,6 +310,22 @@ fn poll_with(
                 .pause
                 .min(settings.total.saturating_sub(runtime.elapsed())),
         );
+    }
+}
+
+/// Every failed command exits 1.
+#[cfg(unix)]
+const fn failure(_error: &io::Error) -> ExitCode {
+    ExitCode::FAILURE
+}
+
+/// A named host refusal exits 2; every other failed command exits 1.
+#[cfg(windows)]
+fn failure(error: &io::Error) -> ExitCode {
+    if host::refused(error) {
+        ExitCode::from(2)
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -338,7 +367,7 @@ fn main() -> ExitCode {
                 start.elapsed().as_millis()
             );
             let _printed = writeln!(io::stderr().lock(), "{subject}-FAILED {error}");
-            ExitCode::FAILURE
+            failure(&error)
         },
         ExitCode::from,
     )

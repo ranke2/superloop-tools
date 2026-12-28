@@ -144,7 +144,7 @@ This follows the gate's root/probe distinction: the root check has no burn input
 |-----:|-------|
 |0|Success, help, or version.|
 |1|Internal or report-publication failure.|
-|2|Invalid command arguments.|
+|2|Invalid command arguments, or a command that this host cannot carry.|
 |3|Archive build, cut, replay or release refusal.|
 |4|Staging refusal.|
 |5|Archive-member or extraction refusal.|
@@ -207,3 +207,18 @@ superloop-execwrap = { git = "https://github.com/coraxloop/superloop-tools-share
 [dev-dependencies]
 superloop-test-support = { git = "https://github.com/coraxloop/superloop-tools-shared", rev = "d3f7e8a3c738718abc49acbf5baae12bbcae8451" }
 ```
+
+## Windows hosts · `sec:publicpack:windows-hosts`
+
+On Windows, `build` archives the same members with the same bytes and Git modes as on Unix; the compressed form, and with it the ZIP digest, depends on the installed Git. Git for Windows installs with line-ending conversion enabled, and `git archive` applies it; the build overrides `core.autocrlf` and `core.eol` for its archive calls, so members carry their tagged bytes. The published ZIP inherits the access rules of its destination directory, because Windows files carry no Unix mode.
+
+The other commands refuse before they read or write anything, with status 2 and one of these lines before the terminal report:
+
+```text
+host-unsupported: cut requires exact source bytes and file modes
+host-unsupported: release requires exact source bytes and file modes
+host-unsupported: replay requires exact source bytes and file modes
+host-unsupported: stage-verify requires a filesystem device identity
+```
+
+The library entries `cut`, `release`, `replay` and `verify` refuse on the same grounds. A release is cut and signed on a Linux host.

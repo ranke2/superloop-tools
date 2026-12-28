@@ -1,3 +1,9 @@
+#[cfg(windows)]
+mod direct_host;
+#[cfg(unix)]
+mod runtime;
+#[cfg(windows)]
+#[path = "runtime_windows.rs"]
 mod runtime;
 
 use std::process::ExitCode;
@@ -22,7 +28,15 @@ fn main() -> ExitCode {
         Some("create") if tail.is_empty() => runtime::create(),
         Some("status") if tail.is_empty() => runtime::status(),
         Some("exec") => runtime::execute(&tail),
+        #[cfg(unix)]
         Some("run-host") => runtime::run_host(&tail),
+        // The Unix form replaces this process, so only this one returns a status. A
+        // status above 255 does not return either.
+        #[cfg(windows)]
+        Some("run-host") => match runtime::run_host(&tail) {
+            Ok(status) => return status,
+            Err(refusal) => Err(refusal),
+        },
         Some("run-toolbox") => runtime::run_toolbox(&tail),
         _ => return publish(&ControlPlaneRecord::usage_error(COMMAND, HELP), 2),
     };
@@ -31,6 +45,8 @@ fn main() -> ExitCode {
         Err(error) => {
             let status = if error.starts_with("runtime-start-refused:") {
                 125
+            } else if error.starts_with("host-unsupported:") {
+                2
             } else {
                 1
             };

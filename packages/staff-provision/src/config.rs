@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::ProvisionError;
 
@@ -122,6 +122,74 @@ where
         .collect()
 }
 
+/// User root that holds `.ssh`: the required `HOME` variable.
+#[cfg(unix)]
+fn user_root() -> Result<PathBuf, ProvisionError> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| ProvisionError::usage("HOME is unset; supply --dir"))
+}
+
+/// User root that holds `.ssh`: the Windows profile directory; `HOME` is not read.
+#[cfg(windows)]
+pub(crate) fn user_root() -> Result<PathBuf, ProvisionError> {
+    std::env::home_dir()
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| {
+            ProvisionError::usage("the user profile directory is unavailable; supply --dir")
+        })
+}
+
+/// Spell a local path as an OpenSSH configuration value: the path itself.
+///
+/// # Errors
+///
+/// None on Unix; Windows names the property that it cannot establish.
+#[cfg(unix)]
+pub fn ssh_option_path(path: &Path) -> Result<String, &'static str> {
+    Ok(path.display().to_string())
+}
+
+/// Spell a local path as an OpenSSH configuration value.
+///
+/// Portable OpenSSH treats a backslash as an escape and splits values at
+/// spaces, so separators become forward slashes and a path with a space or an
+/// apostrophe is enclosed in double quotes, which no Windows file name can
+/// contain. `UserKnownHostsFile` and `IdentityFile` expand `%`, which is doubled,
+/// and `${`, which has no escape. The spelling is unmeasured against the bundled
+/// Windows client.
+///
+/// # Errors
+///
+/// Names the required property when the path contains `${`.
+#[cfg(windows)]
+pub fn ssh_option_path(path: &Path) -> Result<String, &'static str> {
+    let text = path
+        .display()
+        .to_string()
+        .replace('\\', "/")
+        .replace('%', "%%");
+    if text.contains("${") {
+        Err("OpenSSH option paths without `${`")
+    } else if text.contains([' ', '\'']) {
+        Ok(format!("\"{text}\""))
+    } else {
+        Ok(text)
+    }
+}
+
+/// Refuse a path that `Include` can read as another one.
+///
+/// `Include` takes its value as a pattern, and OpenSSH releases differ in whether
+/// they expand `%` there, so neither spelling of a percent sign holds for all.
+#[cfg(windows)]
+pub(crate) fn check_include_path(path: &Path) -> Result<(), &'static str> {
+    if path.display().to_string().contains(['%', '[']) {
+        return Err("an included client configuration path without `%` and `[`");
+    }
+    ssh_option_path(path).map(drop)
+}
+
 pub(crate) fn parse_loop_args<I, A>(arguments: I) -> Result<Option<LoopOptions>, ProvisionError>
 where
     I: IntoIterator<Item = A>,
@@ -155,11 +223,7 @@ where
     }
     let directory = match directory {
         Some(directory) => directory,
-        None => PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| ProvisionError::usage("HOME is unset; supply --dir"))?,
-        )
-        .join(".ssh"),
+        None => user_root()?.join(".ssh"),
     };
     if directory.to_str().is_none() {
         return Err(ProvisionError::usage("key directory must be UTF-8"));
