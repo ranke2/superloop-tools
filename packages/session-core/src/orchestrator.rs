@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +8,10 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef as _;
 use serde_json::{Map, Number, Value};
 
-use crate::orchestrator_toggle::flags;
+use crate::host::{
+    HostRefusal, modified_nanos, project_key, replace_file, state_component, user_root,
+};
+use crate::orchestrator_toggle::{global_flag, project_flag};
 use crate::project_root;
 use crate::sha256::digest_hex;
 use std::env;
@@ -594,6 +596,7 @@ enum ErrorClass {
     Serialization,
     UnknownStateField,
     Time,
+    Host(HostRefusal),
 }
 
 const STATE_FIELDS: [&str; 10] = [
@@ -617,6 +620,7 @@ impl ErrorClass {
             Self::Serialization => "Serialization",
             Self::UnknownStateField => "UnknownStateField",
             Self::Time => "Time",
+            Self::Host(refusal) => refusal.word(),
         }
     }
 }
@@ -624,6 +628,12 @@ impl ErrorClass {
 impl From<io::Error> for ErrorClass {
     fn from(_: io::Error) -> Self {
         Self::Io
+    }
+}
+
+impl From<HostRefusal> for ErrorClass {
+    fn from(refusal: HostRefusal) -> Self {
+        Self::Host(refusal)
     }
 }
 
@@ -745,6 +755,9 @@ struct Context {
     state_existed: bool,
     state: Map<String, Value>,
     state_loaded: bool,
+    /// Digest of the rulebook in the stored record, before this event changes it.
+    #[cfg(windows)]
+    recorded_digest: Option<String>,
     phase: Phase,
     refresh_present: bool,
     old_mtime: Option<i64>,
@@ -801,6 +814,8 @@ impl Context {
             state_existed: false,
             state: Map::new(),
             state_loaded: false,
+            #[cfg(windows)]
+            recorded_digest: None,
             phase: Phase::None,
             refresh_present: false,
             old_mtime: None,
@@ -824,14 +839,10 @@ impl Context {
                     error: None,
                 });
             }
-            Ok(metadata) => {
-                let nanos = i128::from(metadata.mtime()) * 1_000_000_000
-                    + i128::from(metadata.mtime_nsec());
-                match i64::try_from(nanos) {
-                    Ok(stamp) => self.mtime = Some(stamp),
-                    Err(_) => self.internal_error = Some(ErrorClass::Time),
-                }
-            }
+            Ok(metadata) => match modified_nanos(&metadata) {
+                Some(stamp) => self.mtime = Some(stamp),
+                None => self.internal_error = Some(ErrorClass::Time),
+            },
             Err(error) => {
                 self.stat_refusal = Some(Refusal {
                     reason: if error.kind() == io::ErrorKind::NotFound {
@@ -851,6 +862,8 @@ impl Context {
             return Ok(());
         }
         self.state_loaded = true;
+        // Every snapshot and state write follows this load in the graph.
+        state_component(&self.session_key)?;
         let bytes = match fs::read(&self.state_file) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -866,6 +879,10 @@ impl Context {
             .any(|field| !STATE_FIELDS.contains(&field.as_str()))
         {
             return Err(ErrorClass::UnknownStateField);
+        }
+        #[cfg(windows)]
+        {
+            self.recorded_digest = state.get("hash").and_then(Value::as_str).map(str::to_owned);
         }
         self.state = state;
         Ok(())
@@ -907,9 +924,13 @@ impl Context {
         });
     }
 
-    fn disabled(&self) -> bool {
-        let (global, project) = flags(&self.config.state_dir, &self.cwd);
-        global.exists() || project.exists()
+    fn disabled(&self) -> Result<bool, ErrorClass> {
+        let state_dir = &self.config.state_dir;
+        if global_flag(state_dir).exists() {
+            return Ok(true);
+        }
+        let folded = folded_cwd(Path::new(&self.cwd))?;
+        Ok(project_flag(state_dir, &folded).exists())
     }
 
     fn full_duplicate(&mut self) -> Result<bool, ErrorClass> {
@@ -1107,17 +1128,59 @@ impl Context {
         ))
     }
 
+    /// Retire the current snapshot as the previous one.
+    #[cfg(unix)]
     fn rotate_snapshot(&self) -> Result<(), ErrorClass> {
         let current = self.snapshot_path("current");
         if current.exists() {
-            fs::rename(current, self.snapshot_path("prev"))?;
+            replace_file(&current, &self.snapshot_path("prev"))?;
         }
         Ok(())
     }
 
+    /// Retire the current snapshot as the previous one, unless that already holds the
+    /// recorded rulebook.
+    ///
+    /// The snapshots are written before the state record, so a held record falls behind
+    /// them. Rotating again would then lose the rulebook that the session knows.
+    #[cfg(windows)]
+    fn rotate_snapshot(&self) -> Result<(), ErrorClass> {
+        let previous = self.snapshot_path("prev");
+        match fs::read(&previous) {
+            Ok(bytes) if self.recorded_digest.as_deref() == Some(digest_hex(&bytes).as_str()) => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let current = self.snapshot_path("current");
+        if current.exists() {
+            replace_file(&current, &previous)?;
+        }
+        Ok(())
+    }
+
+    /// Publish the rulebook as the current snapshot.
+    #[cfg(unix)]
     fn write_snapshot(&self) -> Result<(), ErrorClass> {
         let bytes = &self.rulebook.as_ref().ok_or(ErrorClass::Graph)?.bytes;
         atomic_write(&self.snapshot_path("current"), bytes)
+    }
+
+    /// Publish the rulebook as the current snapshot, after retiring a recorded rulebook
+    /// that differs: the record may stay behind when the state file is held.
+    #[cfg(windows)]
+    fn write_snapshot(&self) -> Result<(), ErrorClass> {
+        let rulebook = self.rulebook.as_ref().ok_or(ErrorClass::Graph)?;
+        if self
+            .recorded_digest
+            .as_ref()
+            .is_some_and(|recorded| *recorded != rulebook.digest)
+        {
+            self.rotate_snapshot()?;
+        }
+        atomic_write(&self.snapshot_path("current"), &rulebook.bytes)
     }
 
     fn write_state(&self) -> Result<(), ErrorClass> {
@@ -1257,8 +1320,8 @@ impl Guard {
                 context.event_class,
                 EventClass::Fresh | EventClass::Resumed | EventClass::Tracked
             )),
-            Self::Disabled => Ok(context.disabled()),
-            Self::Enabled => Ok(!context.disabled()),
+            Self::Disabled => context.disabled(),
+            Self::Enabled => Ok(!context.disabled()?),
             Self::RefusedAudience => Ok(context.refused_audience),
             Self::AcceptedAudience => Ok(!context.refused_audience),
             Self::RulebookRefused => {
@@ -1547,7 +1610,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorClass> {
     let mut file = File::create(&temporary)?;
     file.write_all(bytes)?;
     file.flush()?;
-    fs::rename(temporary, path)?;
+    replace_file(&temporary, path)?;
     Ok(())
 }
 
@@ -1624,17 +1687,18 @@ pub(crate) fn configured_path(environment: &str, default: &str) -> PathBuf {
 
 fn expand_home(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix("~/")
-        && let Some(home) = env::var_os("HOME")
+    if let Some(rest) = text
+        .strip_prefix('~')
+        .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+        && let Ok(home) = user_root()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     path.to_path_buf()
 }
 
-pub(crate) fn folded_cwd(cwd: &str) -> (PathBuf, String) {
-    let boundary = env::var_os("HOME").map(PathBuf::from);
-    let root = project_root::project_root(Path::new(cwd), boundary.as_deref());
-    let folded = root.to_string_lossy().replace('/', "-");
-    (root, folded)
+pub(crate) fn folded_cwd(cwd: &Path) -> Result<String, HostRefusal> {
+    let boundary = user_root().ok();
+    let root = project_root::project_root(cwd, boundary.as_deref());
+    project_key(&root)
 }

@@ -1,6 +1,8 @@
 pkg_session_core_rust = files(
   'src/heartbeat.rs',
   'src/heartbeat_toggle.rs',
+  'src/host.rs',
+  'src/host/tests.rs',
   'src/letters.rs',
   'src/lib.rs',
   'src/orchestrator.rs',
@@ -23,4 +25,6 @@ pkg_session_core_sync_outputs = []
 dependency_ledger += ['''
 {"kind":"package","name":"session-core","manifest":"packages/session-core/Cargo.toml","tier":1,"release_group":"session-core","version_authority":"packages/session-core/Cargo.toml"}
 {"kind":"call","site":"packages/session-core/src/orchestrator_toggle.rs:\"sh\"#1","caller":"session-core","owner":"SESSIONCORE","selector":"\"sh\"","callee":"external:sh","lookup":"public-command","contract":"Exercise the project-toggle fixture through the POSIX shell and assert its status"}
+{"kind":"call","site":"packages/session-core/src/host/tests.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"session-core","owner":"SESSIONCORE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:session-core:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute one named test with foreign HOME and PWD values to show that Windows roots ignore them"}
+{"kind":"external-program","identity":"fixture:session-core:self","selector":"current_exe","contract":"Reexecute the same test binary for one named test with an exact filter and an isolated environment","callers":["session-core"]}
 ''']

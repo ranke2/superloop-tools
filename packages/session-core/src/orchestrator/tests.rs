@@ -269,3 +269,85 @@ fn orchestrator_explicit_state_directory_records_panic() {
     assert!(log.contains("Panic"));
     std::fs::remove_dir_all(state).expect("cleanup");
 }
+
+/// ´test:unit:home-prefix-expands-to-the-user-root´
+#[test]
+fn home_prefix_expands_to_the_user_root() {
+    let home = crate::host::user_root().expect("user root");
+    assert_eq!(
+        super::expand_home(std::path::Path::new("~/rules.md")),
+        home.join("rules.md")
+    );
+    let plain = std::path::Path::new("~other/rules.md");
+    assert_eq!(super::expand_home(plain), plain);
+}
+
+/// ´test:unit:windows-refused-session-stops-before-any-snapshot´
+#[cfg(windows)]
+#[test]
+fn windows_refused_session_stops_before_any_snapshot() {
+    let mut context = Context::from_input(
+        std::path::Path::new("/fictional/state"),
+        &SessionInput {
+            session_id: String::from("a:b"),
+            ..SessionInput::default()
+        },
+        Instant::now(),
+        |_, _| false,
+    );
+    let error = context.load_state().expect_err("refused session");
+    assert_eq!(error.name(), "name-not-representable");
+}
+
+/// ´test:unit:windows-refused-project-key-is-logged-and-fails-open´
+#[cfg(windows)]
+#[test]
+fn windows_refused_project_key_is_logged_and_fails_open() {
+    let state = std::env::temp_dir().join(format!("orchestrator-refused-{}", std::process::id()));
+    let input = SessionInput {
+        event_class: EventClass::Tracked,
+        cwd: "x".repeat(300),
+        ..SessionInput::default()
+    };
+    assert!(super::run_in(&state, &input, |_, _| false).is_none());
+    let log = std::fs::read_to_string(state.join("orchestrator.log")).expect("log");
+    assert!(log.contains("project-key-unrepresentable"));
+    let (_, project) = crate::orchestrator_toggle::flags(&state, &input.cwd);
+    assert!(project.ends_with("orchestrator-disabled-project-key-unrepresentable"));
+    std::fs::remove_dir_all(state).expect("cleanup");
+}
+
+/// A rotation that ran for a record left behind is not repeated; one that finds another
+/// rulebook, or no snapshot, in the previous place still runs.
+/// ´test:unit:windows-rotation-keeps-the-recorded-rulebook-as-previous´
+#[cfg(windows)]
+#[test]
+fn windows_rotation_keeps_the_recorded_rulebook_as_previous() {
+    let state = std::env::temp_dir().join(format!("orchestrator-rotation-{}", std::process::id()));
+    std::fs::create_dir(&state).expect("state directory");
+    let mut context =
+        Context::from_input(&state, &SessionInput::default(), Instant::now(), |_, _| {
+            false
+        });
+    context.recorded_digest = Some(digest_hex(b"recorded"));
+    let current = context.snapshot_path("current");
+    let previous = context.snapshot_path("prev");
+    for (before, expected) in [
+        (None, "later"),
+        (Some("older"), "later"),
+        (Some("recorded"), "recorded"),
+    ] {
+        std::fs::write(&current, "later").expect("current snapshot");
+        if let Some(before) = before {
+            std::fs::write(&previous, before).expect("previous snapshot");
+        }
+        assert!(context.rotate_snapshot().is_ok(), "{before:?}");
+        assert_eq!(
+            std::fs::read(&previous).expect("previous snapshot"),
+            expected.as_bytes(),
+            "{before:?}"
+        );
+        assert_eq!(current.exists(), before == Some("recorded"), "{before:?}");
+    }
+    std::fs::remove_dir_all(state).expect("cleanup");
+}

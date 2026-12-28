@@ -2,10 +2,9 @@
 
 //! Hook grammar copied at 074c78c; caller transport and decoding are excluded.
 
-use std::path::{Component, Path};
-
 use serde_json::{Map, Value};
 
+use crate::posix::{self, Component, basename};
 use crate::request::{Command, HygieneObservation, HygieneRequest};
 
 /// One deterministic classification result.
@@ -27,6 +26,34 @@ pub enum FastLane {
     },
     /// No enabled deterministic rule decides the request.
     ToModel,
+}
+
+impl FastLane {
+    /// Classify a request whose command text the caller declares to come from the shell of a
+    /// Windows host.
+    ///
+    /// The declaration is the caller's statement about the text and is never derived from the
+    /// host that judges it, so one text and one declaration have one verdict everywhere. It
+    /// replaces no rule: destructive operands and the working directory are additionally read as
+    /// Windows paths, and quoted backslashes keep the meaning Bash gives them. Without the
+    /// declaration [`super::hygiene`] judges the same text as POSIX only.
+    #[must_use]
+    pub fn classify_windows_shell(
+        request: &impl HygieneRequest,
+        observation: &HygieneObservation<'_>,
+    ) -> Self {
+        classify_from(request, observation, TextOrigin::WindowsHost)
+    }
+}
+
+/// What the caller declares about the shell that command text comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextOrigin {
+    /// No declaration: operands are POSIX strings and nothing else.
+    #[default]
+    Undeclared,
+    /// The text comes from the shell of a Windows host.
+    WindowsHost,
 }
 
 /// One disabled-until-proven harness read-only claim.
@@ -240,8 +267,16 @@ pub(super) fn classify(
     request: &impl HygieneRequest,
     observation: &HygieneObservation<'_>,
 ) -> FastLane {
+    classify_from(request, observation, TextOrigin::Undeclared)
+}
+
+fn classify_from(
+    request: &impl HygieneRequest,
+    observation: &HygieneObservation<'_>,
+    origin: TextOrigin,
+) -> FastLane {
     if let Some(shell) = shell_input(request, observation) {
-        match tokenize(shell.command) {
+        match tokenize_from(shell.command, origin) {
             ShellParse::PlainlyInvalid => return agent_error(HygieneRuleId::ParseableSyntax),
             ShellParse::Ambiguous(shape) => {
                 let nested = nested_shell_shapes(&shape);
@@ -333,6 +368,15 @@ struct Word {
     text: String,
     substitution: bool,
     unquoted: bool,
+    separators: Separators,
+}
+
+/// Whether unquoting removed a backslash that had no shell purpose, as in `..\build`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Separators {
+    #[default]
+    Kept,
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,6 +415,8 @@ struct ShellShape {
     has_subshell: bool,
     /// Command-substitution bodies lifted out of an opaque arithmetic command or expansion.
     arithmetic_substitutions: Vec<String>,
+    /// Declared origin of the text, inherited by every command string nested in it.
+    origin: TextOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,7 +435,11 @@ enum ShellParse {
 }
 
 fn tokenize(input: &str) -> ShellParse {
-    tokenize_comments(input, CommentMode::Shell)
+    tokenize_from(input, TextOrigin::Undeclared)
+}
+
+fn tokenize_from(input: &str, origin: TextOrigin) -> ShellParse {
+    tokenize_comments(input, CommentMode::Shell, origin)
 }
 
 enum CommentMode {
@@ -397,7 +447,7 @@ enum CommentMode {
     Literal,
 }
 
-fn tokenize_comments(input: &str, comments: CommentMode) -> ShellParse {
+fn tokenize_comments(input: &str, comments: CommentMode, origin: TextOrigin) -> ShellParse {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return ShellParse::PlainlyInvalid;
@@ -407,30 +457,31 @@ fn tokenize_comments(input: &str, comments: CommentMode) -> ShellParse {
         .map(str::trim_end)
         .filter(|command| !command.ends_with(';'))
         .unwrap_or(trimmed);
-    let mut parse = tokenize_normalized(normalized, comments);
+    let mut parse = tokenize_normalized(normalized, comments, origin);
     if let ShellParse::Parsed(shape) | ShellParse::Ambiguous(shape) = &mut parse {
         shape
             .arithmetic_substitutions
-            .extend(arithmetic_expansion_substitutions(normalized));
+            .extend(arithmetic_expansion_substitutions(normalized, origin));
+        shape.origin = origin;
     }
     parse
 }
 
-fn tokenize_normalized(normalized: &str, comments: CommentMode) -> ShellParse {
-    match heredoc_shape(normalized) {
+fn tokenize_normalized(normalized: &str, comments: CommentMode, origin: TextOrigin) -> ShellParse {
+    match heredoc_shape(normalized, origin) {
         HeredocShape::Malformed => return ShellParse::PlainlyInvalid,
-        HeredocShape::Present(offset) => return ambiguous_prefix(normalized, offset),
+        HeredocShape::Present(offset) => return ambiguous_prefix(normalized, offset, origin),
         HeredocShape::Absent => {}
     }
-    if let Some(offset) = unquoted_process_substitution(normalized) {
-        return ambiguous_prefix(normalized, offset);
+    if let Some(offset) = unquoted_process_substitution(normalized, origin) {
+        return ambiguous_prefix(normalized, offset, origin);
     }
-    if let Some(offset) = unquoted_arithmetic_command(normalized) {
-        return ambiguous_arithmetic(normalized, offset);
+    if let Some(offset) = unquoted_arithmetic_command(normalized, origin) {
+        return ambiguous_arithmetic(normalized, offset, origin);
     }
 
     let cs: Vec<_> = normalized.chars().collect();
-    let tokens = match scan_tokens_comments(&cs, comments) {
+    let tokens = match scan_tokens_comments(&cs, comments, origin) {
         Ok(tokens) => tokens,
         Err(parse) => return parse,
     };
@@ -451,8 +502,10 @@ struct Tokenizer<'a> {
     word_started: bool,
     substitution: bool,
     unquoted: bool,
+    separators: Separators,
     index: usize,
     comments: CommentMode,
+    origin: TextOrigin,
 }
 
 impl Tokenizer<'_> {
@@ -491,6 +544,7 @@ impl Tokenizer<'_> {
                     &mut self.index,
                     &mut self.word,
                     &mut self.substitution,
+                    self.origin,
                 )
                 .is_err()
                 {
@@ -506,12 +560,17 @@ impl Tokenizer<'_> {
                 };
                 if escaped != '\n' {
                     self.word.push(escaped);
+                    if !escape_has_shell_purpose(escaped) {
+                        self.separators = Separators::Lost;
+                    }
                 }
                 self.index += 1;
             }
             '$' if self.cs.get(self.index + 1) == Some(&'(') => {
                 self.mark_substitution();
-                if consume_substitution(self.cs, &mut self.index, &mut self.word).is_err() {
+                if consume_substitution(self.cs, &mut self.index, &mut self.word, self.origin)
+                    .is_err()
+                {
                     return Err(ShellParse::PlainlyInvalid);
                 }
             }
@@ -576,6 +635,7 @@ impl Tokenizer<'_> {
             &mut self.word_started,
             &mut self.substitution,
             &mut self.unquoted,
+            &mut self.separators,
         );
     }
 
@@ -605,6 +665,7 @@ impl Tokenizer<'_> {
         self.word_started = false;
         self.substitution = false;
         self.unquoted = false;
+        self.separators = Separators::Kept;
     }
 
     fn consume_angle_placeholder(&mut self) -> bool {
@@ -640,11 +701,15 @@ impl Tokenizer<'_> {
     }
 }
 
-fn scan_tokens(cs: &[char]) -> Result<Vec<Token>, ShellParse> {
-    scan_tokens_comments(cs, CommentMode::Shell)
+fn scan_tokens(cs: &[char], origin: TextOrigin) -> Result<Vec<Token>, ShellParse> {
+    scan_tokens_comments(cs, CommentMode::Shell, origin)
 }
 
-fn scan_tokens_comments(cs: &[char], comments: CommentMode) -> Result<Vec<Token>, ShellParse> {
+fn scan_tokens_comments(
+    cs: &[char],
+    comments: CommentMode,
+    origin: TextOrigin,
+) -> Result<Vec<Token>, ShellParse> {
     let mut tokenizer = Tokenizer {
         cs,
         tokens: Vec::new(),
@@ -652,8 +717,10 @@ fn scan_tokens_comments(cs: &[char], comments: CommentMode) -> Result<Vec<Token>
         word_started: false,
         substitution: false,
         unquoted: false,
+        separators: Separators::Kept,
         index: 0,
         comments,
+        origin,
     };
     while tokenizer.index < cs.len() {
         tokenizer.scan_one()?;
@@ -668,12 +735,14 @@ fn push_word(
     started: &mut bool,
     substitution: &mut bool,
     unquoted: &mut bool,
+    separators: &mut Separators,
 ) {
     if *started {
         tokens.push(Token::Word(Word {
             text: std::mem::take(word),
             substitution: *substitution,
             unquoted: *unquoted,
+            separators: std::mem::take(separators),
         }));
         *started = false;
         *substitution = false;
@@ -688,11 +757,30 @@ fn push_sequence(tokens: &mut Vec<Token>) {
     }
 }
 
+/// Whether an unquoted backslash before this character separates, quotes or expands nothing.
+fn escape_has_shell_purpose(escaped: char) -> bool {
+    escaped.is_whitespace() || "\\'\"`$|&;()<>*?[]{}!#~=,^".contains(escaped)
+}
+
+/// Whether single-quoted text ends at the next quote even after a backslash, as in Bash.
+///
+/// A scan for the start or the end of a construct otherwise reads `'C:\'` as an open quote and
+/// loses the text behind it.
+fn literal_in_single_quotes(quote: Option<char>, origin: TextOrigin) -> bool {
+    origin == TextOrigin::WindowsHost && quote == Some('\'')
+}
+
+/// Append double-quoted text up to its closing quote.
+///
+/// In Bash a backslash there escapes only `$`, a backtick, `"`, `\` and a newline, which it
+/// removes; before any other character it stays in the word. Declared Windows text is read that
+/// way. Undeclared text loses every such backslash.
 fn consume_double_quote(
     cs: &[char],
     index: &mut usize,
     word: &mut String,
     substitution: &mut bool,
+    origin: TextOrigin,
 ) -> Result<(), ()> {
     while let Some(current) = cs.get(*index).copied() {
         match current {
@@ -705,12 +793,16 @@ fn consume_double_quote(
                 let Some(escaped) = cs.get(*index).copied() else {
                     return Err(());
                 };
-                word.push(escaped);
+                match (origin, escaped) {
+                    (TextOrigin::WindowsHost, '\n') => {}
+                    (TextOrigin::Undeclared, _) | (_, '$' | '`' | '"' | '\\') => word.push(escaped),
+                    (TextOrigin::WindowsHost, _) => word.extend(['\\', escaped]),
+                }
                 *index += 1;
             }
             '$' if cs.get(*index + 1) == Some(&'(') => {
                 *substitution = true;
-                consume_substitution(cs, index, word)?;
+                consume_substitution(cs, index, word, origin)?;
             }
             '$' if cs.get(*index + 1) == Some(&'{') => {
                 *substitution = true;
@@ -733,13 +825,18 @@ fn consume_double_quote(
     Err(())
 }
 
-fn consume_substitution(cs: &[char], index: &mut usize, word: &mut String) -> Result<(), ()> {
+fn consume_substitution(
+    cs: &[char],
+    index: &mut usize,
+    word: &mut String,
+    origin: TextOrigin,
+) -> Result<(), ()> {
     let mut depth = 0_u32;
     let mut quote = None;
     while let Some(current) = cs.get(*index).copied() {
         word.push(current);
         *index += 1;
-        if current == '\\' {
+        if current == '\\' && !literal_in_single_quotes(quote, origin) {
             if let Some(escaped) = cs.get(*index).copied() {
                 word.push(escaped);
                 *index += 1;
@@ -1026,6 +1123,7 @@ fn finish_shape(
         connectors,
         has_subshell,
         arithmetic_substitutions: Vec::new(),
+        origin: TextOrigin::Undeclared,
     };
     if ambiguous_structure || shape.commands.iter().any(unmodelled_command_head) {
         ShellParse::Ambiguous(shape)
@@ -1111,8 +1209,8 @@ enum HeredocShape {
     Malformed,
 }
 
-fn heredoc_shape(command: &str) -> HeredocShape {
-    let Some(marker) = unquoted_heredoc_marker(command) else {
+fn heredoc_shape(command: &str, origin: TextOrigin) -> HeredocShape {
+    let Some(marker) = unquoted_heredoc_marker(command, origin) else {
         return HeredocShape::Absent;
     };
     if command.as_bytes().get(marker.saturating_add(2)) == Some(&b'<') {
@@ -1190,20 +1288,20 @@ fn unquoted_arithmetic_expansion(command: &str) -> Option<usize> {
 /// An arithmetic expansion is opaque to the tokenizer exactly as an arithmetic command is, so a
 /// `$(…)` written inside one would otherwise be invisible to the hygiene set. Only the arithmetic
 /// is entered: an ordinary `$(…)` elsewhere in the command is left alone.
-fn arithmetic_expansion_substitutions(command: &str) -> Vec<String> {
+fn arithmetic_expansion_substitutions(command: &str, origin: TextOrigin) -> Vec<String> {
     let mut commands = Vec::new();
     let mut remainder = command;
     while let Some(offset) = unquoted_arithmetic_expansion(remainder) {
         let Some(body_start) = remainder.get(offset.saturating_add(3)..) else {
             break;
         };
-        let Some(end) = arithmetic_command_end(body_start) else {
+        let Some(end) = arithmetic_command_end(body_start, origin) else {
             break;
         };
         let Some(body) = body_start.get(..end) else {
             break;
         };
-        collect_arithmetic_substitutions(body, &mut commands);
+        collect_arithmetic_substitutions(body, &mut commands, origin);
         let Some(rest) = body_start.get(end.saturating_add(2)..) else {
             break;
         };
@@ -1212,7 +1310,7 @@ fn arithmetic_expansion_substitutions(command: &str) -> Vec<String> {
     commands
 }
 
-fn unquoted_process_substitution(command: &str) -> Option<usize> {
+fn unquoted_process_substitution(command: &str, origin: TextOrigin) -> Option<usize> {
     let mut characters = command.char_indices().peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -1221,7 +1319,7 @@ fn unquoted_process_substitution(command: &str) -> Option<usize> {
             escaped = false;
             continue;
         }
-        if current == '\\' {
+        if current == '\\' && !literal_in_single_quotes(quote, origin) {
             escaped = true;
             continue;
         }
@@ -1244,7 +1342,7 @@ fn unquoted_process_substitution(command: &str) -> Option<usize> {
     None
 }
 
-fn unquoted_arithmetic_command(command: &str) -> Option<usize> {
+fn unquoted_arithmetic_command(command: &str, origin: TextOrigin) -> Option<usize> {
     let mut characters = command.char_indices().peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -1255,7 +1353,7 @@ fn unquoted_arithmetic_command(command: &str) -> Option<usize> {
             previous = Some(current);
             continue;
         }
-        if current == '\\' {
+        if current == '\\' && !literal_in_single_quotes(quote, origin) {
             escaped = true;
             previous = Some(current);
             continue;
@@ -1282,13 +1380,13 @@ fn unquoted_arithmetic_command(command: &str) -> Option<usize> {
     None
 }
 
-fn ambiguous_arithmetic(command: &str, first_offset: usize) -> ShellParse {
+fn ambiguous_arithmetic(command: &str, first_offset: usize, origin: TextOrigin) -> ShellParse {
     let mut substitutions = Vec::new();
-    let Some(masked) = mask_arithmetic_commands(command, &mut substitutions) else {
-        return ambiguous_prefix(command, first_offset);
+    let Some(masked) = mask_arithmetic_commands(command, &mut substitutions, origin) else {
+        return ambiguous_prefix(command, first_offset, origin);
     };
     let cs: Vec<_> = masked.chars().collect();
-    let mut shape = match scan_tokens(&cs) {
+    let mut shape = match scan_tokens(&cs, origin) {
         Ok(tokens) => match build_shape(tokens) {
             ShellParse::Parsed(shape) | ShellParse::Ambiguous(shape) => shape,
             ShellParse::PlainlyInvalid => return ShellParse::PlainlyInvalid,
@@ -1300,15 +1398,19 @@ fn ambiguous_arithmetic(command: &str, first_offset: usize) -> ShellParse {
     ShellParse::Ambiguous(shape)
 }
 
-fn mask_arithmetic_commands(command: &str, substitutions: &mut Vec<String>) -> Option<String> {
+fn mask_arithmetic_commands(
+    command: &str,
+    substitutions: &mut Vec<String>,
+    origin: TextOrigin,
+) -> Option<String> {
     let mut masked = String::with_capacity(command.len());
     let mut remainder = command;
-    while let Some(offset) = unquoted_arithmetic_command(remainder) {
+    while let Some(offset) = unquoted_arithmetic_command(remainder, origin) {
         masked.push_str(remainder.get(..offset)?);
         masked.push_str("__permission_triage_arithmetic__");
         let body = remainder.get(offset.saturating_add(2)..)?;
-        let end = arithmetic_command_end(body)?;
-        collect_arithmetic_substitutions(body.get(..end)?, substitutions);
+        let end = arithmetic_command_end(body, origin)?;
+        collect_arithmetic_substitutions(body.get(..end)?, substitutions, origin);
         remainder = body.get(end.saturating_add(2)..)?;
     }
     masked.push_str(remainder);
@@ -1332,7 +1434,7 @@ enum QuotingLevel {
 /// hygiene set must still see. Nesting is followed to any depth through a work list rather than
 /// recursion; the scanned-byte budget only bounds pathological input and leaves the arithmetic
 /// masked exactly as before, so exhausting it can never turn a denial into an allow.
-fn collect_arithmetic_substitutions(body: &str, commands: &mut Vec<String>) {
+fn collect_arithmetic_substitutions(body: &str, commands: &mut Vec<String>, origin: TextOrigin) {
     const MAX_SCANNED_BYTES: usize = 1 << 20;
     let mut pending = vec![(body.to_owned(), QuotingLevel::Arithmetic)];
     let mut scanned = 0_usize;
@@ -1341,7 +1443,7 @@ fn collect_arithmetic_substitutions(body: &str, commands: &mut Vec<String>) {
         if scanned > MAX_SCANNED_BYTES {
             return;
         }
-        scan_substitution_bodies(&current, level, commands, &mut pending);
+        scan_substitution_bodies(&current, level, commands, &mut pending, origin);
     }
 }
 
@@ -1350,6 +1452,7 @@ fn scan_substitution_bodies(
     level: QuotingLevel,
     commands: &mut Vec<String>,
     pending: &mut Vec<(String, QuotingLevel)>,
+    origin: TextOrigin,
 ) {
     let single_quotes = level == QuotingLevel::Shell;
     let mut index = 0_usize;
@@ -1403,7 +1506,7 @@ fn scan_substitution_bodies(
             continue;
         };
         if let Some(inner) = after.strip_prefix('(') {
-            let Some(end) = arithmetic_command_end(inner) else {
+            let Some(end) = arithmetic_command_end(inner, origin) else {
                 return;
             };
             let Some(body) = inner.get(..end) else {
@@ -1484,7 +1587,7 @@ fn backtick_body_end(body: &str) -> Option<usize> {
 /// this function ignore single quotes to match that scanner loses the closing `))` for a body
 /// holding a quoted parenthesis, and a lost terminator discards everything after the arithmetic
 /// unexamined.
-fn arithmetic_command_end(body: &str) -> Option<usize> {
+fn arithmetic_command_end(body: &str, origin: TextOrigin) -> Option<usize> {
     let mut characters = body.char_indices().peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -1494,7 +1597,7 @@ fn arithmetic_command_end(body: &str) -> Option<usize> {
             escaped = false;
             continue;
         }
-        if current == '\\' {
+        if current == '\\' && !literal_in_single_quotes(quote, origin) {
             escaped = true;
             continue;
         }
@@ -1522,7 +1625,7 @@ fn arithmetic_command_end(body: &str) -> Option<usize> {
     None
 }
 
-fn ambiguous_prefix(command: &str, offset: usize) -> ShellParse {
+fn ambiguous_prefix(command: &str, offset: usize, origin: TextOrigin) -> ShellParse {
     let Some(prefix) = command.get(..offset).map(str::trim_end) else {
         return ShellParse::Ambiguous(ShellShape::default());
     };
@@ -1530,7 +1633,7 @@ fn ambiguous_prefix(command: &str, offset: usize) -> ShellParse {
         return ShellParse::Ambiguous(ShellShape::default());
     }
     let cs: Vec<_> = prefix.chars().collect();
-    let shape = match scan_tokens(&cs) {
+    let shape = match scan_tokens(&cs, origin) {
         Ok(tokens) => match build_shape(tokens) {
             ShellParse::Parsed(shape) | ShellParse::Ambiguous(shape) => shape,
             ShellParse::PlainlyInvalid => ShellShape::default(),
@@ -1541,7 +1644,7 @@ fn ambiguous_prefix(command: &str, offset: usize) -> ShellParse {
     ShellParse::Ambiguous(shape)
 }
 
-fn unquoted_heredoc_marker(command: &str) -> Option<usize> {
+fn unquoted_heredoc_marker(command: &str, origin: TextOrigin) -> Option<usize> {
     let mut characters = command.char_indices().peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -1550,7 +1653,7 @@ fn unquoted_heredoc_marker(command: &str) -> Option<usize> {
             escaped = false;
             continue;
         }
-        if current == '\\' {
+        if current == '\\' && !literal_in_single_quotes(quote, origin) {
             escaped = true;
             continue;
         }
@@ -1738,7 +1841,7 @@ fn timing_defect_at_depth(shape: &ShellShape, inherited_timing: bool, depth: usi
         let Some(payload) = nested_shell_payload(command) else {
             return false;
         };
-        let ShellParse::Parsed(nested) = tokenize(&payload) else {
+        let ShellParse::Parsed(nested) = tokenize_from(&payload, shape.origin) else {
             return false;
         };
         let wrapper_timing = program_index(command)
@@ -1785,7 +1888,7 @@ fn operational_objectives(shape: &ShellShape, depth: usize) -> usize {
                 return own;
             }
             let nested = nested_shell_payload(command)
-                .and_then(|payload| match tokenize(&payload) {
+                .and_then(|payload| match tokenize_from(&payload, shape.origin) {
                     ShellParse::Parsed(nested) => Some(operational_objectives(&nested, depth + 1)),
                     ShellParse::PlainlyInvalid | ShellParse::Ambiguous(_) => None,
                 })
@@ -1857,7 +1960,10 @@ fn destructive_operand_defect(shape: &ShellShape, nested: &[ShellShape], cwd: &s
         .flat_map(|candidate| &candidate.commands)
         .any(|command| {
             destructive_operands(command).is_some_and(|operands| {
-                operands.is_empty() || operands.iter().any(|word| unbounded_operand(word, cwd))
+                operands.is_empty()
+                    || operands
+                        .iter()
+                        .any(|word| unbounded_operand(word, cwd, shape.origin))
             })
         })
 }
@@ -1952,7 +2058,7 @@ fn recovered_command_head(command: &SimpleCommand) -> Option<usize> {
     }
 }
 
-fn unbounded_operand(word: &Word, cwd: &str) -> bool {
+fn unbounded_operand(word: &Word, cwd: &str, origin: TextOrigin) -> bool {
     let value = word.text.as_str();
     value.is_empty()
         || word.substitution
@@ -1963,19 +2069,14 @@ fn unbounded_operand(word: &Word, cwd: &str) -> bool {
         || value == "."
         || value == ".."
         || value == "/"
-        || Path::new(value)
-            .components()
-            .any(|part| part.as_os_str() == "..")
+        || posix::components(value).any(|part| part == Component::Parent)
         || broad_root(value, cwd)
+        || (origin == TextOrigin::WindowsHost
+            && (word.separators == Separators::Lost || broad_windows_target(value, cwd)))
 }
 
 fn broad_root(value: &str, cwd: &str) -> bool {
-    let absolute_is_broad = Path::new(value).is_absolute()
-        && Path::new(value)
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .count()
-            <= 2;
+    let absolute_is_broad = posix::is_absolute(value) && posix::depth(value) <= 2;
     let home_relative_is_broad = ["~", "$HOME", "${HOME}"].iter().any(|root| {
         value == *root
             || value.strip_prefix(&format!("{root}/")).is_some_and(|tail| {
@@ -1987,6 +2088,124 @@ fn broad_root(value: &str, cwd: &str) -> bool {
     });
     let project_root = value.trim_end_matches('/') == cwd.trim_end_matches('/');
     absolute_is_broad || home_relative_is_broad || project_root
+}
+
+/// Where a Windows path text starts, before its names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsAnchor {
+    /// The root of a lettered drive, in any mounted spelling.
+    Drive(char),
+    /// A drive letter without a separator behind it. This is a path relative to a directory the
+    /// text does not name, and also what an unquoted `C:\Windows` becomes in Bash.
+    DriveRelative,
+    /// Two leading separators: a server, a share or a device.
+    Network,
+    /// One leading separator: the root of an unnamed drive or of the shell's own tree.
+    Root,
+    Relative,
+}
+
+/// One normal form for Windows path text: either separator, any case, any drive spelling.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowsPath {
+    anchor: WindowsAnchor,
+    /// Lowercase names without the trailing dots and spaces that Windows drops.
+    names: Vec<String>,
+    /// A component made only of dots and spaces, other than one dot, moves outside the names.
+    traverses: bool,
+}
+
+impl WindowsPath {
+    fn read(text: &str) -> Self {
+        let text = text.replace('\\', "/").to_lowercase();
+        let lettered =
+            split_drive(&text).and_then(|(drive, rest)| Some((drive, rest.strip_prefix(':')?)));
+        let (mut anchor, rest) = if let Some((drive, rest)) = lettered {
+            if rest.is_empty() || rest.starts_with('/') {
+                (WindowsAnchor::Drive(drive), rest)
+            } else {
+                (WindowsAnchor::DriveRelative, rest)
+            }
+        } else if text.starts_with("//") {
+            (WindowsAnchor::Network, text.as_str())
+        } else if text.starts_with('/') {
+            (WindowsAnchor::Root, text.as_str())
+        } else {
+            (WindowsAnchor::Relative, text.as_str())
+        };
+        let mut names = Vec::new();
+        let mut traverses = false;
+        for component in rest.split('/').filter(|part| !matches!(*part, "" | ".")) {
+            let name = component.trim_end_matches(['.', ' ']);
+            if name.is_empty() {
+                traverses = true;
+            } else {
+                names.push(name.to_owned());
+            }
+        }
+        // Read from the names, so that a repeated separator or a dot component hides no drive.
+        if anchor == WindowsAnchor::Root
+            && let Some((drive, prefix)) = mounted_drive(&names)
+        {
+            anchor = WindowsAnchor::Drive(drive);
+            names.drain(..prefix);
+        }
+        Self {
+            anchor,
+            names,
+            traverses,
+        }
+    }
+}
+
+/// The drive that the leading names of a rooted path mount, and how many names spell it.
+fn mounted_drive(names: &[String]) -> Option<(char, usize)> {
+    let name = |index: usize| names.get(index).map(String::as_str);
+    let mount = match (name(0), name(1)) {
+        (Some("proc"), Some("cygdrive")) => 2,
+        (Some("cygdrive" | "mnt"), _) => 1,
+        _ => 0,
+    };
+    let (drive, rest) = split_drive(name(mount)?)?;
+    rest.is_empty().then_some((drive, mount.saturating_add(1)))
+}
+
+fn split_drive(text: &str) -> Option<(char, &str)> {
+    let drive = text.chars().next().filter(char::is_ascii_alphabetic)?;
+    Some((drive, text.get(1..)?))
+}
+
+/// Whether declared Windows text names a drive root, one of the two levels below it, a network
+/// path, a profile, the working directory or a target the text leaves open.
+fn broad_windows_target(value: &str, cwd: &str) -> bool {
+    let target = WindowsPath::read(value);
+    let project = WindowsPath::read(cwd);
+    let broad = match target.anchor {
+        WindowsAnchor::DriveRelative | WindowsAnchor::Network => true,
+        WindowsAnchor::Drive(_) | WindowsAnchor::Root => target.names.len() <= 2,
+        WindowsAnchor::Relative => {
+            target.names.is_empty()
+                || (target.names.len() <= 2 && target.names.first().is_some_and(|name| name == "~"))
+        }
+    };
+    let project_root = target.names == project.names
+        && (target.anchor == project.anchor || target.anchor == WindowsAnchor::Root);
+    // A leading backslash names no drive, and Bash leaves one of the two that open a network path.
+    broad || value.starts_with('\\') || target.traverses || project_root || percent_variable(value)
+}
+
+/// Whether the text holds a `%NAME%` reference, such as `%USERPROFILE%`.
+fn percent_variable(value: &str) -> bool {
+    let mut parts = value.split('%').skip(1).peekable();
+    while let Some(name) = parts.next() {
+        if parts.peek().is_some()
+            && name.starts_with(|first: char| first == '_' || first.is_ascii_alphabetic())
+            && !name.contains(['/', '\\'])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn remote_privilege_defect(shape: &ShellShape) -> bool {
@@ -2009,7 +2228,7 @@ fn remote_privilege_defect(shape: &ShellShape) -> bool {
             .map(|word| word.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let ShellParse::Parsed(payload_shape) = tokenize(&payload_text) else {
+        let ShellParse::Parsed(payload_shape) = tokenize_from(&payload_text, shape.origin) else {
             return false;
         };
         let privileged_commands: Vec<_> = payload_shape
@@ -2110,7 +2329,7 @@ fn collect_nested_shells(shape: &ShellShape, depth: usize, nested: &mut NestedSh
         if payload.is_empty() {
             continue;
         }
-        match tokenize(&payload) {
+        match tokenize_from(&payload, shape.origin) {
             ShellParse::Parsed(parsed) => {
                 collect_nested_shells(&parsed, depth + 1, nested);
                 nested.parsed.push(parsed);
@@ -3153,10 +3372,6 @@ fn assignment_word(word: &str) -> bool {
     })
 }
 
-fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
 fn has_option_value(command: &SimpleCommand, options: &[&str]) -> bool {
     command.words.iter().enumerate().any(|(index, word)| {
         (options.contains(&word.text.as_str())
@@ -3251,9 +3466,7 @@ fn escapes_project(value: &str) -> bool {
         || value.starts_with('~')
         || value.contains('$')
         || value.contains("$(")
-        || Path::new(value)
-            .components()
-            .any(|part| part.as_os_str() == "..")
+        || posix::components(value).any(|part| part == Component::Parent)
 }
 
 fn sensitive_value(value: &str) -> bool {
@@ -3581,7 +3794,7 @@ fn scope_literal_words(
     } else {
         CommentMode::Shell
     };
-    let shape = match tokenize_comments(text, comments) {
+    let shape = match tokenize_comments(text, comments, TextOrigin::Undeclared) {
         ShellParse::Parsed(shape)
             if !shape.has_subshell && shape.arithmetic_substitutions.is_empty() =>
         {

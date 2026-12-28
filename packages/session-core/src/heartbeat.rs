@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +10,8 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef as _;
 use serde_json::{Value, json};
 
+use crate::heartbeat_toggle::flag_path;
+use crate::host::{HostRefusal, proves_absence, replace_file, state_component, user_root};
 use crate::project_root::project_root;
 
 const MIN_DELAY_SECONDS: f64 = 60.0;
@@ -476,6 +477,7 @@ pub enum FailureClass {
     TranscriptStructure,
     Panic,
     LettersListingFailed,
+    Host(HostRefusal),
 }
 
 impl FailureClass {
@@ -491,6 +493,7 @@ impl FailureClass {
             Self::TranscriptStructure => "TranscriptStructure",
             Self::Panic => "Panic",
             Self::LettersListingFailed => "LettersListingFailed",
+            Self::Host(refusal) => refusal.word(),
         }
     }
 }
@@ -698,9 +701,9 @@ impl<'a> Context<'a> {
         match state {
             State::Letters => {
                 if self.timing.system
-                    && let Some(home) = env::var_os("HOME")
+                    && let Ok(home) = user_root()
                 {
-                    let listing = self.observations.letters(&self.cwd, Path::new(&home));
+                    let listing = self.observations.letters(&self.cwd, &home);
                     self.letters = listing;
                 }
                 Ok(())
@@ -724,15 +727,12 @@ impl<'a> Context<'a> {
     }
 
     fn prepare_toggle(&mut self) -> Result<(), FailureClass> {
-        let boundary = env::var_os("HOME").map(PathBuf::from);
+        let boundary = user_root().ok();
         let root = project_root(Path::new(&self.cwd), boundary.as_deref());
-        let flag = self.state_dir.join(format!(
-            "heartbeat{}",
-            root.to_string_lossy().replace('/', "-")
-        ));
-        self.flag = match fs::metadata(flag) {
+        let flag = flag_path(self.state_dir, &root).map_err(FailureClass::Host)?;
+        self.flag = match fs::metadata(&flag) {
             Ok(_) => FlagState::Present,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => FlagState::Absent,
+            Err(error) if proves_absence(&flag, &error) => FlagState::Absent,
             Err(_) => return Err(FailureClass::StateRead),
         };
         Ok(())
@@ -847,18 +847,14 @@ impl<'a> Context<'a> {
                     fs::create_dir_all(self.state_dir).map_err(|_| FailureClass::StateWrite)?;
                 }
                 atomic_write(
-                    &self
-                        .state_dir
-                        .join(format!("guard-count-{}", self.session_key())),
+                    &session_file(self.state_dir, "guard-count", self.session_key())?,
                     format!("{} {}", self.marker, self.count + 1).as_bytes(),
                 )?;
                 self.count_write = CountWrite::Recorded;
                 Ok(())
             }
             Effect::RecordWarning => atomic_write(
-                &self
-                    .state_dir
-                    .join(format!("guard-warn-{}", self.session_key())),
+                &session_file(self.state_dir, "guard-warn", self.session_key())?,
                 self.marker.as_bytes(),
             ),
             Effect::RecordPromptMarker => {
@@ -867,7 +863,7 @@ impl<'a> Context<'a> {
                 };
                 let timestamp = format_timestamp(self.timing.now).ok_or(FailureClass::Clock)?;
                 atomic_write(
-                    &self.state_dir.join(prompt_marker_file(session)),
+                    &session_file(self.state_dir, PROMPT_MARKER_FILE, session)?,
                     timestamp.as_bytes(),
                 )
             }
@@ -1111,14 +1107,18 @@ fn turn_marker(entries: &[Entry], index: Option<usize>) -> String {
     )
 }
 
-/// State file name of the arm prompt marker for one session.
-#[must_use]
-pub fn prompt_marker_file(session: &str) -> String {
-    format!("{PROMPT_MARKER_FILE}-{session}")
+/// State file of one role for one session.
+pub(crate) fn session_file(
+    state_dir: &Path,
+    role: &str,
+    session: &str,
+) -> Result<PathBuf, FailureClass> {
+    let session = state_component(session).map_err(FailureClass::Host)?;
+    Ok(state_dir.join(format!("{role}-{session}")))
 }
 
 fn read_count(state_dir: &Path, session: &str, marker: &str) -> Result<i64, FailureClass> {
-    let source = match fs::read_to_string(state_dir.join(format!("guard-count-{session}"))) {
+    let source = match fs::read_to_string(session_file(state_dir, "guard-count", session)?) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(FailureClass::StateRead),
@@ -1141,7 +1141,7 @@ fn read_count(state_dir: &Path, session: &str, marker: &str) -> Result<i64, Fail
 }
 
 fn read_warning(state_dir: &Path, session: &str, marker: &str) -> Result<bool, FailureClass> {
-    match fs::read_to_string(state_dir.join(format!("guard-warn-{session}"))) {
+    match fs::read_to_string(session_file(state_dir, "guard-warn", session)?) {
         Ok(source) => Ok(source.trim() == marker),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(FailureClass::StateRead),
@@ -1161,10 +1161,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FailureClass> {
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     fs::write(&temp, bytes).map_err(|_| FailureClass::StateWrite)?;
-    fs::rename(&temp, path).map_err(|_| FailureClass::StateWrite)
+    replace_file(&temp, path).map_err(|_| FailureClass::StateWrite)
 }
 
-fn append_log(state_dir: &Path, failure: FailureClass, session: Option<&str>) {
+pub(crate) fn append_log(state_dir: &Path, failure: FailureClass, session: Option<&str>) {
     if fs::create_dir_all(state_dir).is_err() {
         return;
     }
@@ -1334,10 +1334,93 @@ const fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod marker_tests {
     use super::{
-        Entry, Timer, heartbeat_armed_window, read_count, read_warning, turn_marker,
-        unprompted_arm_in_turn,
+        Entry, FailureClass, Observations, State, StopFields, StopInput, Timer, Timing,
+        heartbeat_armed_window, read_count, read_warning, run, turn_marker, unprompted_arm_in_turn,
     };
+    use crate::letters::Listing;
     use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// One real user turn without a timer, which makes the guard prompt.
+    struct OneTurn;
+
+    impl Observations for OneTurn {
+        fn load(&self, _path: &Path, _now: f64) -> Result<Vec<Entry>, FailureClass> {
+            Ok(vec![user(Some(0))])
+        }
+
+        fn letters(&self, _cwd: &str, _home: &Path) -> Listing {
+            Listing::Empty
+        }
+    }
+
+    /// Run one Stop with the project flag set and return the store.
+    fn guarded_stop(name: &str, session: &str, prepare: impl FnOnce(&Path)) -> (PathBuf, State) {
+        let store = std::env::temp_dir().join(format!("heartbeat-{name}-{}", std::process::id()));
+        fs::create_dir_all(&store).expect("store");
+        let home = crate::host::user_root().ok();
+        let root = crate::project_root::project_root(&store, home.as_deref());
+        let flag = crate::heartbeat_toggle::flag_path(&store, &root).expect("flag path");
+        fs::write(flag, b"").expect("flag");
+        prepare(&store);
+        let input = StopInput {
+            cwd: Some(store.to_str().expect("Unicode store").to_owned()),
+            fields: Ok(StopFields {
+                transcript_path: PathBuf::from("transcript"),
+                session: Some(session.to_owned()),
+                retry: false,
+            }),
+        };
+        let stamp = "2026-01-01T00:00:00Z";
+        let timing = Timing::fixed(stamp, stamp);
+        let result = run(&input, &store, timing, &OneTurn, Listing::Empty);
+        (store, result.state)
+    }
+
+    /// ´test:unit:failed-replacement-of-a-state-file-is-logged´
+    #[test]
+    fn failed_replacement_of_a_state_file_is_logged() {
+        let (store, state) = guarded_stop("clean-replacement", "session", |_| {});
+        assert_eq!(state, State::BlockPrompt);
+        assert!(!store.join("orchestrator.log").exists());
+        fs::remove_dir_all(store).expect("cleanup");
+
+        let (store, state) = guarded_stop("failed-replacement", "session", |store| {
+            fs::create_dir(store.join("guard-prompt-session")).expect("occupant");
+        });
+        assert_eq!(state, State::AllowSilent);
+        let log = fs::read_to_string(store.join("orchestrator.log")).expect("log");
+        assert!(log.contains("StateWrite"));
+        fs::remove_dir_all(store).expect("cleanup");
+    }
+
+    /// ´test:unit:windows-refused-session-is-logged-without-a-state-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_refused_session_is_logged_without_a_state_file() {
+        let (store, state) = guarded_stop("refused-session", "a:b", |_| {});
+        assert_eq!(state, State::AllowSilent);
+        assert!(!store.join("guard-count-a").exists());
+        let refusals = || {
+            fs::read_to_string(store.join("orchestrator.log"))
+                .expect("log")
+                .matches("name-not-representable")
+                .count()
+        };
+        assert_eq!(refusals(), 1);
+        let home = crate::host::user_root().ok();
+        assert_eq!(
+            crate::pre_tool::schedule_wakeup(
+                &store,
+                "a:b",
+                store.to_str().expect("Unicode store"),
+                home.as_deref()
+            ),
+            crate::pre_tool::ScheduleDecision::Allow
+        );
+        assert_eq!(refusals(), 2);
+        fs::remove_dir_all(store).expect("cleanup");
+    }
 
     fn user(offset: Option<u64>) -> Entry {
         Entry {

@@ -2,10 +2,13 @@ use crate::{Harness, ToggleError};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::host::{
+    HostRefusal, modified_seconds, project_key, remove_file, user_root, working_root,
+};
 use crate::orchestrator::{MAX_RULEBOOK_BYTES, configured_path, folded_cwd};
+use crate::project_root::project_root;
 use crate::sha256::digest_hex;
 
 #[derive(Clone, Copy)]
@@ -18,40 +21,59 @@ pub enum ToggleCommand {
 /// Run the selected toggle operation.
 ///
 /// # Errors
-/// Returns a redacted error when configuration, state access or formatting fails.
+/// Returns a redacted error when configuration, state access or formatting
+/// fails, and the named refusal when a project without a key is switched. The
+/// global switch needs no project key.
 pub fn execute(
     command: ToggleCommand,
     global: bool,
     harness: Harness,
     state_dir: &Path,
 ) -> Result<Vec<u8>, ToggleError> {
+    let cwd = working_root()
+        .ok()
+        .filter(|value| !value.as_os_str().is_empty())
+        .map_or_else(
+            || env::current_dir().map(|path| PathBuf::from(path.to_string_lossy().into_owned())),
+            Ok,
+        )
+        .map_err(|_| ToggleError::State)?;
+    execute_at(command, global, harness, state_dir, &cwd)
+}
+
+/// Run the selected toggle operation for one working directory.
+pub(crate) fn execute_at(
+    command: ToggleCommand,
+    global: bool,
+    harness: Harness,
+    state_dir: &Path,
+    cwd: &Path,
+) -> Result<Vec<u8>, ToggleError> {
     let rulebook = configured_path(
         "ORCHESTRATION_FILE",
         "~/.local/share/orchestration-instance/ORCHESTRATION.md",
     );
-    let cwd = env::var("PWD")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || env::current_dir().map(|path| path.to_string_lossy().into_owned()),
-            Ok,
-        )
-        .map_err(|_| ToggleError)?;
-    let (root, folded) = folded_cwd(&cwd);
+    let boundary = user_root().ok();
+    let root = project_root(cwd, boundary.as_deref());
     let root_text = root.to_string_lossy();
+    let project_flag = project_key(&root).map(|folded| project_flag(state_dir, &folded));
+    let global_flag = global_flag(state_dir);
+    let selected = if global {
+        Ok(&global_flag)
+    } else {
+        project_flag.as_ref().map_err(|refusal| *refusal)
+    };
     if !matches!(command, ToggleCommand::Status) {
-        fs::create_dir_all(state_dir).map_err(|_| ToggleError)?;
+        selected?;
+        fs::create_dir_all(state_dir).map_err(|_| ToggleError::State)?;
     }
-    let project_flag = state_dir.join(format!("orchestrator-disabled{folded}"));
-    let global_flag = state_dir.join("orchestrator-disabled-GLOBAL");
-    let selected = if global { &global_flag } else { &project_flag };
 
     match command {
         ToggleCommand::On => {
-            if let Err(error) = fs::remove_file(selected)
+            if let Err(error) = remove_file(selected?)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                return Err(ToggleError);
+                return Err(ToggleError::State);
             }
             let scope = if global {
                 format!("orchestrator ON [{}] globally\n", harness.label())
@@ -65,8 +87,8 @@ pub fn execute(
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(selected)
-                .map_err(|_| ToggleError)?;
+                .open(selected?)
+                .map_err(|_| ToggleError::State)?;
             let scope = if global {
                 format!("orchestrator OFF [{}] globally\n", harness.label())
             } else {
@@ -79,7 +101,7 @@ pub fn execute(
             &rulebook,
             &root_text,
             &global_flag,
-            &project_flag,
+            project_flag.as_deref().map_err(|refusal| *refusal),
             harness,
         ),
     }
@@ -90,39 +112,39 @@ fn status(
     rulebook: &Path,
     cwd: &str,
     global_flag: &Path,
-    project_flag: &Path,
+    project_flag: Result<&Path, HostRefusal>,
     harness: Harness,
 ) -> Result<Vec<u8>, ToggleError> {
     let global_off = global_flag.exists();
-    let project_off = project_flag.exists();
+    // Hooks stay inactive in a project whose key is refused.
+    let project = match project_flag {
+        Ok(flag) if flag.exists() => "off",
+        Ok(_) => "on",
+        Err(refusal) => refusal.word(),
+    };
     let mut output = String::new();
     writeln!(
         output,
         "{} [{}] ({cwd})",
-        if global_off || project_off {
+        if global_off || project != "on" {
             "OFF"
         } else {
             "ON"
         },
         harness.label()
     )
-    .map_err(|_| ToggleError)?;
-    writeln!(output, "harness: {}", harness.label()).map_err(|_| ToggleError)?;
+    .map_err(|_| ToggleError::State)?;
+    writeln!(output, "harness: {}", harness.label()).map_err(|_| ToggleError::State)?;
     writeln!(output, "global: {}", if global_off { "off" } else { "on" })
-        .map_err(|_| ToggleError)?;
-    writeln!(
-        output,
-        "project: {}",
-        if project_off { "off" } else { "on" }
-    )
-    .map_err(|_| ToggleError)?;
+        .map_err(|_| ToggleError::State)?;
+    writeln!(output, "project: {project}").map_err(|_| ToggleError::State)?;
     write_rulebook_status(&mut output, rulebook)?;
     write_last_log(&mut output, state_dir);
     Ok(output.into_bytes())
 }
 
 fn write_rulebook_status(output: &mut String, rulebook: &Path) -> Result<(), ToggleError> {
-    writeln!(output, "rulebook: {}", rulebook.to_string_lossy()).map_err(|_| ToggleError)?;
+    writeln!(output, "rulebook: {}", rulebook.to_string_lossy()).map_err(|_| ToggleError::State)?;
     let metadata = match fs::metadata(rulebook) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -135,29 +157,29 @@ fn write_rulebook_status(output: &mut String, rulebook: &Path) -> Result<(), Tog
         }
     };
     let size = metadata.len();
-    let mtime = metadata.mtime();
+    let mtime = modified_seconds(&metadata).ok_or(ToggleError::State)?;
     if let Ok(bytes) = fs::read(rulebook) {
         let budget = if size <= MAX_RULEBOOK_BYTES as u64 {
             "ok"
         } else {
             "oversize"
         };
-        writeln!(output, "exists: yes").map_err(|_| ToggleError)?;
+        writeln!(output, "exists: yes").map_err(|_| ToggleError::State)?;
         writeln!(
             output,
             "size: {size} bytes ({budget}, budget <= {MAX_RULEBOOK_BYTES})"
         )
-        .map_err(|_| ToggleError)?;
-        writeln!(output, "mtime: {mtime}").map_err(|_| ToggleError)?;
-        writeln!(output, "sha256: {}", digest_hex(&bytes)).map_err(|_| ToggleError)?;
+        .map_err(|_| ToggleError::State)?;
+        writeln!(output, "mtime: {mtime}").map_err(|_| ToggleError::State)?;
+        writeln!(output, "sha256: {}", digest_hex(&bytes)).map_err(|_| ToggleError::State)?;
     } else {
-        writeln!(output, "exists: yes").map_err(|_| ToggleError)?;
+        writeln!(output, "exists: yes").map_err(|_| ToggleError::State)?;
         writeln!(
             output,
             "size: {size} bytes (unreadable, budget <= {MAX_RULEBOOK_BYTES})"
         )
-        .map_err(|_| ToggleError)?;
-        writeln!(output, "mtime: {mtime}").map_err(|_| ToggleError)?;
+        .map_err(|_| ToggleError::State)?;
+        writeln!(output, "mtime: {mtime}").map_err(|_| ToggleError::State)?;
         output.push_str("sha256: unreadable\n");
     }
     Ok(())
@@ -180,13 +202,23 @@ fn write_last_log(output: &mut String, state_dir: &Path) {
     output.push('\n');
 }
 
+pub(crate) fn global_flag(state_dir: &Path) -> PathBuf {
+    state_dir.join("orchestrator-disabled-GLOBAL")
+}
+
+pub(crate) fn project_flag(state_dir: &Path, folded: &str) -> PathBuf {
+    state_dir.join(format!("orchestrator-disabled{folded}"))
+}
+
+/// Global and project flag paths.
+///
+/// A refused project key yields a path carrying the refusal word, which no
+/// toggle writes; the session graph itself refuses that project and records it.
 #[must_use]
 pub fn flags(state_dir: &Path, cwd: &str) -> (PathBuf, PathBuf) {
-    let (_, folded) = folded_cwd(cwd);
-    (
-        state_dir.join("orchestrator-disabled-GLOBAL"),
-        state_dir.join(format!("orchestrator-disabled{folded}")),
-    )
+    let folded =
+        folded_cwd(Path::new(cwd)).unwrap_or_else(|refusal| format!("-{}", refusal.word()));
+    (global_flag(state_dir), project_flag(state_dir, &folded))
 }
 
 #[cfg(test)]

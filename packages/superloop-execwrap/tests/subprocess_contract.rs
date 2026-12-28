@@ -1,16 +1,121 @@
 //! Real child-process proofs of the library's capture and outcome contracts.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::path::Path;
-use superloop_execwrap::{ExecError, ExecOutcome, RoutingConfig, preflight_routing, run};
+#[cfg(unix)]
+use superloop_execwrap::preflight_routing;
+use superloop_execwrap::{ExecError, ExecOutcome, RoutingConfig, run};
 
+/// Run a POSIX shell script as the wrapped child.
+#[cfg(unix)]
 fn shell(script: &str, config: &RoutingConfig) -> ExecOutcome {
     let command = [OsString::from("sh"), "-c".into(), script.into()];
     run(&command, config, |_| {}).expect("child runs")
 }
 
+/// Argument vector for the Windows command interpreter. Words stay
+/// separate because `cmd` does not undo the quoting of one long word.
+#[cfg(windows)]
+fn cmd<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<OsString> {
+    ["cmd", "/d", "/c"]
+        .into_iter()
+        .chain(words)
+        .map(OsString::from)
+        .collect()
+}
+
+/// Run a Windows command interpreter line as the wrapped child.
+#[cfg(windows)]
+fn shell(line: &str, config: &RoutingConfig) -> ExecOutcome {
+    run(&cmd(line.split(' ')), config, |_| {}).expect("child runs")
+}
+
+/// ´test:integration:raw-redirect-is-byte-exact-on-windows´
+#[cfg(windows)]
+#[test]
+fn raw_redirect_is_byte_exact_on_windows() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let payload = directory.path().join("payload.bin");
+    let mut expected = vec![0x1b, b'[', b'3', b'1', b'm', 0xff, 0xfe, 0];
+    expected.extend(std::iter::repeat_n(0xa5_u8, 65536));
+    expected.push(b'\n');
+    std::fs::write(&payload, &expected).expect("payload");
+
+    let log = directory.path().join("raw.log");
+    let config = RoutingConfig {
+        redirect: Some(log.clone()),
+        ..RoutingConfig::default()
+    };
+    let mut command = cmd(["type"]);
+    command.push(payload.into());
+    let result = run(&command, &config, |_| {}).expect("child runs");
+    assert_eq!(result.exit_code, 0);
+    assert!(!result.data_loss);
+    assert_eq!(std::fs::read(log).expect("captured bytes"), expected);
+}
+
+/// ´test:integration:exit-status-passes-through-whole-on-windows´
+#[cfg(windows)]
+#[test]
+fn exit_status_passes_through_whole_on_windows() {
+    // -1073741510 is the status of a process ended by Ctrl+C.
+    for status in [0, 1, 2, 42, 255, 256, -1_073_741_510] {
+        let outcome = shell(&format!("exit {status}"), &RoutingConfig::default());
+        assert_eq!(outcome.exit_code, status);
+        assert!(!outcome.data_loss);
+    }
+}
+
+/// ´test:integration:prefixed-redirect-tags-streams-on-windows´
+#[cfg(windows)]
+#[test]
+fn prefixed_redirect_tags_streams_on_windows() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let log = directory.path().join("prefixed.log");
+    let config = RoutingConfig {
+        redirect_prefixed: Some(log.clone()),
+        ..RoutingConfig::default()
+    };
+    let outcome = shell("echo out-line&echo err-line>&2", &config);
+    assert_eq!(outcome.exit_code, 0);
+    assert!(!outcome.data_loss);
+    let text = std::fs::read_to_string(log).expect("prefixed output");
+    assert!(text.contains(">>> out-line"));
+    assert!(text.contains("*** err-line"));
+}
+
+/// ´test:integration:data-loss-fails-a-successful-child-on-windows´
+#[cfg(windows)]
+#[test]
+fn data_loss_fails_a_successful_child_on_windows() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let log = directory.path().join("locked.log");
+    let config = RoutingConfig {
+        redirect: Some(log.clone()),
+        notify_on_write: true,
+        ..RoutingConfig::default()
+    };
+    // The notification falls between opening the log and its first
+    // write. File locks are mandatory on Windows, so the write fails.
+    let mut holder = None;
+    let result = run(&cmd(["echo", "doomed"]), &config, |_| {
+        if holder.is_none() {
+            let file = std::fs::File::open(&log).expect("second handle");
+            file.lock().expect("exclusive lock");
+            holder = Some(file);
+        }
+    })
+    .expect("child runs");
+    assert!(holder.is_some(), "the log was locked before the write");
+    assert_eq!(result.exit_code, 0);
+    assert!(result.data_loss, "callers must reject incomplete capture");
+}
+
 /// ´test:integration:raw-redirect-is-byte-exact´
+#[cfg(unix)]
 #[test]
 fn raw_redirect_is_byte_exact() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -32,6 +137,7 @@ fn raw_redirect_is_byte_exact() {
 }
 
 /// ´test:integration:split-streams-route-to-their-own-files´
+#[cfg(unix)]
 #[test]
 fn split_streams_route_to_their_own_files() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -50,6 +156,7 @@ fn split_streams_route_to_their_own_files() {
 }
 
 /// ´test:integration:child-exit-code-is-propagated´
+#[cfg(unix)]
 #[test]
 fn child_exit_code_is_propagated() {
     for status in [0, 1, 2, 3, 7, 42, 255] {
@@ -60,6 +167,7 @@ fn child_exit_code_is_propagated() {
 }
 
 /// ´test:integration:signal-termination-maps-to-128-plus-signal´
+#[cfg(unix)]
 #[test]
 fn signal_termination_maps_to_128_plus_signal() {
     let outcome = shell("kill -TERM $$", &RoutingConfig::default());
@@ -83,6 +191,7 @@ fn spawn_failure_does_not_echo_child_program_text() {
 }
 
 /// ´test:integration:ambiguous-same-path-routing-is-a-usage-failure´
+#[cfg(unix)]
 #[test]
 fn ambiguous_same_path_routing_is_a_usage_failure() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -105,6 +214,7 @@ fn ambiguous_same_path_routing_is_a_usage_failure() {
 }
 
 /// ´test:integration:prefixed-redirect-tags-streams´
+#[cfg(unix)]
 #[test]
 fn prefixed_redirect_tags_streams() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -122,6 +232,7 @@ fn prefixed_redirect_tags_streams() {
 }
 
 /// ´test:integration:data-loss-fails-a-successful-child´
+#[cfg(unix)]
 #[test]
 fn data_loss_fails_a_successful_child() {
     assert!(
@@ -168,13 +279,11 @@ fn unredirected_streams_pass_through_pipes() {
     );
 }
 
-/// ´test:integration:relay-fixture´
-#[test]
-fn relay_fixture() {
-    if std::env::var_os("EXECWRAP_RELAY_FIXTURE").is_none() {
-        return;
-    }
-    let command: Vec<OsString> = [
+/// Child that writes to both streams and carries an argument that must
+/// not surface in any diagnostic.
+#[cfg(unix)]
+fn relay_command() -> Vec<OsString> {
+    [
         "sh",
         "-c",
         "printf out-bytes; printf err-bytes >&2",
@@ -183,8 +292,23 @@ fn relay_fixture() {
     ]
     .into_iter()
     .map(OsString::from)
-    .collect();
-    let result = run(&command, &RoutingConfig::default(), |_| {}).expect("child runs");
+    .collect()
+}
+
+/// The same child through the Windows command interpreter, which
+/// ignores the words after `rem`.
+#[cfg(windows)]
+fn relay_command() -> Vec<OsString> {
+    cmd("echo out-bytes&echo err-bytes>&2&rem SHOULD_NOT_APPEAR".split(' '))
+}
+
+/// ´test:integration:relay-fixture´
+#[test]
+fn relay_fixture() {
+    if std::env::var_os("EXECWRAP_RELAY_FIXTURE").is_none() {
+        return;
+    }
+    let result = run(&relay_command(), &RoutingConfig::default(), |_| {}).expect("child runs");
     assert_eq!(result.exit_code, 0);
     assert!(!result.data_loss);
 }

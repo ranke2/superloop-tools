@@ -18,6 +18,10 @@
 //! | `distinct_redirection_targets_validate`             | different files remain accepted         |
 //! | `ambiguous_alias_does_not_truncate_existing_output` | usage failure precedes truncation       |
 //! | `dangling_alias_failure_leaves_target_intact`       | preflight only stats, never creates     |
+//! | `multiple_routes_are_refused_by_name_on_windows`    | no file identity, no guess, no writes   |
+//! | `single_route_is_only_examined_on_windows`          | one route validates and creates nothing |
+//! | `unusable_single_target_is_an_error_on_windows`     | bad, empty and device names fail        |
+//! | `colon_in_a_target_name_is_refused_on_windows`      | no log vanishes into a data stream      |
 //! | `typesetter_passes_data_through`                    | raw mode writes bytes unchanged         |
 //! | `typesetter_preserves_arbitrary_bytes`              | raw mode is byte-exact on binary data   |
 //! | `calligraphic_adds_prefix_per_line`                 | prefix mode formats per-line            |
@@ -33,7 +37,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::writer::{StreamProps, Writer};
-use super::{ExecError, RoutingConfig, Stream, collect_file_specs, file_identity};
+use super::{ExecError, RoutingConfig, Stream};
+#[cfg(unix)]
+use super::{collect_file_specs, file_identity};
 
 /// ´test:crate:routing-config-detects-combined-redirects´
 #[test]
@@ -58,6 +64,7 @@ fn routing_config_detects_single_stream_redirects() {
 }
 
 /// ´test:crate:collect-file-specs-rejects-ambiguous-routing´
+#[cfg(unix)]
 #[test]
 fn collect_file_specs_rejects_ambiguous_routing() {
     let cfg = RoutingConfig {
@@ -70,6 +77,7 @@ fn collect_file_specs_rejects_ambiguous_routing() {
 }
 
 /// ´test:crate:aliased-redirection-paths-are-rejected´
+#[cfg(unix)]
 #[test]
 fn aliased_redirection_paths_are_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -87,6 +95,7 @@ fn aliased_redirection_paths_are_rejected() {
 }
 
 /// ´test:crate:symlink-and-hardlink-aliases-are-rejected´
+#[cfg(unix)]
 #[test]
 fn symlink_and_hardlink_aliases_are_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -127,6 +136,7 @@ fn symlink_and_hardlink_aliases_are_rejected() {
 }
 
 /// ´test:crate:two-routes-to-one-log-are-refused-because-they-would-interleave´
+#[cfg(unix)]
 #[test]
 fn two_routes_to_one_log_are_refused_because_they_would_interleave() {
     // ADR-017 records this package as the sole local exception to
@@ -166,6 +176,7 @@ fn two_routes_to_one_log_are_refused_because_they_would_interleave() {
 }
 
 /// ´test:crate:parent-symlink-alias-is-rejected´
+#[cfg(unix)]
 #[test]
 fn parent_symlink_alias_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -190,6 +201,7 @@ fn parent_symlink_alias_is_rejected() {
 }
 
 /// ´test:crate:symlinked-ancestor-with-missing-directories-is-rejected´
+#[cfg(unix)]
 #[test]
 fn symlinked_ancestor_with_missing_directories_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -220,6 +232,7 @@ fn symlinked_ancestor_with_missing_directories_is_rejected() {
 }
 
 /// ´test:crate:parent-dir-through-missing-component-still-resolves-symlinks´
+#[cfg(unix)]
 #[test]
 fn parent_dir_through_missing_component_still_resolves_symlinks() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -246,6 +259,7 @@ fn parent_dir_through_missing_component_still_resolves_symlinks() {
 }
 
 /// ´test:crate:missing-directories-under-distinct-ancestors-validate´
+#[cfg(unix)]
 #[test]
 fn missing_directories_under_distinct_ancestors_validate() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -266,6 +280,7 @@ fn missing_directories_under_distinct_ancestors_validate() {
 }
 
 /// ´test:crate:dangling-symlink-alias-is-rejected´
+#[cfg(unix)]
 #[test]
 fn dangling_symlink_alias_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -298,6 +313,7 @@ fn dangling_symlink_alias_is_rejected() {
 }
 
 /// ´test:crate:dangling-symlink-chain-resolves-to-final-target´
+#[cfg(unix)]
 #[test]
 fn dangling_symlink_chain_resolves_to_final_target() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -316,6 +332,7 @@ fn dangling_symlink_chain_resolves_to_final_target() {
 }
 
 /// ´test:crate:symlink-loop-is-an-error´
+#[cfg(unix)]
 #[test]
 fn symlink_loop_is_an_error() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -341,6 +358,7 @@ fn symlink_loop_is_an_error() {
 }
 
 /// ´test:crate:distinct-redirection-targets-validate´
+#[cfg(unix)]
 #[test]
 fn distinct_redirection_targets_validate() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -355,6 +373,7 @@ fn distinct_redirection_targets_validate() {
 }
 
 /// ´test:crate:ambiguous-alias-does-not-truncate-existing-output´
+#[cfg(unix)]
 #[test]
 fn ambiguous_alias_does_not_truncate_existing_output() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -386,6 +405,7 @@ fn ambiguous_alias_does_not_truncate_existing_output() {
 }
 
 /// ´test:crate:dangling-alias-failure-leaves-target-intact´
+#[cfg(unix)]
 #[test]
 fn dangling_alias_failure_leaves_target_intact() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -427,6 +447,127 @@ fn dangling_alias_failure_leaves_target_intact() {
         std::fs::read(&real).expect("read target"),
         b"previous log contents",
         "usage failure must precede any truncation"
+    );
+}
+
+/// ´test:crate:multiple-routes-are-refused-by-name-on-windows´
+#[cfg(windows)]
+#[test]
+fn multiple_routes_are_refused_by_name_on_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("a.log");
+    std::fs::write(&log, b"previous run").expect("write log");
+    let hard_link = dir.path().join("hard.log");
+    std::fs::hard_link(&log, &hard_link).expect("hard link");
+
+    // One spelling, a case alias, a hard link and a distinct file: none
+    // is told apart from the others, so all are refused alike.
+    for other in [
+        log.clone(),
+        dir.path().join("A.LOG"),
+        hard_link,
+        dir.path().join("distinct.log"),
+    ] {
+        let cfg = RoutingConfig {
+            redirect_output: Some(log.clone()),
+            redirect_error: Some(other),
+            ..RoutingConfig::default()
+        };
+        let error = super::preflight_routing(&cfg).expect_err("two routes");
+        assert!(matches!(error, ExecError::HostUnsupported));
+        assert!(
+            error
+                .to_string()
+                .starts_with("host-unsupported: superloop-execwrap requires ")
+        );
+        assert!(matches!(
+            super::run(&["unused".into()], &cfg, |_notification| {}),
+            Err(ExecError::HostUnsupported),
+        ));
+    }
+
+    assert_eq!(std::fs::read(&log).expect("read log"), b"previous run");
+    assert!(!dir.path().join("distinct.log").exists());
+}
+
+/// ´test:crate:single-route-is-only-examined-on-windows´
+#[cfg(windows)]
+#[test]
+fn single_route_is_only_examined_on_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let existing = dir.path().join("existing.log");
+    std::fs::write(&existing, b"keep").expect("write log");
+    let missing = dir.path().join("new").join("missing.log");
+
+    for target in [&existing, &missing] {
+        let cfg = RoutingConfig {
+            redirect: Some(target.clone()),
+            ..RoutingConfig::default()
+        };
+        super::preflight_routing(&cfg).expect("a single route is unambiguous");
+    }
+
+    assert_eq!(std::fs::read(&existing).expect("read log"), b"keep");
+    assert!(!dir.path().join("new").exists());
+}
+
+/// ´test:crate:unusable-single-target-is-an-error-on-windows´
+#[cfg(windows)]
+#[test]
+fn unusable_single_target_is_an_error_on_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for target in [dir.path().join("a|b.log"), PathBuf::from("NUL")] {
+        let cfg = RoutingConfig {
+            redirect: Some(target),
+            ..RoutingConfig::default()
+        };
+        assert!(matches!(
+            super::preflight_routing(&cfg),
+            Err(ExecError::Io(_)),
+        ));
+    }
+
+    let cfg = RoutingConfig {
+        redirect: Some(PathBuf::new()),
+        ..RoutingConfig::default()
+    };
+    let error = super::preflight_routing(&cfg).expect_err("empty path");
+    assert!(matches!(
+        &error,
+        ExecError::Io(source) if source.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(error.to_string().contains("has no file name"));
+}
+
+/// ´test:crate:colon-in-a-target-name-is-refused-on-windows´
+#[cfg(windows)]
+#[test]
+fn colon_in_a_target_name_is_refused_on_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for target in [
+        dir.path().join("run-12:30.log"),
+        dir.path().join("run-12:30").join("out.log"),
+    ] {
+        let cfg = RoutingConfig {
+            redirect: Some(target.clone()),
+            ..RoutingConfig::default()
+        };
+        for error in [
+            super::preflight_routing(&cfg).expect_err("preflight"),
+            super::run(&["unused".into()], &cfg, |_notification| {}).expect_err("run"),
+            super::safe_open(&target).expect_err("open").into(),
+        ] {
+            assert!(matches!(
+                &error,
+                ExecError::Io(source) if source.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert!(error.to_string().contains("name-not-representable: "));
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("list").count(),
+        0,
+        "a refused name creates nothing"
     );
 }
 

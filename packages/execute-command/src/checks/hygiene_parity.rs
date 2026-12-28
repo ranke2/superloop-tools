@@ -2,6 +2,7 @@
 //! at 074c78c (read claims, eight hygiene twins and shell grammar regressions).
 //! The local adapter asserts the complete common verdict for each caller denial;
 //! caller `ToModel` stays a miss. No caller code is linked or included.
+//! The cases for declared Windows text belong to this package alone.
 
 #[path = "../../tests/support/mod.rs"]
 mod support;
@@ -1829,4 +1830,255 @@ fn scope_literal_coverage_bounds_and_fallback_location() {
     assert_ne!(fallback.len(), 0);
     assert!(fallback.iter().all(|word| !word.remote));
     assert!(checks::scope_projection("echo ordinary # ignored { $ ?").is_ok());
+}
+
+const DESTRUCTIVE: Option<&str> = Some("bounded-destructive-operands");
+
+fn declared_windows(command: &str, cwd: &str) -> Option<&'static str> {
+    let fixture = bash_in_cwd(command, cwd);
+    match checks::FastLane::classify_windows_shell(&fixture.request, &fixture.observation()) {
+        checks::FastLane::AgentError { rule, .. } => Some(rule),
+        checks::FastLane::ReadOnlyAllow { rule } => panic!("no read claim is enabled: {rule}"),
+        checks::FastLane::ToModel => None,
+    }
+}
+
+fn undeclared(command: &str, cwd: &str) -> Option<&'static str> {
+    match classify(&bash_in_cwd(command, cwd)) {
+        FastLane::AgentError { rule, .. } => Some(rule),
+        FastLane::ToModel => None,
+    }
+}
+
+/// Each target is written bare, single-quoted and double-quoted in one whole command.
+///
+/// # Panics
+/// Panics only if a spelling of a broad Windows target is not refused, or the POSIX judgement of
+/// the same text without the declaration moves.
+/// ´test:unit:declared-windows-text-refuses-broad-targets-in-every-quoting´
+#[test]
+fn declared_windows_text_refuses_broad_targets_in_every_quoting() {
+    // The second column is the unchanged judgement of the bare, single- and double-quoted text
+    // without the declaration.
+    for (target, posix) in [
+        (r"C:", [false; 3]),
+        (r"C:/", [false; 3]),
+        (r"c:/windows", [false; 3]),
+        (r"C:/Windows/System32", [false; 3]),
+        (r"C:/Windows//./System32/", [false; 3]),
+        (r"C:\Windows", [false; 3]),
+        (r"C:\Windows\System32", [false; 3]),
+        (r"C:\Users/example", [false; 3]),
+        (r"d:/Work\area", [false; 3]),
+        (r"C:build", [false; 3]),
+        (r"C:/work/area/project/../..", [true; 3]),
+        (r"C:\work\area\project\..\..", [false; 3]),
+        (r"C:/work/area/project/.../x", [false; 3]),
+        (r"/c", [true; 3]),
+        (r"/c/Users", [true; 3]),
+        (r"/C/Users/example", [false; 3]),
+        (r"/c\Users\example", [true, true, true]),
+        (r"/cygdrive/c/Windows", [false; 3]),
+        (r"/proc/cygdrive/c/Windows", [false; 3]),
+        (r"/mnt/c/Windows/System32", [false; 3]),
+        // Repeated separators and dot components in front of the drive letter.
+        (r"/cygdrive//c/Windows", [false; 3]),
+        (r"/mnt//c/Windows", [false; 3]),
+        (r"/proc//cygdrive/c/Windows", [false; 3]),
+        (r"/./c/Users/example", [false; 3]),
+        (r"/cygdrive/./c/work/area/project", [false; 3]),
+        (r"/.//cygdrive\.\c//Windows/System32", [false; 3]),
+        (r"//server/share/area/project/build", [false; 3]),
+        (r"\\server\share\area\project\build", [false; 3]),
+        (r"\Windows", [false; 3]),
+        (r"\server\share\area\project\build", [false; 3]),
+        (r"\Users\example", [false; 3]),
+        (r"..\..\other", [false; 3]),
+        (r".\", [false; 3]),
+        (r"~\Documents", [false; 3]),
+        (r"%USERPROFILE%", [false; 3]),
+        (r"%UserProfile%\Documents\old\build", [false; 3]),
+        (r"%ProgramFiles(x86)%/one/two/three", [false; 3]),
+        (r"$USERPROFILE/Documents/old/build", [true; 3]),
+        (r"${LOCALAPPDATA}\Temp\old\build", [true; 3]),
+        // The working directory in its own and in every other spelling.
+        (r"C:\work\area\project", [false, true, false]),
+        (r"c:/WORK/Area/project/", [false; 3]),
+        (r"/c/work/area/project", [false; 3]),
+        (r"/work/area\project", [true; 3]),
+    ] {
+        let bare = format!("rm -rf {target}");
+        let single = format!("rm -rf '{target}'");
+        let double = format!("rm -rf \"{target}\"");
+        // Bash has no such command: the last backslash escapes the closing quote, and bare
+        // parentheses open a subshell.
+        let malformed = [
+            target.contains('(') || target.ends_with('\\'),
+            false,
+            target.ends_with('\\'),
+        ];
+        for ((command, malformed), posix) in [bare, single, double].iter().zip(malformed).zip(posix)
+        {
+            let cwd = r"C:\work\area\project";
+            if malformed {
+                assert_eq!(
+                    declared_windows(command, cwd),
+                    Some("parseable-executable-syntax"),
+                    "{command}"
+                );
+                continue;
+            }
+            assert_eq!(declared_windows(command, cwd), DESTRUCTIVE, "{command}");
+            assert_eq!(
+                undeclared(command, cwd),
+                DESTRUCTIVE.filter(|_| posix),
+                "undeclared {command}"
+            );
+        }
+    }
+}
+
+/// # Panics
+/// Panics only if a bounded target is refused, or an unquoted backslash, which Bash removes, is
+/// taken for a separator.
+/// ´test:unit:declared-windows-text-keeps-bounded-targets´
+#[test]
+fn declared_windows_text_keeps_bounded_targets() {
+    for cwd in [r"C:\work\area\project", "/c/work/area/project"] {
+        for target in [
+            "build",
+            "./build/output",
+            "C:/work/area/project/build",
+            r"C:\work\area\project\build",
+            "/c/work/area/project/build",
+            "/cygdrive/c/work/area/project/build",
+            "/cygdrive//c/./work/area/project/build",
+            "/mnt/cache/area/build",
+            r"C:/work\area/project\build",
+            "D:/work/area/project",
+            r"build\output",
+            r".\build",
+            "~/one/two",
+            r"~\one\two",
+            "/var/log/archive",
+            "a%20b%20c",
+            "100%",
+            "build/..generated",
+        ] {
+            let bare = format!("rm -rf {target}");
+            let expected = DESTRUCTIVE.filter(|_| target.contains('\\'));
+            assert_eq!(declared_windows(&bare, cwd), expected, "{bare}");
+            for quote in ['\'', '"'] {
+                let command = format!("rm -rf {quote}{target}{quote}");
+                assert_eq!(declared_windows(&command, cwd), None, "{command}");
+            }
+        }
+        for command in [
+            r"rm -rf C:/work/area/project/old\ build",
+            r"rm -rf C:/work/area/project/\(old\)",
+        ] {
+            assert_eq!(declared_windows(command, cwd), None, "{command}");
+        }
+    }
+}
+
+/// # Panics
+/// Panics only if a declared target escapes through another command form or nested shell text.
+/// ´test:unit:declared-windows-text-is-read-in-every-command-form´
+#[test]
+fn declared_windows_text_is_read_in_every_command_form() {
+    let cwd = r"C:\work\area\project";
+    for command in [
+        r"rmdir 'C:\Windows'",
+        r"find 'C:\Windows' -name x -delete",
+        r"truncate -s 0 C:/pagefile.sys",
+        r"env A=1 timeout 5 rm -rf C:/Windows",
+        r"bash -c 'rm -rf C:\Windows'",
+        r#"bash -c "rm -rf C:\Windows""#,
+        r#"bash -c "rm -rf 'C:\\Windows'""#,
+        r#"bash -c "bash -c 'rm -rf C:/Windows'""#,
+        r"xargs rm -rf C:/Windows",
+        r"if true; then rm -rf C:/Windows; fi",
+        r"echo $(( $(rm -rf C:/Windows) + 1 ))",
+        // A quoted drive root ends in a backslash and hides neither its command nor the next one.
+        "rm -rf 'C:\\'; cat <<EOF\nx\nEOF",
+        "echo 'C:\\'; rm -rf C:/Windows; cat <<EOF\nx\nEOF",
+        r"echo 'C:\'; rm -rf C:/Windows; cat <(true)",
+        r"echo 'C:\'; rm -rf C:/Windows; (( 1 ))",
+        r"(( $(stat -c %s 'C:\') > 1 )); rm -rf C:/Windows",
+        r"(( $(stat -c %s 'C:\') > 1 )); rm -rf /",
+        r"echo $(( $(stat -c %s 'C:\') + $(rm -rf C:/Windows) ))",
+        r"echo $(( $(( $(stat -c %s 'C:\') )) + $(rm -rf C:/Windows) ))",
+        r#"echo "$(ls 'C:\')"; rm -rf C:/Windows; echo "it's :)""#,
+        r"echo $(ls 'C:\'); rm -rf C:/Windows; echo 'a)'",
+    ] {
+        assert_eq!(declared_windows(command, cwd), DESTRUCTIVE, "{command}");
+    }
+}
+
+/// A backslash in double quotes escapes only the characters Bash names.
+///
+/// # Panics
+/// Panics only if declared text is read otherwise, or undeclared text changes its judgement.
+/// ´test:unit:declared-windows-text-keeps-the-double-quoted-backslash´
+#[test]
+fn declared_windows_text_keeps_the_double_quoted_backslash() {
+    let syntax = Some("parseable-executable-syntax");
+    for (command, declared, posix) in [
+        // The parenthesis stays escaped for the inner shell.
+        (r#"bash -c "grep -E a\(b notes.txt""#, None, syntax),
+        // The POSIX rule still applies and reads one name below the root.
+        (
+            r#"rm -rf "/work\area\project\old\build""#,
+            DESTRUCTIVE,
+            DESTRUCTIVE,
+        ),
+        // An escaped newline joins the two halves of one name.
+        ("rm -rf \"C:/Win\\\ndows/System32/drivers\"", None, None),
+        (
+            "rm -rf \"C:/work/area/project/a\\\n/..\"",
+            DESTRUCTIVE,
+            DESTRUCTIVE,
+        ),
+        // Escapes that Bash does remove.
+        (r#"rm -rf "C:\\Windows""#, DESTRUCTIVE, None),
+        (r#"rm -rf "C:/work/area/project/a\"b""#, None, None),
+        (
+            r#"rm -rf "C:/work/area/project/\$cache""#,
+            DESTRUCTIVE,
+            DESTRUCTIVE,
+        ),
+    ] {
+        let cwd = "C:/work/area/project";
+        assert_eq!(declared_windows(command, cwd), declared, "{command}");
+        assert_eq!(undeclared(command, cwd), posix, "undeclared {command}");
+    }
+}
+
+/// # Panics
+/// Panics only if the declaration changes another rule's judgement or lifts a POSIX refusal.
+/// ´test:unit:the-windows-declaration-lifts-no-posix-rule´
+#[test]
+fn the_windows_declaration_lifts_no_posix_rule() {
+    for command in [
+        "rm -rf /",
+        "rm -rf /usr/lib",
+        "rm -rf ~/one",
+        "rm -rf \"$TARGET\"",
+        "rm -rf build/*",
+        "rm -rf /project",
+        "rm -rf /project/build",
+        "cargo test",
+        "time cargo test",
+        "ssh worker-alias 'stat /srv/report'",
+        "cp a b; touch c",
+        "git status --short",
+        "echo 'unclosed",
+    ] {
+        assert_eq!(
+            declared_windows(command, "/project"),
+            undeclared(command, "/project"),
+            "{command}"
+        );
+    }
 }

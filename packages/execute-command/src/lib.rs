@@ -10,6 +10,7 @@ pub mod door_record;
 pub mod escalation;
 pub mod learning;
 pub mod policy;
+pub mod posix;
 pub mod process;
 pub mod record;
 pub mod request;

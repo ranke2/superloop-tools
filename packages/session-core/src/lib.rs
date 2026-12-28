@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 pub mod heartbeat;
 pub mod heartbeat_toggle;
+pub mod host;
 pub mod letters;
 pub mod orchestrator;
 pub mod orchestrator_toggle;
@@ -34,6 +35,26 @@ impl Harness {
     }
 }
 
-/// Redacted toggle failure; callers retain their existing runtime diagnostics.
-#[derive(Clone, Copy, Debug)]
-pub struct ToggleError;
+/// Toggle failure. Its text is the whole diagnostic a caller may print.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToggleError {
+    /// Redacted failure of configuration, state access or formatting.
+    State,
+    /// Named refusal of a host rule.
+    Host(host::HostRefusal),
+}
+
+impl From<host::HostRefusal> for ToggleError {
+    fn from(refusal: host::HostRefusal) -> Self {
+        Self::Host(refusal)
+    }
+}
+
+impl std::fmt::Display for ToggleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::State => "cannot access the selected session state",
+            Self::Host(refusal) => refusal.word(),
+        })
+    }
+}

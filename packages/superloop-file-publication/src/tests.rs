@@ -94,6 +94,59 @@ fn distinct_destinations_validate() {
     .expect("distinct destinations are valid");
 }
 
+/// ´test:unit:windows-spellings-of-one-destination-are-aliased´
+#[cfg(windows)]
+#[test]
+fn windows_spellings_of_one_destination_are_aliased() {
+    let cwd = std::env::current_dir().expect("working directory");
+    let drive = cwd.to_str().and_then(|text| text.get(..2)).expect("drive");
+    assert!(drive.ends_with(':'), "the test runs on a drive: {drive}");
+
+    for (first, second) in [
+        (r"C:\dir\Out", r"c:\DIR\out"),
+        ("C:\\dir\\\u{c4}\u{1f80}", "C:\\dir\\\u{e4}\u{1f88}"),
+        (r"C:\dir\out", r"C:\dir\out."),
+        (r"C:\dir\out", r"C:\dir\out. ."),
+        (r"C:\dir\out", "C:/dir/out"),
+        (r"C:\dir\out", r"\\?\C:\dir\out"),
+        (r"\\?\C:\dir\out", r"\\?\c:\dir\sub\..\OUT"),
+        (r"\\host\share\out", r"\\?\UNC\HOST\share\out"),
+        (&format!("{drive}out"), &format!(r"{}\out", cwd.display())),
+    ] {
+        let error = crate::ensure_distinct_outputs(&[
+            ("first", std::path::Path::new(first)),
+            ("second", std::path::Path::new(second)),
+        ])
+        .expect_err(second);
+        assert!(
+            matches!(error, crate::OutputValidationError::AliasedOutputs(_)),
+            "{first} and {second}: {error}"
+        );
+    }
+}
+
+/// ´test:unit:windows-names-that-differ-validate´
+#[cfg(windows)]
+#[test]
+fn windows_names_that_differ_validate() {
+    for (first, second) in [
+        (r"C:\dir\out", r"D:\dir\out"),
+        (r"C:\dir\out", r"C:\dir\.out"),
+        // A verbatim path keeps the dot that ends a name.
+        (r"C:\dir\out", r"\\?\C:\dir\out."),
+        // One name is no other because a full case mapping is longer.
+        ("C:\\dir\\stra\u{df}e", r"C:\dir\STRASSE"),
+        ("C:\\dir\\\u{131}", r"C:\dir\I"),
+        ("C:\\dir\\\u{212a}", r"C:\dir\k"),
+    ] {
+        crate::ensure_distinct_outputs(&[
+            ("first", std::path::Path::new(first)),
+            ("second", std::path::Path::new(second)),
+        ])
+        .expect(second);
+    }
+}
+
 // --- T3: batch-staged publication ---
 
 mod publication {
@@ -161,6 +214,56 @@ mod publication {
         assert!(!changed.mode_changed);
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(mode_of(&path), 0o644);
+    }
+
+    /// ´test:unit:single-file-publication-without-modes-covers-absent-current-and-stale´
+    #[cfg(not(unix))]
+    #[test]
+    fn single_file_publication_without_modes_covers_absent_current_and_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("sub");
+        let path = parent.join("single");
+        let publish =
+            |bytes, mode| crate::publish_file(&path, bytes, mode).expect("single publication");
+
+        let created = publish(b"one", PublicationMode::Public);
+        assert!(created.bytes_changed);
+        assert!(!created.mode_changed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+
+        // An old time shows a rewrite whatever the clock's resolution.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        for mode in [PublicationMode::Public, PublicationMode::Executable] {
+            assert!(publish(b"one", mode).unchanged());
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+        }
+
+        let changed = publish(b"two", PublicationMode::Public);
+        assert!(changed.bytes_changed);
+        assert!(!changed.mode_changed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(staged_leftovers(&parent), [] as [std::string::String; 0]);
+    }
+
+    /// ´test:unit:windows-aliased-spellings-fail-before-any-write´
+    #[cfg(windows)]
+    #[test]
+    fn windows_aliased_spellings_fail_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("sub").join("Out");
+        let second = dir.path().join("sub").join("out");
+
+        let error = publish_batch(&[asset("first", &first, b"a"), asset("second", &second, b"b")])
+            .unwrap_err();
+
+        assert!(matches!(error, BatchPublicationError::AliasedOutputs(_)));
+        assert!(!dir.path().join("sub").exists());
     }
 
     /// ´test:unit:aliased-outputs-fail-before-any-write´

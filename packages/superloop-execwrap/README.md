@@ -26,11 +26,17 @@ Four destinations, each optional:
 
 A stream with **no** file subscriber is relayed verbatim to the parent's corresponding stream — pipe, file, or terminal alike. The wrapper never silently discards child output; discarding a stream is data loss, not a default.
 
+A Windows console accepts only UTF-8 text. Relaying other bytes to it fails and sets `data_loss`; an incomplete sequence at the very end of the stream can be dropped by the standard library without an error. Pipes and files receive every byte unchanged.
+
 Two routes that resolve to the same file are refused before anything is opened. Resolution is by filesystem identity — device and inode for an existing file, resolved parent plus file name for one that does not exist yet, with dangling symlinks followed to their ultimate target — because two routes opened independently with truncation and written concurrently would interleave and overwrite each other's bytes without any I/O call failing. This is a package-local preflight guard against configuration mistakes; it does not close a time-of-check/time-of-use window, and it is not a filesystem security claim.
+
+On Windows the standard library offers no stable file identity, so the preflight and `run` refuse any configuration with more than one route with `ExecError::HostUnsupported` (`host-unsupported: superloop-execwrap requires file identity to separate multiple redirection routes`), before anything is opened. Comparing spellings instead would miss hard links, reparse points, case-insensitive names and short names. No route works as on Unix, and so does a single route, apart from the names below.
+
+On Windows a target path with a colon in a file or directory name, such as `run-12:30.log`, is refused with `ExecError::Io` and the message `name-not-representable: a redirection path component contains a colon`. Windows would open it as an alternate data stream and leave the visible file empty. The drive prefix (`C:`) is unaffected. The device name `NUL` is refused as well, because it cannot be examined as a file; it does not serve as a counterpart of `/dev/null`.
 
 ## Quickstart · `sec:execwrap:quickstart`
 
-Validate a configuration, then run a child and route its streams:
+Validate a configuration, then run a child and route its streams. The two routes make this a Unix example; on Windows its preflight returns `HostUnsupported`:
 
 ```rust,no_run
 // Spawns a real child process and writes log files, so this compiles
@@ -92,12 +98,12 @@ preflight_routing(&config).expect("a single target is unambiguous");
 - `struct RoutingConfig { redirect, redirect_output, redirect_error, redirect_prefixed, notify_on_write, debug, quiet }` — all four targets are `Option<PathBuf>`; the rest are `bool`. `Default` gives no redirection at all, meaning both streams pass through to the parent.
 - `RoutingConfig::is_stream_redirected(&self, stream: Stream) -> bool` — true when that stream has a file subscriber.
 - `enum Stream { Stdout, Stderr }` — `label(self) -> &'static str` yields the uppercase name used in diagnostics.
-- `preflight_routing(cfg: &RoutingConfig) -> Result<(), ExecError>` — stat-only validation. Returns `ExecError::AmbiguousRedirection` when one file is configured for multiple routing kinds.
+- `preflight_routing(cfg: &RoutingConfig) -> Result<(), ExecError>` — stat-only validation. Returns `ExecError::AmbiguousRedirection` when one file is configured for multiple routing kinds, and on Windows `ExecError::HostUnsupported` when more than one route is configured. Returns `ExecError::Io` when a target cannot be examined, has no file name, or on Windows has a colon in a path component.
 - `run(command: &[OsString], cfg: &RoutingConfig, notify: impl FnMut(&Notification)) -> Result<ExecOutcome, ExecError>` — spawn, capture both pipes on reader threads, fan the bytes out to every subscribed writer, relay unsubscribed streams to the parent, and wait. `notify` is called only when `notify_on_write` is set.
-- `struct ExecOutcome { exit_code: i32, data_loss: bool }` — a signal termination is reported as `128 + signal`. `data_loss` is true when a log write, a child-stream read, a reader thread, a parent flush, or a writer finalization failed.
+- `struct ExecOutcome { exit_code: i32, data_loss: bool }` — on Unix a signal termination is reported as `128 + signal`; Windows has no signals, and the child's 32-bit exit status is carried unchanged, so a terminated process is indistinguishable from one that exited with the same status. `data_loss` is true when a log write, a child-stream read, a reader thread, a parent flush, or a writer finalization failed.
 - `enum Notification { WritingToLog { path, stream }, WroteToLog { path } }` — the immediate and deferred forms of the write notice.
-- `enum ExecError { Io, Spawn { source }, EmptyCommand, AmbiguousRedirection { path } }` — `Spawn` deliberately omits the failing program path, which is caller-controlled argv.
-- `safe_open(path: &Path) -> io::Result<File>` — open for writing, creating parent directories as needed.
+- `enum ExecError { Io, Spawn { source }, EmptyCommand, AmbiguousRedirection { path }, HostUnsupported }` — `Spawn` deliberately omits the failing program path, which is caller-controlled argv.
+- `safe_open(path: &Path) -> io::Result<File>` — open for writing, creating parent directories as needed. On Windows it refuses a colon in a path component before creating anything.
 
 ### `writer` module · `sec:execwrap:writer-module`
 
@@ -113,7 +119,7 @@ The writer has two modes, and the distinction is load-bearing:
 
 ## Error handling · `sec:execwrap:error-handling`
 
-`run` returns `ExecError` for setup failures only — pipe or file preparation (`Io`), an empty command vector (`EmptyCommand`), a spawn failure (`Spawn`), or ambiguous routing (`AmbiguousRedirection`). A non-zero child status is **not** an error; it arrives through `ExecOutcome::exit_code`.
+`run` returns `ExecError` for setup failures only — pipe or file preparation (`Io`), an empty command vector (`EmptyCommand`), a spawn failure (`Spawn`), ambiguous routing (`AmbiguousRedirection`), or several routes on Windows (`HostUnsupported`). A non-zero child status is **not** an error; it arrives through `ExecOutcome::exit_code`.
 
 Per-stream failures during the run do not abort it. A failed log write, read error, panicked reader thread, parent flush failure, or writer finalization error is logged through `tracing` and sets `ExecOutcome::data_loss`. Callers must treat a run with `data_loss` as failed even when the child exited 0.
 
@@ -131,4 +137,4 @@ Per-stream failures during the run do not abort it. A failed log write, read err
 
 `superloop-run-report` calls the library to launch, relay and wait for its child. Library tests exercise real child processes, capture bytes, signal outcomes, refusal before file creation and data-loss reporting without a command wrapper.
 
-The Linux integration suite requires a working `/dev/full` device to prove that a successful child can still lose captured output. Its data-loss test fails with that prerequisite named when the device is absent. The library uses Unix process APIs; this suite verifies Linux, and does not establish support for other Unix platforms.
+The Linux integration suite requires a working `/dev/full` device to prove that a successful child can still lose captured output. Its data-loss test fails with that prerequisite named when the device is absent. The library uses Unix process APIs there; the suite verifies Linux, and does not establish support for other Unix platforms. On Windows the library uses the standard library alone, and the suite runs its children through `cmd` and provokes data loss with a file lock instead of `/dev/full`.

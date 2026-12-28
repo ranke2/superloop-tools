@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use crate::host::resolved;
+
 /// Resolve the nearest plausible repository root below an exclusive boundary.
 ///
 /// The boundary applies when it is a lexical prefix of `cwd`, including when
@@ -10,12 +12,21 @@ use std::path::{Path, PathBuf};
 /// implausible entry or no entry leaves `cwd` unchanged.
 /// A relative or empty `cwd` is returned unchanged without probing the
 /// filesystem.
+/// Both paths are compared in the host's resolved spelling; under Unix that is
+/// the given one.
 #[must_use]
 pub fn project_root(cwd: &Path, boundary: Option<&Path>) -> PathBuf {
     if !cwd.is_absolute() {
         return cwd.to_path_buf();
     }
-    let boundary = boundary.filter(|boundary| cwd.starts_with(boundary));
+    // A root that cannot be resolved keeps its spelling here; its key is refused.
+    let spelled = |path: &Path| resolved(path).unwrap_or_else(|_| path.to_path_buf());
+    let cwd = spelled(cwd);
+    let cwd = cwd.as_path();
+    let boundary = boundary.map(spelled);
+    let boundary = boundary
+        .as_deref()
+        .filter(|boundary| cwd.starts_with(boundary));
     cwd.ancestors()
         .take_while(|ancestor| boundary.is_none_or(|boundary| *ancestor != boundary))
         .find_map(|ancestor| match repository_marker(ancestor) {

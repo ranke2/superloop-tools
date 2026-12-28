@@ -9,6 +9,7 @@ pkg_execute_command_rust = files(
   'src/checks/hygiene.rs',
   'src/checks/compute.rs',
   'src/policy.rs',
+  'src/posix.rs',
   'src/rubric.rs',
   'src/snapshot.rs',
   'src/triage.rs',
@@ -28,6 +29,7 @@ pkg_execute_command_rust = files(
   'tests/triage.rs',
   'tests/learning.rs',
   'tests/process.rs',
+  'tests/posix.rs',
 )
 pkg_execute_command_prose = files('README.md')
 pkg_execute_command_toml = []

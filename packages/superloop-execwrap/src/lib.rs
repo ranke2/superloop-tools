@@ -3,9 +3,8 @@
 use std::ffi::OsString;
 use std::fs::{File, create_dir_all};
 use std::io::{self, Read, Write};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
@@ -67,6 +66,14 @@ pub enum ExecError {
         /// Conflicting output path.
         path: PathBuf,
     },
+
+    /// Several routes were configured on a host where the standard
+    /// library exposes no stable file identity, so whether two of them
+    /// name one file cannot be decided. Returned on Windows only.
+    #[error(
+        "host-unsupported: superloop-execwrap requires file identity to separate multiple redirection routes"
+    )]
+    HostUnsupported,
 }
 
 /// User-provided routing configuration.
@@ -114,6 +121,7 @@ enum RouteKind {
 struct FileSpec {
     path: PathBuf,
     kind: RouteKind,
+    #[cfg(unix)]
     identity: FileIdentity,
 }
 
@@ -152,6 +160,7 @@ struct FileSpec {
 /// preflight guard against configuration mistakes and nothing more.
 /// It is a package-local correctness measure, never a
 /// repository-wide filesystem security claim.
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum FileIdentity {
     /// The target exists: device and inode numbers (symlinks
@@ -164,8 +173,10 @@ enum FileIdentity {
 
 /// Bound on manual resolution of dangling symlink chains, matching
 /// the kernel's nested-link limit behind `ELOOP`.
+#[cfg(unix)]
 const SYMLINK_FOLLOW_LIMIT: usize = 40;
 
+#[cfg(unix)]
 fn file_identity(path: &Path) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -213,6 +224,7 @@ fn file_identity(path: &Path) -> io::Result<FileIdentity> {
 }
 
 /// Identity of a target that does not exist and is not a symlink.
+#[cfg(unix)]
 fn pending_identity(path: &Path) -> io::Result<FileIdentity> {
     let file_name = path
         .file_name()
@@ -241,6 +253,7 @@ fn pending_identity(path: &Path) -> io::Result<FileIdentity> {
 /// to a purely lexical form when any component is missing — would let
 /// two routes through a symlinked existing ancestor with directories
 /// still to be created below it register as distinct identities.
+#[cfg(unix)]
 fn resolve_pending_directory(path: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
 
@@ -286,6 +299,9 @@ fn resolve_pending_directory(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// The configured routes, each with the filesystem identity that keeps
+/// two of them from naming one file.
+#[cfg(unix)]
 fn collect_file_specs(cfg: &RoutingConfig) -> Result<Vec<FileSpec>, ExecError> {
     let candidates = [
         (cfg.redirect.as_ref(), RouteKind::CombinedRaw),
@@ -313,6 +329,75 @@ fn collect_file_specs(cfg: &RoutingConfig) -> Result<Vec<FileSpec>, ExecError> {
     Ok(specs)
 }
 
+/// The configured route, when there is at most one.
+///
+/// Windows volumes hold the same aliases (hard links, reparse points)
+/// and add case-insensitive and short names, while the standard
+/// library's volume serial and file index are not stable. Distinctness
+/// of two routes is therefore refused rather than guessed from their
+/// spelling. A single route has nothing to alias; its name is checked
+/// and its target is only stat'ed.
+#[cfg(windows)]
+fn collect_file_specs(cfg: &RoutingConfig) -> Result<Vec<FileSpec>, ExecError> {
+    let candidates = [
+        (cfg.redirect.as_ref(), RouteKind::CombinedRaw),
+        (cfg.redirect_prefixed.as_ref(), RouteKind::CombinedPrefixed),
+        (cfg.redirect_output.as_ref(), RouteKind::StdoutOnly),
+        (cfg.redirect_error.as_ref(), RouteKind::StderrOnly),
+    ];
+
+    let specs: Vec<FileSpec> = candidates
+        .into_iter()
+        .filter_map(|(maybe_path, kind)| {
+            maybe_path.map(|path| FileSpec {
+                path: path.clone(),
+                kind,
+            })
+        })
+        .collect();
+    if specs.len() > 1 {
+        return Err(ExecError::HostUnsupported);
+    }
+    for spec in &specs {
+        refuse_stream_name(&spec.path)?;
+        match std::fs::metadata(&spec.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if spec.path.file_name().is_none() {
+                    return Err(ExecError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "redirection path has no file name",
+                    )));
+                }
+            }
+            Err(error) => return Err(ExecError::Io(error)),
+            Ok(_) => {}
+        }
+    }
+    Ok(specs)
+}
+
+/// Refuse a path whose components contain a colon.
+///
+/// Windows reads `run-12:30.log` as the alternate data stream `30.log`
+/// of a file `run-12`: opening it succeeds, the visible file stays
+/// empty, and the log is lost on a copy to a volume without streams. A
+/// drive prefix is not a normal component and stays allowed.
+#[cfg(windows)]
+fn refuse_stream_name(path: &Path) -> io::Result<()> {
+    use std::path::Component;
+
+    let has_colon = path.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.as_encoded_bytes().contains(&b':'))
+    });
+    if has_colon {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "name-not-representable: a redirection path component contains a colon",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a routing configuration before any side effect.
 ///
 /// Targets are only stat'ed — nothing is opened, created, or
@@ -323,7 +408,10 @@ fn collect_file_specs(cfg: &RoutingConfig) -> Result<Vec<FileSpec>, ExecError> {
 ///
 /// Returns [`ExecError::AmbiguousRedirection`] when one file — by
 /// filesystem identity, not merely lexical path equality — is
-/// configured for multiple routing kinds.
+/// configured for multiple routing kinds. On Windows, returns
+/// [`ExecError::HostUnsupported`] when more than one route is configured.
+/// Returns [`ExecError::Io`] when a target cannot be examined or has no
+/// file name, and on Windows when a path component contains a colon.
 pub fn preflight_routing(cfg: &RoutingConfig) -> Result<(), ExecError> {
     collect_file_specs(cfg).map(|_specs| ())
 }
@@ -333,7 +421,11 @@ pub fn preflight_routing(cfg: &RoutingConfig) -> Result<(), ExecError> {
 /// # Errors
 ///
 /// Returns the underlying I/O error from directory creation or file open.
+/// On Windows, refuses a path component containing a colon before
+/// creating anything, because it would name an alternate data stream.
 pub fn safe_open(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    refuse_stream_name(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -355,7 +447,9 @@ pub enum Notification {
 /// Outcome of running the wrapped command.
 #[derive(Debug, Clone)]
 pub struct ExecOutcome {
-    /// Numeric exit code. Signal terminations are reported as `128 + signal`.
+    /// Numeric exit code. On Unix, signal terminations are reported as
+    /// `128 + signal`. Windows has no signals: the process's 32-bit exit
+    /// status is carried unchanged, so an exception status is negative.
     pub exit_code: i32,
     /// True when captured output may be incomplete: a log-file write,
     /// a child-stream read, or a writer finalization failed. Callers
@@ -380,11 +474,7 @@ pub struct ExecOutcome {
 ///
 /// Panics if the child's stdout/stderr pipes cannot be taken after being
 /// configured as piped, which should never happen.
-#[allow(
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    clippy::option_if_let_else
-)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn run(
     command: &[OsString],
     cfg: &RoutingConfig,
@@ -580,19 +670,37 @@ pub fn run(
 
     let status = child.wait().map_err(ExecError::Io)?;
 
-    let exit_code = if let Some(code) = status.code() {
-        code
-    } else if let Some(signal) = status.signal() {
-        128 + signal
-    } else {
-        1
-    };
+    let exit_code = exit_code(status);
 
     tracing::debug!(exit_code, data_loss, "child exited");
     Ok(ExecOutcome {
         exit_code,
         data_loss,
     })
+}
+
+/// Exit code of a finished child, with a signal termination as
+/// `128 + signal`.
+#[cfg(unix)]
+#[allow(clippy::option_if_let_else)]
+fn exit_code(status: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(signal) = status.signal() {
+        128 + signal
+    } else {
+        1
+    }
+}
+
+/// Exit code of a finished child. Every Windows process ends with a
+/// status value, including one that was terminated, so no signal is
+/// translated.
+#[cfg(windows)]
+fn exit_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
 }
 
 struct FileWriter {

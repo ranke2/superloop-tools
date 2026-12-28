@@ -30,13 +30,9 @@ struct DestinationIdentity(std::path::PathBuf);
 ///
 /// # Errors
 ///
-/// Returns the working-directory read failure for a relative path.
+/// Returns the failure of [`absolute_destination`].
 fn destination_identity(path: &std::path::Path) -> io::Result<DestinationIdentity> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
+    let absolute = absolute_destination(path)?;
 
     let mut normalized = std::path::PathBuf::new();
     for component in absolute.components() {
@@ -51,6 +47,92 @@ fn destination_identity(path: &std::path::Path) -> io::Result<DestinationIdentit
         }
     }
     Ok(DestinationIdentity(normalized))
+}
+
+/// Make a destination absolute by joining it to the working directory.
+///
+/// # Errors
+///
+/// Returns the working-directory read failure for a relative path.
+#[cfg(not(windows))]
+fn absolute_destination(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+/// Make a destination absolute by the host's own name rules and give
+/// the spellings that Windows takes for one name one form.
+///
+/// The host resolves a path relative to a drive against that drive's
+/// working directory and drops the dots and spaces that end a name; a
+/// verbatim path keeps them. The verbatim prefix of a drive or share
+/// is then removed and letter case is folded. The result serves the
+/// comparison alone and is never opened. No file is accessed.
+///
+/// # Errors
+///
+/// Returns the working-directory read failure for a relative path, or
+/// the host's refusal of an empty path or one with a NUL.
+#[cfg(windows)]
+fn absolute_destination(path: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::{Component, Prefix};
+
+    let absolute = std::path::absolute(path)?;
+    let mut components = absolute.components();
+    let plain = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                PathBuf::from(format!("{}:", char::from(drive))).join(components.as_path())
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                let mut root = OsString::from(r"\\");
+                root.push(server);
+                root.push(r"\");
+                root.push(share);
+                PathBuf::from(root).join(components.as_path())
+            }
+            _ => absolute,
+        },
+        _ => absolute,
+    };
+    let folded = plain
+        .as_os_str()
+        .encode_wide()
+        .map(fold_name_unit)
+        .collect::<Vec<_>>();
+    Ok(PathBuf::from(OsString::from_wide(&folded)))
+}
+
+/// Fold the letter case of one UTF-16 unit of a Windows file name.
+///
+/// Windows compares names unit by unit, so a mapping to several
+/// characters does not apply, and no other letter equals an ASCII one.
+/// The standard library's mapping pairs a few letters that the host keeps
+/// apart, such as the two small sigmas; such names are refused as one.
+#[cfg(windows)]
+fn fold_name_unit(unit: u16) -> u16 {
+    let Some(letter) = char::from_u32(u32::from(unit)) else {
+        return unit;
+    };
+    let mut upper = letter.to_uppercase();
+    let upper = match (upper.next(), upper.next()) {
+        (Some(only), None) => only,
+        _ => letter,
+    };
+    let mut lower = upper.to_lowercase();
+    let lower = match (lower.next(), lower.next()) {
+        (Some(only), None) => only,
+        _ => upper,
+    };
+    if lower.is_ascii() && !letter.is_ascii() {
+        return unit;
+    }
+    u16::try_from(u32::from(lower)).unwrap_or(unit)
 }
 
 /// Two output roles named one destination.
@@ -69,7 +151,8 @@ pub enum OutputValidationError {
     /// Two output roles have the same lexical identity.
     #[error(transparent)]
     AliasedOutputs(#[from] AliasedOutputs),
-    /// The process working directory could not be read for a relative path.
+    /// The process working directory could not be read for a relative path,
+    /// or Windows could not make the path absolute.
     #[error("resolving the working directory failed")]
     WorkingDirectory(#[source] io::Error),
 }
@@ -82,7 +165,9 @@ pub enum OutputValidationError {
 /// The comparison is lexical. It catches two roles naming one
 /// destination — including through `.` and `..` spellings — and makes
 /// no claim about host-level aliasing or about the destination staying
-/// put afterwards.
+/// put afterwards. On Windows, spellings that differ in letter case, in
+/// the dots and spaces that end a name, or in a verbatim prefix name
+/// one destination too.
 ///
 /// # Errors
 ///
@@ -296,7 +381,8 @@ pub enum BatchPublicationError {
     #[error(transparent)]
     AliasedOutputs(#[from] AliasedOutputs),
 
-    /// A relative destination could not be resolved against the working directory.
+    /// A relative destination could not be resolved against the working directory,
+    /// or Windows could not make a destination absolute.
     #[error("resolving the working directory failed")]
     WorkingDirectory(#[source] io::Error),
 

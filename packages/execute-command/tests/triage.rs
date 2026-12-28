@@ -33,6 +33,7 @@ fn command_domain_source_has_no_ambient_effects() {
             "std::net",
             "std::env",
             "std::process",
+            "std::path",
             "core::fs",
             "core::net",
             "core::env",

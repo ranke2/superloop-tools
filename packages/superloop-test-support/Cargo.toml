@@ -12,8 +12,16 @@ rust-version.workspace = true
 tier = 0
 release-group = "test-support"
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
+tempfile.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+# Development-only stand-in for external programs; never installed.
+[[bin]]
+name = "superloop-test-stand-in"
+path = "src/stand_in_main.rs"
