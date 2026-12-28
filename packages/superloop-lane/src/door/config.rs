@@ -1,5 +1,6 @@
 //! Loop-maintained model configuration; registry grants remain unchanged.
 
+use crate::account::Account;
 use crate::error::LaneError;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,36 @@ pub(super) fn workspace_deadline_ms(value: &Value) -> Result<u64, LaneError> {
         .ok_or_else(|| refusal("workspace_deadline_ms must be 60000..86400000"))
 }
 
+/// Whether a configured host path is absolute.
+#[cfg(unix)]
+fn host_path(path: &Path) -> bool {
+    path.is_absolute()
+}
+
+/// Whether a configured host path starts at a drive root and names only what the host
+/// stores as written. Network, device and stream forms would reach another object.
+#[cfg(windows)]
+fn host_path(path: &Path) -> bool {
+    path.to_str().is_some_and(crate::settings::plain_absolute)
+}
+
+/// Check that only the owner can replace the entry, and that it is a word of a child's
+/// arguments.
+#[cfg(unix)]
+fn check_entry(entry: &Path, owner: Account) -> Result<(), LaneError> {
+    crate::pinned::owner_executable_word(entry, owner).map(drop)
+}
+
+/// Check that only the owner, the host and its administrators can replace the entry,
+/// and that it is a drive path in Unicode.
+#[cfg(windows)]
+fn check_entry(entry: &Path, owner: Account) -> Result<(), LaneError> {
+    if !host_path(entry) {
+        return Err(refusal("registered entry_bin must be a path on a drive"));
+    }
+    crate::pinned::owner_executable(entry, owner)
+}
+
 fn refusal(detail: impl Into<String>) -> LaneError {
     LaneError::input("door-agent-configuration", detail)
 }
@@ -83,11 +114,14 @@ pub fn read(owner_home: &Path, loop_name: &str, entry: Option<&Path>) -> Result<
         .join(".config/loops")
         .join(loop_name)
         .join("door.toml");
-    let owner = nix::unistd::Uid::effective().as_raw();
+    #[cfg(unix)]
+    let owner = crate::account::caller();
+    #[cfg(windows)]
+    let owner = Account::Owner;
     let bytes = crate::pinned::read_private(owner_home, &path, owner, 0o600, 65_536)?;
     let mut value = parse(&bytes)?;
     let entry = entry.ok_or_else(|| refusal("registered entry_bin is absent"))?;
-    crate::pinned::owner_executable_word(entry, owner)?;
+    check_entry(entry, owner)?;
     let registry = loop_home::load_registry(&loop_home::registry_path(None, owner_home))
         .map_err(|e| refusal(e.message()))?;
     let row = registry
@@ -129,7 +163,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, LaneError> {
             .and_then(toml::Value::as_str)
             .ok_or_else(|| refusal(format!("{key} is absent")))?;
         let path = PathBuf::from(value);
-        if !path.is_absolute()
+        if !host_path(&path)
             || path.components().any(|part| {
                 matches!(
                     part,
@@ -198,7 +232,7 @@ pub fn runner(
     value: &Value,
     owner_home: &Path,
     loop_name: &str,
-    loop_uid: Option<u32>,
+    loop_uid: Option<super::agent::LoopIdentity>,
 ) -> Result<super::agent::CodexRunner, LaneError> {
     const KEYS: [&str; 10] = [
         "source",
@@ -231,7 +265,7 @@ pub fn runner(
         value[key]
             .as_str()
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+            .filter(|path| host_path(path))
             .ok_or_else(|| refusal(format!("installed {key} is invalid")))
     };
     for key in ["source", "rubric_root", "loop_home"] {
@@ -267,7 +301,97 @@ pub fn runner(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::pinned::fixtures::{file, folder, private, shared, system_program};
+    use loop_home::registry::Boundary;
+
+    fn source(rubric_root: &str, executable: &str) -> String {
+        format!("rubric_root = '{rubric_root}'\nexecutable = '{executable}'\nmodel = 'fixture'\n")
+    }
+
+    /// ´test:unit:windows-door-configuration-takes-drive-paths-only´
+    #[test]
+    fn windows_door_configuration_takes_drive_paths_only() {
+        const DRIVE: &str = r"D:\loops\alpha";
+        for path in [DRIVE, "d:/loops/alpha", r"D:\two words\codex.exe"] {
+            let value = parse(source(path, path).as_bytes()).expect("drive path");
+            assert_eq!(value["executable"], path);
+        }
+        for path in [
+            r"\\host\share\alpha",
+            r"\\?\D:\loops\alpha",
+            r"\\.\pipe\alpha",
+            r"D:alpha",
+            r"\loops\alpha",
+            "/loops/alpha",
+            "alpha",
+            r"D:\loops\..\alpha",
+            r"D:\loops\alpha:stream",
+            r"D:\loops\nul",
+            r"D:\loops\alpha.",
+        ] {
+            for text in [source(path, DRIVE), source(DRIVE, path)] {
+                let error = parse(text.as_bytes()).expect_err(path);
+                assert_eq!((error.status, error.kind), (2, "door-agent-configuration"));
+                assert!(error.detail.contains("absolute normalized path"), "{error}");
+            }
+            let mut installed = parse(source(DRIVE, DRIVE).as_bytes()).expect("source");
+            for key in ["source", "entry", "loop_home"] {
+                installed[key] = json!(DRIVE);
+            }
+            let build =
+                |value: &Value| runner(value, Path::new(DRIVE), "alpha", Some(Boundary::Owner));
+            build(&installed).expect("installed configuration");
+            for key in ["source", "rubric_root", "loop_home", "entry", "executable"] {
+                let mut foreign = installed.clone();
+                foreign[key] = json!(path);
+                let error = build(&foreign).expect_err(path);
+                assert_eq!(error.detail, format!("installed {key} is invalid"));
+            }
+        }
+    }
+
+    /// ´test:unit:windows-door-configuration-is-read-from-private-files´
+    #[test]
+    fn windows_door_configuration_is_read_from_private_files() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path();
+        let loops = folder(&folder(home, ".config", &private()), "loops", &private());
+        let alpha = folder(&loops, "alpha", &private());
+        file(
+            &loops,
+            "registry.toml",
+            &private(),
+            b"namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{ name = 'alpha', launch = 'work/alpha', boundary = 'owner' }]\n",
+        );
+        let text = source(r"D:\loops\alpha", r"D:\loops\codex.exe");
+        let path = file(&alpha, "door.toml", &private(), text.as_bytes());
+        let entry = system_program("cmd.exe");
+        let value = read(home, "alpha", Some(&entry)).expect("configuration");
+        assert_eq!(value["entry"], json!(entry));
+        let agent = runner(&value, home, "alpha", Some(Boundary::Owner)).expect("runner");
+        assert!(
+            agent.private_home.starts_with(home) && agent.private_home.ends_with("private"),
+            "{}",
+            agent.private_home.display()
+        );
+
+        let script = file(&alpha, "entry.cmd", &private(), b"exit /b 0\r\n");
+        let error = read(home, "alpha", Some(&script)).expect_err("script as entry");
+        assert_eq!((error.status, error.kind), (2, "owner-program"));
+        let error = read(home, "alpha", None).expect_err("absent entry");
+        assert_eq!(error.kind, "door-agent-configuration");
+
+        std::fs::remove_file(&path).expect("remove private file");
+        file(&alpha, "door.toml", &shared(), text.as_bytes());
+        let error = read(home, "alpha", Some(&entry)).expect_err("file with a reader");
+        assert_eq!((error.status, error.kind), (2, "protected-file"));
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;

@@ -1,17 +1,37 @@
-//! Bounded driver evidence read inside the descriptor-bound private namespace.
+//! Bounded driver evidence, on Unix read inside the descriptor-bound private namespace.
 
 use std::fs::File;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path};
+#[cfg(windows)]
+use std::{os::windows::io::AsHandle as _, time::UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::fstat;
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access::verify_only_trusted_can_replace,
+    dir::{Access, identity},
+};
 
-use crate::{build, error::LaneError, home};
+use crate::account::Account;
+#[cfg(unix)]
+use crate::build;
+use crate::held::HeldDir;
+#[cfg(windows)]
+use crate::held::{dir_error, host_error};
+#[cfg(windows)]
+use crate::{account::caller, host_refusal::refused, pinned::trusted};
+use crate::{error::LaneError, home};
 
 fn invalid() -> LaneError {
     LaneError::input(
@@ -36,6 +56,7 @@ fn private_error(detail: impl Into<String>) -> LaneError {
 }
 
 /// Read the report through the same pinned namespace entry as settlement.
+#[cfg(unix)]
 pub(crate) fn read(owner_home: &Path, record: &Value) -> Result<Value, LaneError> {
     #[cfg(test)]
     if FIXTURE_READER.with(std::cell::Cell::get) {
@@ -44,6 +65,7 @@ pub(crate) fn read(owner_home: &Path, record: &Value) -> Result<Value, LaneError
     request(owner_home, record, false, false)
 }
 
+#[cfg(unix)]
 pub(super) fn read_for_retirement(owner_home: &Path, record: &Value) -> Result<Value, LaneError> {
     #[cfg(test)]
     if FIXTURE_READER.with(std::cell::Cell::get) {
@@ -52,6 +74,7 @@ pub(super) fn read_for_retirement(owner_home: &Path, record: &Value) -> Result<V
     request(owner_home, record, false, true)
 }
 
+#[cfg(unix)]
 pub(super) fn locks(owner_home: &Path, record: &Value) -> Result<Value, LaneError> {
     #[cfg(test)]
     if FIXTURE_READER.with(std::cell::Cell::get) {
@@ -60,6 +83,55 @@ pub(super) fn locks(owner_home: &Path, record: &Value) -> Result<Value, LaneErro
     request(owner_home, record, true, true)
 }
 
+/// Read the report of the last round in the calling process.
+#[cfg(windows)]
+pub(crate) fn read(owner_home: &Path, record: &Value) -> Result<Value, LaneError> {
+    read_current(owner_home, record, false)
+}
+
+/// Read the report of the last round of a record that a retirement can still convert.
+#[cfg(windows)]
+pub(super) fn read_for_retirement(owner_home: &Path, record: &Value) -> Result<Value, LaneError> {
+    read_current(owner_home, record, true)
+}
+
+/// Refuse to observe the locks of a retired run.
+#[cfg(windows)]
+pub(super) fn locks(_owner_home: &Path, _record: &Value) -> Result<Value, LaneError> {
+    Err(refused("driver locks", "a reader of retirement evidence"))
+}
+
+/// Compare the record with the published one and read its last round's report.
+///
+/// The record's bytes and the round's directory belong to the owner alone, so no second
+/// identity reads them.
+#[cfg(windows)]
+fn read_current(_owner_home: &Path, record: &Value, retirement: bool) -> Result<Value, LaneError> {
+    let owner = caller();
+    let run = record["run"].as_str().ok_or_else(invalid)?;
+    let directory = Path::new(record["plan"]["driver_dir"].as_str().ok_or_else(invalid)?);
+    let root = directory.parent().ok_or_else(invalid)?;
+    if !crate::valid_run_name(run)
+        || loop_home::validate_name(record["loop"].as_str().ok_or_else(invalid)?).is_err()
+        || record["plan"]["driver_dir"] != json!(root.join(run))
+    {
+        return Err(private_error(
+            "reservation names no plain loop, run and driver directory of the run",
+        ));
+    }
+    let runs = home::pin_parent(root, owner)?;
+    let (current, _) = if retirement {
+        super::checkout::read_record_bound_for_conversion(&runs, run, owner)?
+    } else {
+        super::checkout::read_record_bound(&runs, run, owner)?
+    };
+    if current != *record {
+        return Err(private_error("reservation changed before the report read"));
+    }
+    read_bound(&runs, root, record, owner)
+}
+
+#[cfg(unix)]
 fn request(
     owner_home: &Path,
     record: &Value,
@@ -119,29 +191,29 @@ fn request(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static FIXTURE_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct FixtureReader(bool);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl FixtureReader {
     pub(crate) fn enter() -> Self {
         Self(FIXTURE_READER.with(|enabled| enabled.replace(true)))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for FixtureReader {
     fn drop(&mut self) {
         FIXTURE_READER.with(|enabled| enabled.set(self.0));
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_read(record: &Value) -> Result<Value, LaneError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let last = record["rounds"]
@@ -158,6 +230,7 @@ pub(crate) fn fixture_read(record: &Value) -> Result<Value, LaneError> {
     read_directory(&held.into(), directory, last, owner)
 }
 
+#[cfg(unix)]
 pub(super) fn private_argv(
     home: &Path,
     loop_name: &str,
@@ -179,6 +252,7 @@ pub(super) fn private_argv(
 ///
 /// # Errors
 /// Refuses missing namespace authority, changed reservations or invalid report evidence.
+#[cfg(unix)]
 pub fn private(args: &[String]) -> Result<Value, LaneError> {
     let locks = args.last().is_some_and(|word| word == "--locks");
     let retirement = locks || args.last().is_some_and(|word| word == "--retirement");
@@ -243,6 +317,7 @@ pub fn private(args: &[String]) -> Result<Value, LaneError> {
     })
 }
 
+#[cfg(unix)]
 pub(super) fn decode(output: &str, record: &Value) -> Result<Value, LaneError> {
     if output.len() > 16_384 {
         return Err(private_error("private report exceeds its bound"));
@@ -287,6 +362,7 @@ pub(super) fn decode(output: &str, record: &Value) -> Result<Value, LaneError> {
     Ok(report.clone())
 }
 
+#[cfg(unix)]
 pub(super) fn valid_identity(identity: &Value) -> bool {
     const KEYS: [&str; 8] = [
         "device",
@@ -333,10 +409,10 @@ fn valid_fields(fields: &Value, last: &Value) -> bool {
 }
 
 pub(super) fn read_bound(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     root: &Path,
     record: &Value,
-    loop_uid: u32,
+    loop_uid: Account,
 ) -> Result<Value, LaneError> {
     let last = record["rounds"]
         .as_array()
@@ -351,6 +427,74 @@ pub(super) fn read_bound(
     read_directory(&held, directory, last, loop_uid)
 }
 
+/// Descend to the round's directory, in which only the owner, the host and its
+/// administrators can replace anything.
+#[cfg(windows)]
+fn pin_directory(
+    runs: &HeldDir,
+    root: &Path,
+    directory: &Path,
+    owner: Account,
+) -> Result<HeldDir, LaneError> {
+    let relative = directory.strip_prefix(root).map_err(|_| invalid())?;
+    let trusted = trusted(owner)?;
+    let mut held: Option<HeldDir> = None;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid());
+        };
+        let next = held
+            .as_ref()
+            .unwrap_or(runs)
+            .open_dir(Path::new(name), Access::Read)
+            .map_err(|error| read_error(&dir_error(error)))?;
+        verify_only_trusted_can_replace(next.as_handle(), &trusted).map_err(|_| invalid())?;
+        held = Some(next);
+    }
+    held.ok_or_else(invalid)
+}
+
+#[cfg(windows)]
+pub(super) fn open_report(directory: &HeldDir, owner: Account) -> Result<File, LaneError> {
+    let file = directory
+        .open_file(Path::new("run-report.txt"), Access::Read)
+        .map_err(|error| read_error(&dir_error(error)))?;
+    let length = file.metadata().map_err(|error| read_error(&error))?.len();
+    if length > 4096 || verify_only_trusted_can_replace(file.as_handle(), &trusted(owner)?).is_err()
+    {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+/// What tells this state of the report from every other.
+#[cfg(unix)]
+fn report_identity(file: &File) -> Result<Value, LaneError> {
+    let meta = file.metadata().map_err(|error| read_error(&error))?;
+    Ok(
+        json!({"device":meta.dev(),"inode":meta.ino(),"uid":meta.uid(),"bytes":meta.len(),
+        "modified_seconds":meta.mtime(),"modified_nanoseconds":meta.mtime_nsec(),"changed_seconds":meta.ctime(),"changed_nanoseconds":meta.ctime_nsec()}),
+    )
+}
+
+/// What tells this state of the report from every other: volume and file number, length
+/// and time of the last write. The owner is not named, because no record stores one.
+#[cfg(windows)]
+fn report_identity(file: &File) -> Result<Value, LaneError> {
+    let meta = file.metadata().map_err(|error| read_error(&error))?;
+    let found = identity(file.as_handle()).map_err(|error| read_error(&host_error(error)))?;
+    let modified = meta
+        .modified()
+        .map_err(|error| read_error(&error))?
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid())?;
+    Ok(
+        json!({"file":found.to_string(),"bytes":meta.len(),"modified_seconds":modified.as_secs(),
+        "modified_nanoseconds":modified.subsec_nanos()}),
+    )
+}
+
+#[cfg(unix)]
 fn pin_directory(
     root_fd: &OwnedFd,
     root: &Path,
@@ -379,6 +523,7 @@ fn pin_directory(
     Ok(held)
 }
 
+#[cfg(unix)]
 pub(super) fn open_report(directory: &OwnedFd, owner: u32) -> Result<File, LaneError> {
     let fd = openat2(
         directory,
@@ -397,25 +542,19 @@ pub(super) fn open_report(directory: &OwnedFd, owner: u32) -> Result<File, LaneE
 }
 
 pub(super) fn read_directory(
-    held: &OwnedFd,
+    held: &HeldDir,
     directory: &Path,
     last: &Value,
-    owner: u32,
+    owner: Account,
 ) -> Result<Value, LaneError> {
     let file = open_report(held, owner)?;
-    let before = file.metadata().map_err(|error| read_error(&error))?;
-    let identity = |meta: &std::fs::Metadata| {
-        json!({"device":meta.dev(),"inode":meta.ino(),"uid":meta.uid(),"bytes":meta.len(),
-        "modified_seconds":meta.mtime(),"modified_nanoseconds":meta.mtime_nsec(),"changed_seconds":meta.ctime(),"changed_nanoseconds":meta.ctime_nsec()})
-    };
+    let before = report_identity(&file)?;
     let mut body = String::new();
     (&file)
         .take(4097)
         .read_to_string(&mut body)
         .map_err(|error| read_error(&error))?;
-    if body.len() > 4096
-        || identity(&before) != identity(&file.metadata().map_err(|error| read_error(&error))?)
-    {
+    if body.len() > 4096 || before != report_identity(&file)? {
         return Err(invalid());
     }
     let mut words = body.lines().last().unwrap_or_default().split_whitespace();
@@ -433,10 +572,10 @@ pub(super) fn read_directory(
     if !valid_fields(&fields, last) || fields["dir"] != json!(directory) {
         return Err(invalid());
     }
-    Ok(json!({"run_report":fields,"report_identity":identity(&before)}))
+    Ok(json!({"run_report":fields,"report_identity":before}))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -503,5 +642,139 @@ mod tests {
         let last = json!({"step":"dispatch","driver_dir":directory});
         read_directory(&held, &directory, &last, Uid::effective().as_raw())
             .expect("host reader accepts bounded report");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+
+    use super::{read_bound, read_current};
+    use crate::account::Account;
+    use crate::error::LaneError;
+    use crate::held::HeldDir;
+    use crate::pinned::fixtures::{file, folder, junction, open_to_stranger, private};
+
+    fn round(root: &Path) -> (PathBuf, Value) {
+        let rule = private().for_subtree();
+        let step = folder(&folder(root, "r", &rule), "dispatch", &rule);
+        let record = json!({"run":"r","rounds":[{"step":"dispatch","driver_dir":step}]});
+        (step, record)
+    }
+
+    fn line(step: &Path) -> String {
+        format!(
+            "RUN-REPORT lane=dispatch exit=1 verdict=FAILED dir={}\n",
+            step.display()
+        )
+    }
+
+    fn read(root: &Path, record: &Value) -> Result<Value, LaneError> {
+        let runs = HeldDir::open_root(root).expect("held runs root");
+        read_bound(&runs, root, record, Account::Owner)
+    }
+
+    /// ´test:unit:windows-driver-report-binds-its-round-and-names-no-account´
+    #[test]
+    fn windows_driver_report_binds_its_round_and_names_no_account() {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let root = fixture.path();
+        let (step, record) = round(root);
+        assert_eq!(
+            read(root, &record).expect_err("absent report").kind,
+            "repin-door-state"
+        );
+        let path = file(&step, "run-report.txt", &private(), line(&step).as_bytes());
+        let report = read(root, &record).expect("report");
+        assert_eq!(report["run_report"]["exit"], "1");
+        let keys = report["report_identity"]
+            .as_object()
+            .expect("identity")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            ["bytes", "file", "modified_nanoseconds", "modified_seconds"]
+        );
+
+        let other = line(&step).replace("lane=dispatch", "lane=review");
+        for bytes in [other, line(&step).repeat(100)] {
+            std::fs::write(&path, bytes).expect("changed report");
+            let error = read(root, &record).expect_err("refused report");
+            assert_eq!((error.status, error.kind), (2, "repin-door-state"));
+        }
+    }
+
+    /// ´test:unit:windows-driver-report-belongs-to-the-published-record-of-its-run´
+    #[test]
+    fn windows_driver_report_belongs_to_the_published_record_of_its_run() {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let root = fixture.path();
+        let (step, mut record) = round(root);
+        file(&step, "run-report.txt", &private(), line(&step).as_bytes());
+        record["schema"] = json!(1);
+        record["host"] = json!("windows");
+        record["rounds"][0]["reply_designation"] = json!({"state":"unmeasured"});
+        record["loop"] = json!("alpha");
+        record["plan"] = json!({"engine":"confined","driver_dir":root.join("r")});
+        let publish = |record: &Value| {
+            let bytes = serde_json::to_vec(record).expect("record bytes");
+            std::fs::write(root.join(".reservation-r.json"), bytes).expect("record");
+        };
+        file(root, ".reservation-r.json", &private(), b"");
+        publish(&record);
+        assert_eq!(
+            read_current(root, &record, false).expect("report"),
+            read(root, &record).expect("bound report")
+        );
+
+        let refusal = |record: &Value| {
+            let error = read_current(root, record, false).expect_err("another record");
+            assert_eq!((error.status, error.kind), (2, "driver-report-private"));
+            error.detail
+        };
+        let mut changed = record.clone();
+        changed["phase"] = json!("settled");
+        assert!(refusal(&changed).contains("changed before"));
+        for (key, value) in [
+            ("loop", json!("../alpha")),
+            ("run", json!("../r")),
+            (
+                "plan",
+                json!({"engine":"confined","driver_dir":root.join("other")}),
+            ),
+        ] {
+            let mut other = record.clone();
+            other[key] = value;
+            publish(&other);
+            assert!(refusal(&other).contains("names no plain"), "{key}");
+        }
+    }
+
+    /// ´test:unit:windows-driver-report-of-another-writer-is-refused´
+    #[test]
+    fn windows_driver_report_of_another_writer_is_refused() {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let root = fixture.path();
+        let (step, record) = round(root);
+        let path = file(&step, "run-report.txt", &private(), line(&step).as_bytes());
+        read(root, &record).expect("the owner's report");
+        open_to_stranger(&path);
+        read(root, &record).expect_err("a foreign writer");
+
+        std::fs::remove_file(&path).expect("remove report");
+        junction(&path, root);
+        assert_eq!(
+            read(root, &record).expect_err("a link").kind,
+            "repin-door-uncertain"
+        );
+        let outside = json!({"run":"r","rounds":[{"step":"dispatch","driver_dir":root}]});
+        assert_eq!(
+            read(root, &outside).expect_err("outside the run").kind,
+            "repin-door-state"
+        );
     }
 }

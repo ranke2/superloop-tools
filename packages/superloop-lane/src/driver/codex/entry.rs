@@ -46,36 +46,49 @@ fn run_main(
         "injected panic before argument handling"
     );
 
+    #[cfg(windows)]
+    if let Some((config, refusal)) = super::invocation_refusal(&arguments) {
+        publish_resume_diagnostic(format!("{}: {refusal}\n", backend.name()).as_bytes());
+        let wall = started.elapsed().as_secs();
+        let result = fallback_report(2, config.budget(), config.name(), "unknown", wall);
+        publish_result(&result, backend.name());
+        return ExitCode::from(2);
+    }
+
     let directory_error = directory_diagnostic(&arguments);
     let priority_root = super::super::invocation_runs_root(&arguments);
     let config = match parse_args(arguments) {
         Ok(config) => config,
         Err(error) => {
-            let result = error
-                .refusal_diagnostic(backend.name())
-                .or(directory_error)
-                .map_or_else(
-                    || {
-                        fallback_result(
-                            2,
-                            error.budget(),
-                            usage_diagnostic(backend.name()),
-                            "unknown",
-                            "unknown",
-                            started.elapsed().as_secs(),
-                        )
-                    },
-                    |diagnostic| {
-                        publish_resume_diagnostic(&diagnostic);
-                        fallback_report(
-                            2,
-                            error.budget(),
-                            "unknown",
-                            "unknown",
-                            started.elapsed().as_secs(),
-                        )
-                    },
-                );
+            let refusal = error.refusal_diagnostic(backend.name());
+            // The lifecycle judges the spelling of a resume directory first. An operand
+            // that is relative or names no directory keeps its usage answer.
+            #[cfg(windows)]
+            let refusal = refusal.filter(|line| {
+                directory_error.is_none() || !line.starts_with(b"codex-lane: host-unsupported: ")
+            });
+            let result = refusal.or(directory_error).map_or_else(
+                || {
+                    fallback_result(
+                        2,
+                        error.budget(),
+                        usage_diagnostic(backend.name()),
+                        "unknown",
+                        "unknown",
+                        started.elapsed().as_secs(),
+                    )
+                },
+                |diagnostic| {
+                    publish_resume_diagnostic(&diagnostic);
+                    fallback_report(
+                        2,
+                        error.budget(),
+                        "unknown",
+                        "unknown",
+                        started.elapsed().as_secs(),
+                    )
+                },
+            );
             publish_result(&result, backend.name());
             return ExitCode::from(2);
         }
@@ -115,10 +128,9 @@ fn run_main(
 }
 
 fn directory_diagnostic(arguments: &[std::ffi::OsString]) -> Option<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt as _;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
-        let bytes = argument.as_bytes();
+        let bytes = argument.as_encoded_bytes();
         if bytes == b"--" || bytes == b"-" || !bytes.starts_with(b"-") {
             break;
         }
@@ -133,7 +145,7 @@ fn directory_diagnostic(arguments: &[std::ffi::OsString]) -> Option<Vec<u8>> {
                 continue;
             }
             let value = if index + 1 < bytes.len() {
-                std::ffi::OsStr::from_bytes(&bytes[index + 1..])
+                attached_value(argument, index + 1)?
             } else if let Some(value) = arguments.next() {
                 value.as_os_str()
             } else {
@@ -150,6 +162,22 @@ fn directory_diagnostic(arguments: &[std::ffi::OsString]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// The value attached to a short option, as the bytes after the option letter.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the Windows sibling refuses text it cannot split
+fn attached_value(argument: &std::ffi::OsStr, start: usize) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt as _;
+    Some(std::ffi::OsStr::from_bytes(&argument.as_bytes()[start..]))
+}
+
+/// The value attached to a short option, split as Unicode text. An argument that
+/// is not Unicode, or whose option is no ASCII letter, has none here; the option
+/// parser refuses it by name.
+#[cfg(windows)]
+fn attached_value(argument: &std::ffi::OsStr, start: usize) -> Option<&std::ffi::OsStr> {
+    argument.to_str()?.get(start..).map(std::ffi::OsStr::new)
 }
 
 fn publish_result(result: &super::LaneResult, backend_name: &str) {
@@ -172,4 +200,38 @@ fn publish_resume_diagnostic(diagnostic: &[u8]) {
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|_panic| {}));
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+
+    use super::directory_diagnostic;
+
+    /// # Panics
+    /// Panics if an attached directory is cut or an existing one is refused.
+    /// ´test:unit:windows-attached-run-directories-are-named-whole´
+    #[test]
+    fn windows_attached_run_directories_are_named_whole() {
+        let named = directory_diagnostic(&["-dLäufe eins".into()]).expect("relative directory");
+        assert_eq!(
+            String::from_utf8(named).expect("UTF-8 diagnostic"),
+            "codex-lane: usage_error: -d received \"Läufe eins\"; expected an absolute existing run directory\n"
+        );
+        let mut present = OsString::from("-d");
+        present.push(std::env::temp_dir());
+        assert_eq!(directory_diagnostic(&[present]), None);
+    }
+
+    /// # Panics
+    /// Panics if text without a letter boundary is split or replaced.
+    /// ´test:unit:windows-unsplittable-arguments-carry-no-directory´
+    #[test]
+    fn windows_unsplittable_arguments_carry_no_directory() {
+        let unpaired = OsString::from_wide(&[u16::from(b'-'), u16::from(b'd'), 0xd800]);
+        for argument in [unpaired, OsString::from("-ä")] {
+            assert_eq!(directory_diagnostic(&[argument]), None);
+        }
+    }
 }

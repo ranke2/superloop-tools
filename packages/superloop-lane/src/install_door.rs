@@ -1,5 +1,7 @@
 //! Install the pinned door input and service alongside the vendor generation.
 
+mod form;
+
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -16,6 +18,9 @@ use serde_json::{Value, json};
 
 use crate::error::LaneError;
 use crate::{build, home, install, pinned, settings::Settings};
+
+pub use form::DoorRequest;
+use form::{agent_admission_report, attempted, blocked, read_attempt, unfinished_attempt};
 
 const FILE_LIMIT: usize = 64 * 1024 * 1024;
 #[cfg(test)]
@@ -708,78 +713,6 @@ const fn private_mode_word(apply: bool, writable: bool) -> &'static str {
         "preview"
     } else {
         "dry-run"
-    }
-}
-
-#[derive(Clone)]
-pub struct DoorRequest {
-    pub loop_name: String,
-    pub dry_run: bool,
-    /// Explicit selection; an empty path means the option was omitted.
-    pub podman_bin: PathBuf,
-}
-
-impl DoorRequest {
-    /// Parse the exact public command form.
-    ///
-    /// # Errors
-    ///
-    /// Refuses extra or misplaced arguments.
-    pub fn parse(args: &[String]) -> Result<Self, LaneError> {
-        let [loop_name, rest @ ..] = args else {
-            return Err(LaneError::input(
-                "install-door-usage",
-                "install-door LOOP [--dry-run] [--podman-bin FILE]",
-            ));
-        };
-        let mut dry_run = false;
-        let mut podman_bin = None;
-        let mut words = rest.iter();
-        while let Some(word) = words.next() {
-            match word.as_str() {
-                "--dry-run" if !dry_run => dry_run = true,
-                "--podman-bin" => {
-                    let value =
-                        words
-                            .next()
-                            .filter(|value| !value.is_empty())
-                            .ok_or_else(|| {
-                                LaneError::input(
-                                    "install-door-usage",
-                                    "--podman-bin needs a nonempty value",
-                                )
-                            })?;
-                    if podman_bin.replace(PathBuf::from(value)).is_some() {
-                        return Err(LaneError::input(
-                            "install-door-usage",
-                            "--podman-bin repeated",
-                        ));
-                    }
-                }
-                other => {
-                    return Err(LaneError::input(
-                        "install-door-usage",
-                        format!("unexpected install-door argument {other}"),
-                    ));
-                }
-            }
-        }
-        loop_home::validate_name(loop_name)
-            .map_err(|error| LaneError::input("install-door-usage", error.message()))?;
-        Ok(Self {
-            loop_name: loop_name.clone(),
-            dry_run,
-            podman_bin: podman_bin.unwrap_or_default(),
-        })
-    }
-
-    fn selected_program(&self) -> Option<&Path> {
-        (!self.podman_bin.as_os_str().is_empty()).then_some(self.podman_bin.as_path())
-    }
-
-    fn program(&self) -> &Path {
-        self.selected_program()
-            .unwrap_or_else(|| Path::new("/usr/bin/podman"))
     }
 }
 
@@ -1675,12 +1608,6 @@ pub(crate) fn configuration_blocked_with_program(
     }
 }
 
-fn agent_admission_report(mut report: Value) -> Value {
-    let admission = crate::door::metadata::program_admission(&report["agent_metadata"]);
-    report["agent_program_admission"] = admission;
-    report
-}
-
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_with(
     owner_home: &Path,
@@ -1689,7 +1616,6 @@ pub(crate) fn run_with(
     service: &Path,
     fixture_group: Option<u32>,
 ) -> Result<Value, LaneError> {
-    const ATTEMPT_KEYS: [&str; 5] = ["schema", "phase", "loop", "from", "to"];
     let started = Instant::now();
     let owner = Uid::effective().as_raw();
     let group = nix::unistd::Gid::effective().as_raw();
@@ -1703,9 +1629,7 @@ pub(crate) fn run_with(
             Path::new("/usr/bin/podman"),
         )?
     {
-        return Ok(
-            json!({"schema":1,"command":"install-door","loop":request.loop_name,"dry_run":true,"blocked":true,"busy":holder,"actions":[],"changed":0,"wall_seconds":started.elapsed().as_secs_f64()}),
-        );
+        return Ok(blocked(request, &holder, started));
     }
     let lock = match install::lock_loop_config(&config, request.dry_run) {
         Ok(lock) => lock,
@@ -1718,9 +1642,7 @@ pub(crate) fn run_with(
                 Path::new("/usr/bin/podman"),
             );
             if request.dry_run {
-                return Ok(
-                    json!({"schema":1,"command":"install-door","loop":request.loop_name,"dry_run":true,"blocked":true,"busy":holder,"actions":[],"changed":0,"wall_seconds":started.elapsed().as_secs_f64()}),
-                );
+                return Ok(blocked(request, &holder, started));
             }
             return Err(LaneError::input(
                 "install-busy",
@@ -2018,21 +1940,7 @@ pub(crate) fn run_with(
     let prior_attempt = if let Some(bytes) =
         pinned::read_private_optional(owner_home, &attempt_path, owner, 0o600, 65_536)?
     {
-        let prior: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| LaneError::input("install-door-attempt", error.to_string()))?;
-        if prior.as_object().is_none_or(|object| {
-            object.len() != ATTEMPT_KEYS.len()
-                || ATTEMPT_KEYS.iter().any(|key| !object.contains_key(*key))
-        }) || prior["schema"] != 1
-            || prior["loop"] != request.loop_name
-            || !matches!(prior["phase"].as_str(), Some("attempted" | "complete"))
-        {
-            return Err(LaneError::input(
-                "install-door-attempt",
-                "old attempt shape differs",
-            ));
-        }
-        Some(prior)
+        Some(read_attempt(&bytes, &request.loop_name)?)
     } else {
         None
     };
@@ -2045,9 +1953,7 @@ pub(crate) fn run_with(
     let record_attempt = planned_changes > 0;
     let complete_legacy_attempt = !record_attempt
         && generation_exists
-        && prior_attempt
-            .as_ref()
-            .is_some_and(|prior| prior["phase"] == "attempted" && prior["to"] == json!(template));
+        && unfinished_attempt(prior_attempt.as_ref(), &json!(template));
     let changed = planned_changes + u64::from(record_attempt || complete_legacy_attempt);
     let stub_replaces = supersede
         && old_generation
@@ -2072,12 +1978,14 @@ pub(crate) fn run_with(
             json!({"schema":1,"command":"install-door","loop":request.loop_name,"dry_run":true,"changed":changed,"actions":actions,"repin_required_runs":repin_required_runs,"repin_unmeasured_runs":inventory.repin_unmeasured_runs,"container_states":inventory.container_states,"agent":agent_configuration,"agent_metadata":agent_metadata,"node_root":node_root,"stub_sha256":stub_digest,"service_sha256":service_digest,"unit_activation_performed":false,"restart_admission":restart_admission,"activation":["systemctl --user daemon-reload",format!("systemctl --user start superloop-lane-door@{}.service",request.loop_name)],"wall_seconds":started.elapsed().as_secs_f64()}),
         ));
     }
-    let attempted = if record_attempt {
-        Some(
-            json!({"schema":1,"phase":"attempted","loop":request.loop_name,
-            "from":old_generation.as_ref().map(|previous| previous["template_dir"].clone()),
-            "to":template}),
-        )
+    let attempt = if record_attempt {
+        Some(attempted(
+            &request.loop_name,
+            old_generation
+                .as_ref()
+                .map(|previous| &previous["template_dir"]),
+            &json!(template),
+        ))
     } else if complete_legacy_attempt {
         prior_attempt
     } else {
@@ -2086,7 +1994,7 @@ pub(crate) fn run_with(
     if record_attempt {
         let destination = Destination {
             path: attempt_path.clone(),
-            bytes: serde_json::to_vec_pretty(attempted.as_ref().ok_or_else(|| {
+            bytes: serde_json::to_vec_pretty(attempt.as_ref().ok_or_else(|| {
                 LaneError::operation("install-door-attempt", "attempt is absent")
             })?)
             .map_err(|error| LaneError::operation("install-door-attempt", error.to_string()))?,
@@ -2159,7 +2067,7 @@ pub(crate) fn run_with(
         }
         replace_file(owner_home, &row)?;
     }
-    if let Some(mut completed) = attempted {
+    if let Some(mut completed) = attempt {
         completed["phase"] = json!("complete");
         let destination = Destination {
             path: attempt_path,

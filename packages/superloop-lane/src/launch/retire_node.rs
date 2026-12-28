@@ -1,8 +1,8 @@
 //! Durable node debt and the owner-only completion form for archived records.
 
 use super::{
-    Duration, Instant, LaneError, Path, RetireRequest, Uid, Value, fs, json, node,
-    publish_reservation, reservation_path,
+    CONFIRMER, Duration, Instant, LaneError, Path, RetireRequest, Value, WORKER_RELEASED,
+    confirmer, fs, json, node, publish_reservation, reservation_path,
 };
 
 const HISTORY: usize = 4;
@@ -22,6 +22,7 @@ pub fn read(record: &Value) -> Result<Value, LaneError> {
     let Some(value) = record.get("node_retirement") else {
         return Ok(json!({"state":"unmeasured","reason":"retired before node retirement existed"}));
     };
+    #[cfg(unix)]
     if super::node_rewrite::has_predecessor(value) {
         return Err(LaneError::input(
             "retire-node-rewrite-required",
@@ -31,6 +32,7 @@ pub fn read(record: &Value) -> Result<Value, LaneError> {
             ),
         ));
     }
+    #[cfg(unix)]
     super::node_rewrite::validate(record)?;
     let home_relative = std::iter::once(&value["plan"])
         .chain(
@@ -137,7 +139,7 @@ pub(super) fn preview(
     }
     let host = stable(&host);
     node::digest(
-        &json!({"owner_uid":Uid::effective().as_raw(),"node_only":node_only,"host":host,
+        &json!({CONFIRMER:confirmer(),"node_only":node_only,"host":host,
         "paths":journal["planned_paths"],"reservation_path":journal["reservation_path"],
         "identities":journal["identities"],"container_presence":journal["container_presence"],
         "uncertain":journal["uncertain"],"confirmation":journal["confirmation"],"reaping":stable(&journal["reaping"]),"reaping_recovery":stable(&journal["reaping_recovery"]),
@@ -260,7 +262,7 @@ pub(super) fn complete(
             return Err(refusal("retired record inventory exceeds bound"));
         }
         let entry = entry.map_err(|error| refusal(&error.to_string()))?;
-        if !super::super::census::retired_name(&entry.file_name().to_string_lossy()) {
+        if !super::retired_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let path = entry.path();
@@ -326,6 +328,6 @@ pub(super) fn complete(
     Ok(
         json!({"schema":1,"command":"retire","loop":request.loop_name,"run":run,"node":true,
         "dry_run":request.dry_run,"record":path,"preview_sha256":digest,"node_plan":plan.value,
-        "node_retirement":result,"worker_uid_released":null,"wall_seconds":begun.elapsed().as_secs_f64()}),
+        "node_retirement":result,WORKER_RELEASED:null,"wall_seconds":begun.elapsed().as_secs_f64()}),
     )
 }

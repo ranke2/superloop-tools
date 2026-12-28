@@ -1,20 +1,74 @@
 //! Reservation census uses the received runs directory or one host-verified directory.
+//!
+//! Windows lists the records only. It selects no worker number: the profile name of each
+//! run takes that place, so no number can be taken twice.
+#[cfg(windows)]
+use crate::account::caller;
+#[cfg(windows)]
+use crate::host_refusal::detail;
 use crate::{LaneError, home};
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstatat};
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::Value;
+#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir};
 
+/// The runs root, held for one listing.
+#[cfg(windows)]
+struct Census<'a> {
+    path: &'a Path,
+    root: Dir,
+}
+#[cfg(windows)]
+impl<'a> Census<'a> {
+    fn open(path: &'a Path) -> Result<Self, LaneError> {
+        home::pin_parent(path, caller()).map(|root| Self { path, root })
+    }
+    fn reservation(&self, name: &OsStr) -> Result<Option<Value>, LaneError> {
+        let path = self.path.join(name);
+        let opened = self
+            .root
+            .open_file(Path::new(name), Access::Read)
+            .map_err(crate::held::dir_error);
+        super::read_reservation_file(opened, &path, true).map_err(|error| {
+            // The host's own refusal keeps its name.
+            if error.kind == "host-unsupported" {
+                return error;
+            }
+            LaneError::input(
+                "launch-reservation",
+                format!("{}: {}", path.display(), error.detail),
+            )
+        })
+    }
+    fn names(&self) -> Result<Vec<OsString>, LaneError> {
+        self.root
+            .read_dir()
+            .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+            .map_err(|error| LaneError::input("runs-root", detail(&error)))
+    }
+}
+
+#[cfg(unix)]
 struct Census<'a> {
     path: &'a Path,
     root: OwnedFd,
 }
+#[cfg(unix)]
 impl<'a> Census<'a> {
     fn open(path: &'a Path) -> Result<Self, LaneError> {
         let root = if home::private_is_active() {
@@ -118,7 +172,7 @@ impl<'a> Census<'a> {
         Ok(())
     }
 }
-pub(super) fn records(root: &Path) -> Result<Vec<(String, Value)>, LaneError> {
+pub fn records(root: &Path) -> Result<Vec<(String, Value)>, LaneError> {
     let census = Census::open(root)?;
     let mut rows = Vec::new();
     for name in census.names()? {
@@ -143,6 +197,7 @@ pub(super) fn records(root: &Path) -> Result<Vec<(String, Value)>, LaneError> {
     Ok(rows)
 }
 
+#[cfg(unix)]
 fn pending(record: Option<&Value>, base: u32, count: u32) -> Result<Option<u32>, LaneError> {
     let Some(record) = record.filter(|record| {
         record["phase"] == "preparing"
@@ -157,6 +212,7 @@ fn pending(record: Option<&Value>, base: u32, count: u32) -> Result<Option<u32>,
         .map(Some)
         .ok_or_else(|| LaneError::input("uid-table", "pending worker UID is outside the grant"))
 }
+#[cfg(unix)]
 pub(super) fn select(
     root: &Path,
     run: &str,
@@ -227,7 +283,7 @@ pub(super) fn select(
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -355,5 +411,34 @@ mod tests {
                 .kind,
             "unsafe-path"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::records;
+    use crate::pinned::fixtures::{file, folder, junction, private};
+
+    /// ´test:unit:windows-record-listing-skips-other-names-and-refuses-what-it-cannot-read´
+    #[test]
+    fn windows_record_listing_skips_other_names_and_refuses_what_it_cannot_read() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = folder(fixture.path(), "runs", &private().for_subtree());
+        folder(&root, "driver", &private());
+        file(&root, "notes.txt", &private(), b"no record");
+        assert_eq!(records(&root).expect("no record").len(), 0);
+        file(&root, ".reservation--bad.json", &private(), b"{}");
+        assert_eq!(
+            records(&root).expect_err("no run name").kind,
+            "exercise-record"
+        );
+        std::fs::remove_file(root.join(".reservation--bad.json")).expect("remove name");
+        // An unread record must not make the listing look complete.
+        file(&root, ".reservation-r.json", &private(), b"{");
+        assert_eq!(records(&root).expect_err("an unread record").status, 2);
+
+        let link = fixture.path().join("link");
+        junction(&link, &root);
+        assert_eq!(records(&link).expect_err("a link").kind, "unsafe-path");
     }
 }

@@ -1,6 +1,6 @@
 //! One tool-free judgement in the registered loop's supervisory context.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use execute_command::rubric::DoorInput;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,6 +10,20 @@ use serde_json::{Value, json};
 
 /// Time reserved for termination, reaping and private-directory removal.
 pub mod usage;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::check_rubric;
+
+/// The identity that the runner must observe after its entry: the loop's user number.
+#[cfg(unix)]
+pub type LoopIdentity = u32;
+
+/// The identity that the runner must observe after its entry: the separation that the
+/// registry gives the loop. The runner derives the loop's marker from its name.
+#[cfg(windows)]
+pub type LoopIdentity = loop_home::registry::Boundary;
 
 pub const CLEANUP_RESERVE: Duration = Duration::from_secs(2);
 
@@ -47,6 +61,8 @@ impl RunnerExit {
             })
     }
 
+    /// The program's own code or the signal that ended it.
+    #[cfg(unix)]
     fn observed(status: std::process::ExitStatus) -> Option<Self> {
         use std::os::unix::process::ExitStatusExt as _;
         status
@@ -59,6 +75,16 @@ impl RunnerExit {
                     .and_then(|signal| u8::try_from(signal).ok())
                     .map(Self::Signal)
             })
+    }
+
+    /// The program's own code. The record holds one byte and Windows has no signal, so
+    /// a larger code, such as that of a crash, stays unrecorded.
+    #[cfg(windows)]
+    fn observed(status: std::process::ExitStatus) -> Option<Self> {
+        status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .map(Self::Code)
     }
 }
 
@@ -326,7 +352,7 @@ pub struct CodexRunner {
     pub private_home: PathBuf,
     pub loop_name: String,
     /// None validates configuration only and cannot execute an entry.
-    pub loop_uid: Option<u32>,
+    pub loop_uid: Option<LoopIdentity>,
     pub executable: PathBuf,
     pub model: String,
     pub effort: String,
@@ -339,12 +365,13 @@ pub struct CodexRunner {
 ///
 /// # Errors
 /// Refuses an unsuccessful entry, a different loop identity, or an invalid rubric.
+#[cfg(unix)]
 pub fn check_rubric(
     entry: &std::path::Path,
     owner_home: &std::path::Path,
     loop_name: &str,
     rubric_path: &std::path::Path,
-    loop_uid: u32,
+    loop_uid: LoopIdentity,
 ) -> Result<Value, crate::error::LaneError> {
     use crate::error::LaneError;
     use std::process::{Command, Stdio};
@@ -472,6 +499,7 @@ impl CodexRunner {
         self.judge_controlled(input, remaining, now, || false)
     }
 
+    #[cfg(unix)]
     fn judge_controlled(
         &self,
         input: &[u8],
@@ -569,6 +597,7 @@ impl CodexRunner {
 }
 
 impl CodexRunner {
+    #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
     fn call(
         &self,
@@ -730,10 +759,28 @@ impl CodexRunner {
         drop(stdin);
         drop(stdout);
         drop(stderr);
-        let mut result =
-            Self::decode_output(&output, timed_out || termination_sent, success, started);
+        Self::conclude(
+            &output,
+            timed_out || termination_sent,
+            success,
+            started,
+            runner_exit,
+            &tail,
+        )
+    }
+
+    /// Turn the ended runner's output and diagnostics into the measured result.
+    fn conclude(
+        output: &[u8],
+        timed_out: bool,
+        success: bool,
+        started: Instant,
+        runner_exit: Option<RunnerExit>,
+        tail: &StderrTail,
+    ) -> RunnerOutcome {
+        let mut result = Self::decode_output(output, timed_out, success, started);
         let envelope = (output.len() <= 65_536)
-            .then(|| serde_json::from_slice::<Value>(&output).ok())
+            .then(|| serde_json::from_slice::<Value>(output).ok())
             .flatten();
         let usage = envelope.as_ref().map_or_else(
             || usage::Usage::absent(true),
@@ -860,6 +907,7 @@ impl CodexRunner {
     }
 }
 
+#[cfg(unix)]
 fn cleanup_now() -> Instant {
     #[cfg(test)]
     if let Some(now) = tests::CLEANUP_CLOCK.with(|slot| slot.borrow().as_ref().map(|clock| clock()))
@@ -869,6 +917,7 @@ fn cleanup_now() -> Instant {
     Instant::now()
 }
 
+#[cfg(unix)]
 fn nonblocking(fd: &impl std::os::fd::AsFd) -> std::io::Result<()> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?;
@@ -880,7 +929,7 @@ fn nonblocking(fd: &impl std::os::fd::AsFd) -> std::io::Result<()> {
     .map_err(std::io::Error::from)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::*;
 

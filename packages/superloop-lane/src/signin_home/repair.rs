@@ -1,21 +1,40 @@
 //! Digest-bound repair of an existing Codex home; key material is never read.
 
-use super::{Node, Result, Settings, claude::digest, claude_fs::Directory};
+#[cfg(any(unix, test))]
+use super::Node;
+use super::{Result, Settings};
+#[cfg(unix)]
+use super::{claude::digest, claude_fs::Directory};
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::Mode;
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
+#[cfg(windows)]
+pub(super) use super::upkeep::{existing_key, explicit_key, repair as run};
+
+#[cfg(unix)]
 fn open(owner: &Path, path: &Path, create: bool) -> Result<Directory> {
     Directory::open(owner, path, create)
         .map_err(|error| error.replace("claude-home-", "codex-home-"))
 }
 
+#[cfg(unix)]
 pub(super) fn existing_key(home: &Path, owner: &Path, nodes: &[Node]) -> Result<PathBuf> {
     let directory = open(owner, home, false)?;
     let source = read(&directory, "ssh_config")?.unwrap_or_default();
@@ -60,6 +79,7 @@ pub(super) fn existing_key(home: &Path, owner: &Path, nodes: &[Node]) -> Result<
     keys.into_iter().next().ok_or_else(|| super::refused("key"))
 }
 
+#[cfg(unix)]
 fn read(home: &Directory, name: &str) -> Result<Option<String>> {
     let fd = match openat2(
         &*home.file,
@@ -96,7 +116,7 @@ fn read(home: &Directory, name: &str) -> Result<Option<String>> {
 
 // Append missing generated lines to their table, leaving every owner byte intact.
 // TOML tables cannot be reopened, so additions to an existing table precede the next table.
-fn config(current: &str, settings: &Settings) -> Result<(String, Value)> {
+pub(super) fn config(current: &str, settings: &Settings) -> Result<(String, Value)> {
     let parsed: toml::Value =
         toml::from_str(current).map_err(|error| format!("config-toml: {error}"))?;
     if parsed.get("sandbox_mode").and_then(toml::Value::as_str) == Some("workspace-write") {
@@ -193,12 +213,16 @@ fn config(current: &str, settings: &Settings) -> Result<(String, Value)> {
     ))
 }
 
-fn ssh(current: &str, settings: &Settings) -> Result<String> {
+pub(super) fn ssh(current: &str, settings: &Settings) -> Result<String> {
     let key = super::home_key(settings)?;
-    let mut values = vec![
-        settings.account.as_str(),
-        key.to_str().ok_or("key path encoding")?,
-    ];
+    let mut values = vec![settings.account.as_str()];
+    #[cfg(unix)]
+    values.push(key.to_str().ok_or("key path encoding")?);
+    // The spelling of a path quotes a space and doubles a percent sign.
+    #[cfg(windows)]
+    for path in [&key, &settings.home] {
+        super::windows::check_plain_path(path)?;
+    }
     for node in &settings.nodes {
         values.extend([node.name.as_str(), node.host.as_str(), node.port.as_str()]);
     }
@@ -212,6 +236,7 @@ fn ssh(current: &str, settings: &Settings) -> Result<String> {
     super::reconcile::rewrite(current, &[], settings, true)
 }
 
+#[cfg(unix)]
 struct FilePlan {
     name: &'static str,
     before: Option<String>,
@@ -220,6 +245,7 @@ struct FilePlan {
     config_details: Value,
 }
 
+#[cfg(unix)]
 impl FilePlan {
     fn changed(&self) -> bool {
         self.before.as_deref() != Some(self.after.as_str())
@@ -271,6 +297,7 @@ impl FilePlan {
     }
 }
 
+#[cfg(unix)]
 pub(super) struct LinkPlan {
     path: PathBuf,
     target: PathBuf,
@@ -278,6 +305,7 @@ pub(super) struct LinkPlan {
     metadata: Option<Value>,
 }
 
+#[cfg(unix)]
 fn metadata(path: &Path) -> Result<Option<Value>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(
@@ -288,6 +316,7 @@ fn metadata(path: &Path) -> Result<Option<Value>> {
     }
 }
 
+#[cfg(unix)]
 impl LinkPlan {
     pub(super) fn new(
         path: PathBuf,
@@ -357,6 +386,7 @@ impl LinkPlan {
     }
 }
 
+#[cfg(unix)]
 fn move_key(source: &Path, settings: &Settings, home: &Directory) -> Result<()> {
     let source_parent = source.parent().ok_or("key parent")?;
     let opened = if source_parent == settings.home {
@@ -385,6 +415,7 @@ fn move_key(source: &Path, settings: &Settings, home: &Directory) -> Result<()> 
         .map_err(|error| error.to_string())
 }
 
+#[cfg(unix)]
 pub(super) fn explicit_key(value: &str, owner: &Path, home: &Path) -> Result<PathBuf> {
     let entry = value
         .strip_prefix("~/")
@@ -394,6 +425,7 @@ pub(super) fn explicit_key(value: &str, owner: &Path, home: &Path) -> Result<Pat
     Ok(super::canonical_key(value, owner))
 }
 
+#[cfg(unix)]
 fn check_key_entry(entry: &Path, registered: &Path) -> Result<()> {
     let registered_link = fs::read_link(entry).is_ok_and(|target| {
         let target = if target.is_absolute() {
@@ -414,6 +446,7 @@ fn check_key_entry(entry: &Path, registered: &Path) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn key_entry_error(path: &Path, error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         super::refused("key")
@@ -422,6 +455,7 @@ fn key_entry_error(path: &Path, error: &std::io::Error) -> String {
     }
 }
 
+#[cfg(unix)]
 fn check_key(key_source: &Path) -> Result<()> {
     let key_metadata =
         fs::symlink_metadata(key_source).map_err(|error| key_entry_error(key_source, &error))?;
@@ -448,6 +482,7 @@ fn check_key(key_source: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(mut settings: Settings) -> Result<String> {
     let home = open(&settings.owner, &settings.home, false)?;
@@ -606,6 +641,8 @@ pub(super) fn run(mut settings: Settings) -> Result<String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::fs;
 
     pub(in crate::signin_home) fn fixture(owner: &Path) -> Settings {
         Settings {
@@ -764,6 +801,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup fails or key inference accepts an unregistered legacy target.
     /// ´test:unit:codex-repair-key-inference-is-bounded´
+    #[cfg(unix)]
     #[test]
     fn codex_repair_key_inference_is_bounded() {
         let root = tempfile::tempdir().expect("fixture");
@@ -796,6 +834,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup fails or production inference loses the entry or read-link target.
     /// ´test:unit:codex-repair-key-inference-names-unreadable-link-targets´
+    #[cfg(unix)]
     #[test]
     fn codex_repair_key_inference_names_unreadable_link_targets() {
         let root = tempfile::tempdir().expect("fixture");
@@ -838,6 +877,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup fails or inference refuses a registered regular key target.
     /// ´test:unit:codex-repair-key-inference-accepts-registered-custody´
+    #[cfg(unix)]
     #[test]
     fn codex_repair_key_inference_accepts_registered_custody() {
         let root = tempfile::tempdir().expect("fixture");
@@ -892,6 +932,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup fails or an entry error loses its expected context.
     /// ´test:unit:codex-repair-key-entry-errors-name-remedy´
+    #[cfg(unix)]
     #[test]
     fn codex_repair_key_entry_errors_name_remedy() {
         let root = tempfile::tempdir().expect("fixture");
@@ -936,7 +977,7 @@ pub(super) mod tests {
         let mut settings = fixture(root.path());
         let registry = root.path().join(".local/share/orchestration-instance");
         fs::create_dir_all(&registry).expect("registry directory");
-        fs::write(registry.join("servers.md"), format!("## Node routes\n|node|status|hostname|port|host_key_algorithm|host_key|loop|account|worker_alias|session_alias|worker_identity|session_identity|\n|---|---|---|---|---|---|---|---|---|---|---|---|\n|node|active|192.0.2.1|22|ssh-ed25519|AAAA|alpha|worker|node-worker|node-session|{}/worker-key|~/.ssh/session-key|\n", root.path().display())).expect("registry");
+        fs::write(registry.join("servers.md"), format!("## Node routes\n|node|status|hostname|port|host_key_algorithm|host_key|loop|account|worker_alias|session_alias|worker_identity|session_identity|\n|---|---|---|---|---|---|---|---|---|---|---|---|\n|node|active|192.0.2.1|22|ssh-ed25519|AAAA|alpha|worker|node-worker|node-session|{}/worker-key|~/.ssh/session-key|\n", root.path().display().to_string().replace('\\', "/"))).expect("registry");
         settings.routes = super::super::selected_routes(root.path(), "alpha", &["node"], "")
             .expect("registry read");
         let loop_stanza = "Host node-alpha\n\tHostName owner.invalid\n  User owner\n\n";
@@ -990,6 +1031,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup or the digest-bound rename/link repair fails.
     /// ´test:unit:codex-repair-moves-key-and-places-links´
+    #[cfg(unix)]
     #[test]
     fn codex_repair_moves_key_and_places_links() {
         let root = tempfile::tempdir().expect("fixture");

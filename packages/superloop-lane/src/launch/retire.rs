@@ -1,22 +1,89 @@
 //! Move a finished run and its custody aside only after absence is established.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    BTreeSet, LaneError, Path, Settings, Value, driver_identity, helper_identity,
+    helper_parent_absence_evidence, helper_parent_identity, json, launcher_identity,
+    lock_runs_root, observer_identity, publish_reservation, read_reservation,
+    read_reservation_for_conversion, reservation_path, valid_run_name,
+};
+use crate::account::caller;
 use crate::door::retirement as node;
 
+#[cfg(unix)]
 #[path = "retire_proof.rs"]
 pub(super) mod proof;
 
+#[cfg(unix)]
 #[path = "retire_absences.rs"]
 pub(crate) mod absences;
 #[path = "retire_node.rs"]
 pub(crate) mod node_record;
+#[cfg(unix)]
 #[path = "retire_node_rewrite.rs"]
 pub mod node_rewrite;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "retire_node_tests.rs"]
 mod node_tests;
+#[cfg(unix)]
 #[path = "retire_rewrite.rs"]
 pub(crate) mod rewrite;
+
+#[cfg(windows)]
+#[path = "retire_windows.rs"]
+mod host;
+#[cfg(windows)]
+use crate::{build, home};
+#[cfg(windows)]
+use host::{
+    CONFIRMER, PAYLOAD_ABSENCE, PAYLOAD_PRESENT, STARTED_IDENTITIES, WORKER, WORKER_RELEASED,
+    absent_unrecorded_observer, apply_retirement_paths, confirmer, helper_is_parent,
+    image_candidates, installed_image, lock_generation, lock_retirement_mailbox,
+    observer_socket_present, open_reports, path_present, planned_retirement,
+    recorded_observer_socket, release_worker, remove_retired_observer_socket, rename_record,
+    retire_mail_identity, retirement_scope, run_custody, run_with, templates_folder,
+    validate_retired_socket, worker_projection,
+};
+#[cfg(windows)]
+pub(super) use host::{inspect_projection, probe_retirement_lease, proof};
+#[cfg(windows)]
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+/// The member of a record that names the worker, and the one that names who confirmed.
+#[cfg(unix)]
+const WORKER: &str = "worker_uid";
+#[cfg(unix)]
+const CONFIRMER: &str = "owner_uid";
+/// The member of a report that names the released worker.
+#[cfg(unix)]
+const WORKER_RELEASED: &str = "worker_uid_released";
+/// What the recorded absence of the payload was measured by.
+#[cfg(unix)]
+const PAYLOAD_ABSENCE: &str = "absent-by-label";
+#[cfg(unix)]
+const PAYLOAD_PRESENT: &str = "labelled container is still present";
+/// The processes without which a started run has lost an identity.
+#[cfg(unix)]
+const STARTED_IDENTITIES: &[&str] = &[
+    "launcher_pid",
+    "driver_entry_pid",
+    "helper_pid",
+    "observer_pid",
+];
+
+#[cfg(unix)]
+use super::reaping::retirement_scope;
+
+/// The account that confirmed an uncertainty, as this host records it.
+#[cfg(unix)]
+fn confirmer() -> Value {
+    json!(Uid::effective().as_raw())
+}
 
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // Independent CLI modifiers, checked by the parser.
@@ -214,6 +281,7 @@ pub fn run(owner_home: &Path, request: &RetireRequest) -> Result<Value, LaneErro
     })
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run_with(
     owner_home: &Path,
@@ -357,6 +425,7 @@ fn retire_error(error: LaneError) -> LaneError {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn lock_retirement_lease(
     root: &Path,
     run: &str,
@@ -368,6 +437,7 @@ pub(super) fn lock_retirement_lease(
     ))
 }
 
+#[cfg(unix)]
 pub(super) fn probe_retirement_lease(
     root: &Path,
     run: &str,
@@ -408,6 +478,7 @@ pub(super) fn probe_retirement_lease(
         })
 }
 
+#[cfg(unix)]
 pub(super) fn lock_retirement_mailbox(
     root: &Path,
     run: &str,
@@ -453,6 +524,48 @@ pub(super) fn lock_retirement_mailbox(
                 format!("mailbox lock {}: {error}", path.display()),
             )
         })
+}
+
+/// Whether a retirement must measure what the record lost.
+pub(super) fn proof_needed(record: &Value) -> bool {
+    if !matches!(
+        record["phase"].as_str(),
+        Some("preparing" | "started" | "failed" | "retiring" | "retired")
+    ) {
+        return false;
+    }
+    !record["retirement_absence_proof"].is_null()
+        || (never_started_preparation(record) && record["launcher_pid"].is_null())
+        || (record["phase"] == "started"
+            && STARTED_IDENTITIES.iter().any(|key| record[*key].is_null()))
+}
+
+/// Whether a file name is that of a retired record.
+pub(super) fn retired_name(name: &str) -> bool {
+    retired_base_name(name)
+        || name.rsplit_once('.').is_some_and(|(base, suffix)| {
+            !suffix.starts_with('0')
+                && !suffix.is_empty()
+                && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                && retired_base_name(base)
+        })
+}
+
+fn retired_base_name(name: &str) -> bool {
+    let Some((prefix, inode)) = name.rsplit_once('-') else {
+        return false;
+    };
+    let Some((prefix, device)) = prefix.rsplit_once('-') else {
+        return false;
+    };
+    prefix
+        .strip_prefix(".retired-")
+        .and_then(|part| part.strip_suffix("-20"))
+        .is_some_and(valid_run_name)
+        && !device.is_empty()
+        && device.bytes().all(|byte| byte.is_ascii_digit())
+        && !inode.is_empty()
+        && inode.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub(super) fn never_started_preparation(record: &Value) -> bool {
@@ -586,7 +699,7 @@ pub(super) fn checked_presence_with_observer(
                                 && record["driver_end"]["state"] == "not-started")
                     }
                     "helper" => {
-                        if unstarted_preparation {
+                        if unstarted_preparation || helper_is_parent(record)? {
                             true
                         } else {
                             record["pre_driver_failure"].is_string()
@@ -726,14 +839,23 @@ pub(super) fn checked_presence_with_observer(
     }
     checked.insert("probe_starts".into(), json!(probes));
     if unstarted_preparation && fresh_proof.is_none() {
-        checked.insert(
-            "run_scope".into(),
-            super::reaping::retirement_scope(record)?,
-        );
+        checked.insert("run_scope".into(), retirement_scope(record)?);
     }
     Ok(Value::Object(checked))
 }
 
+/// Whether the recorded helper parent is the helper itself. On this host the helper is a
+/// child of the parent and has an identity of its own.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Windows sibling reads an identity"
+)]
+const fn helper_is_parent(_record: &Value) -> Result<bool, LaneError> {
+    Ok(false)
+}
+
+#[cfg(unix)]
 fn absent_unrecorded_observer(
     owner_home: &Path,
     record: &Value,
@@ -794,6 +916,7 @@ fn absent_unrecorded_observer(
         .is_none())
 }
 
+#[cfg(unix)]
 fn retirement_report_error(mut error: LaneError) -> LaneError {
     error.kind = match error.kind {
         "repin-door-uncertain" => "retire-uncertain",
@@ -804,7 +927,7 @@ fn retirement_report_error(mut error: LaneError) -> LaneError {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn retire_record_with(
     root: &Path,
     run: &str,
@@ -833,6 +956,7 @@ pub(crate) fn retire_record_with(
     )
 }
 
+#[cfg(unix)]
 fn retire_mail_identity(owner_home: &Path, record: &Value) -> Result<Option<Value>, LaneError> {
     let Some(value) = record.get("mail_birth") else {
         // Legacy runs have no mail binding; migration owns assigning their names.
@@ -885,7 +1009,7 @@ fn confirmed_uncertainty(saved: &Value, confirm: bool) -> Result<bool, LaneError
         && journal["prior_phase"] == "failed"
         && journal["uncertain"] == true
         && journal["confirmation"]["flag"] == "--confirm-uncertain"
-        && journal["confirmation"]["owner_uid"] == Uid::effective().as_raw()
+        && journal["confirmation"][CONFIRMER] == confirmer()
         && journal["reaping"] == saved["reaping"]
         && journal["reaping_recovery"] == saved["reaping_recovery"];
     if saved["settlement_uncertain"] == true && ((confirm && saved["phase"] == "failed") || retry) {
@@ -942,9 +1066,7 @@ fn validate_retirement_paths(record: &Value) -> Result<(), LaneError> {
                 "retirement target is outside its source directory",
             ));
         }
-        let from = absences::metadata(source)?;
-        let to = absences::metadata(target)?;
-        if from["present"] == to["present"] {
+        if path_present(source)? == path_present(target)? {
             return Err(LaneError::input(
                 "retire-record",
                 format!(
@@ -955,6 +1077,16 @@ fn validate_retirement_paths(record: &Value) -> Result<(), LaneError> {
             ));
         }
     }
+    validate_retired_socket(journal)
+}
+
+#[cfg(unix)]
+fn path_present(path: &Path) -> Result<bool, LaneError> {
+    Ok(absences::metadata(path)?["present"] == true)
+}
+
+#[cfg(unix)]
+fn validate_retired_socket(journal: &Value) -> Result<(), LaneError> {
     if let Some(path) = journal["observer_socket"].as_str() {
         let slot = crate::SocketSlot::pinned(Path::new(path), Uid::effective().as_raw())?;
         if let Some(meta) = slot
@@ -980,6 +1112,63 @@ fn validate_retirement_paths(record: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// What a run keeps beside its directory, in the order of the retired names.
+#[cfg(unix)]
+fn run_custody(root: &Path, run: &str) -> Result<Vec<PathBuf>, LaneError> {
+    let driver = root.join(run);
+    let mut paths = vec![
+        protected_identity_dir(&driver)?,
+        root.join(format!(".observed-{run}.txt")),
+        crate::container_helper::socket_path(&driver)?,
+        crate::container_helper::control_socket_path(&driver)?,
+    ];
+    for attempt in 1..=4 {
+        paths.push(protected_identifier_path(&driver, attempt)?);
+    }
+    Ok(paths)
+}
+
+/// Hold the runs root that keeps the launch reports.
+#[cfg(unix)]
+fn open_reports(root: &Path) -> Result<crate::held::HeldDir, LaneError> {
+    fs::File::open(root)
+        .map(OwnedFd::from)
+        .map_err(|error| LaneError::input("retire-record", error.to_string()))
+}
+
+#[cfg(unix)]
+fn observer_socket_present(path: &Path) -> Result<bool, LaneError> {
+    crate::SocketSlot::pinned(path, Uid::effective().as_raw())?
+        .metadata()
+        .map(|metadata| metadata.is_some())
+        .map_err(|error| LaneError::input("retire-socket", error.to_string()))
+}
+
+/// Release what the worker's identity left on this host. A Unix worker leaves its number
+/// to the next run once the record has its retired name.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Windows sibling removes a profile"
+)]
+const fn release_worker(_record: &mut Value) -> Result<(), LaneError> {
+    Ok(())
+}
+
+/// Give the record its retired name.
+#[cfg(unix)]
+fn rename_record(root: &Path, reservation: &Path, target: &Path) -> Result<(), LaneError> {
+    fs::rename(reservation, target).map_err(|error| {
+        LaneError::operation(
+            "retire-record",
+            format!("{}: {error}", reservation.display()),
+        )
+    })?;
+    fs::File::open(root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| LaneError::operation("retire-record", error.to_string()))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn retire_record_confirmed_with(
     owner_home: &Path,
@@ -1000,7 +1189,7 @@ fn retire_record_confirmed_with(
     let _mailbox = if mailbox_held {
         None
     } else {
-        lock_retirement_mailbox(root, run, Uid::effective().as_raw(), dry_run)?
+        lock_retirement_mailbox(root, run, caller(), dry_run)?
     };
     refuse_pending_collection(saved)?;
     refuse_import_evidence(saved)?;
@@ -1032,34 +1221,16 @@ fn retire_record_confirmed_with(
         presence,
     )?;
     if !container_absent().map_err(|error| LaneError::input("retire-uncertain", error.line()))? {
-        return Err(LaneError::input(
-            "retire-busy",
-            "labelled container is still present",
-        ));
+        return Err(LaneError::input("retire-busy", PAYLOAD_PRESENT));
     }
     let reservation = reservation_path(root, run);
-    let driver = root.join(run);
     let mut record = saved.clone();
     if record["phase"] != "retiring" && record["phase"] != "retired" {
-        let identity = protected_identity_dir(&driver)?;
-        let observed = root.join(format!(".observed-{run}.txt"));
-        let helper = crate::container_helper::socket_path(&driver)?;
-        let control = crate::container_helper::control_socket_path(&driver)?;
-        let mut sources = vec![
-            driver.clone(),
-            worker_home.to_path_buf(),
-            identity,
-            observed,
-            helper,
-            control,
-        ];
-        for attempt in 1..=4 {
-            sources.push(protected_identifier_path(&driver, attempt)?);
-        }
-        let held_reports: OwnedFd = fs::File::open(root)
-            .map_err(|error| LaneError::input("retire-record", error.to_string()))?
-            .into();
-        let owner = Uid::effective().as_raw();
+        let mut sources = vec![root.join(run), worker_home.to_path_buf()];
+        sources.extend(run_custody(root, run)?);
+        let first_report_index = sources.len();
+        let held_reports = open_reports(root)?;
+        let owner = caller();
         if super::report::present(&held_reports, run, None, owner)? {
             sources.push(root.join(super::report::name(run, None)?));
         }
@@ -1076,7 +1247,6 @@ fn retire_record_confirmed_with(
             }
         }
         let mut paths = Vec::new();
-        let first_report_index = 10;
         for (index, source) in sources.iter().enumerate() {
             let retirement_index = if index < first_report_index {
                 index
@@ -1092,14 +1262,11 @@ fn retire_record_confirmed_with(
         })?;
         let observer_socket = recorded_observer_socket(&record)?;
         let observer_present = if let Some(path) = observer_socket.as_ref() {
-            crate::SocketSlot::pinned(path, Uid::effective().as_raw())?
-                .metadata()
-                .map_err(|error| LaneError::input("retire-socket", error.to_string()))?
-                .is_some()
+            observer_socket_present(path)?
         } else {
             false
         };
-        record["current_retirement"] = json!({"state":"retiring-run","prior_phase":saved["phase"],"worker_uid":saved["worker_uid"],"planned_paths":paths,"reservation_path":record_pair,"observer_socket":observer_socket,"observer_socket_present":observer_present,"identities":identities,"container_presence":"absent-by-label"});
+        record["current_retirement"] = json!({"state":"retiring-run","prior_phase":saved["phase"],WORKER:saved[WORKER],"planned_paths":paths,"reservation_path":record_pair,"observer_socket":observer_socket,"observer_socket_present":observer_present,"identities":identities,"container_presence":PAYLOAD_ABSENCE});
         if let Some(proof) = fresh_proof {
             record["current_retirement"]["settlement"] = proof.clone();
         }
@@ -1109,7 +1276,7 @@ fn retire_record_confirmed_with(
         if uncertain {
             record["current_retirement"]["uncertain"] = json!(true);
             record["current_retirement"]["confirmation"] =
-                json!({"flag":"--confirm-uncertain","owner_uid":Uid::effective().as_raw()});
+                json!({"flag":"--confirm-uncertain",CONFIRMER:confirmer()});
             record["current_retirement"]["reaping"] = saved["reaping"].clone();
             record["current_retirement"]["reaping_recovery"] = saved["reaping_recovery"].clone();
         }
@@ -1183,7 +1350,7 @@ fn retire_record_confirmed_with(
         || current["loop"] != saved["loop"]
         || current["run"] != saved["run"]
         || current["plan"] != saved["plan"]
-        || current["worker_uid"] != saved["worker_uid"]
+        || current[WORKER] != saved[WORKER]
         || current["settlement_uncertain"] != saved["settlement_uncertain"]
         || current["reaping"] != saved["reaping"]
         || current["reaping_recovery"] != saved["reaping_recovery"]
@@ -1201,7 +1368,7 @@ fn retire_record_confirmed_with(
     };
     if dry_run {
         return Ok(
-            json!({"state":"would-retire","journal":record["current_retirement"],"identities":identities,"container_presence":"absent-by-label","worker_uid":saved["worker_uid"],"node_retirement":record["node_retirement"],"preview_sha256":digest,"worker_projection":projection_custody}),
+            json!({"state":"would-retire","journal":record["current_retirement"],"identities":identities,"container_presence":PAYLOAD_ABSENCE,WORKER:saved[WORKER],"node_retirement":record["node_retirement"],"preview_sha256":digest,"worker_projection":projection_custody}),
         );
     }
     if saved["phase"] != "retiring" && saved["phase"] != "retired" {
@@ -1234,6 +1401,7 @@ fn retire_record_confirmed_with(
     record["current_retirement"]["worker_projection"] = projection_custody.clone();
     let moved = apply_retirement_paths(&record)?;
     record["current_retirement"]["retired_paths"] = json!(moved);
+    release_worker(&mut record)?;
     record["current_retirement"]["state"] = json!("retired-run");
     record["phase"] = json!("retired");
     publish_reservation(&reservation, &record)?;
@@ -1252,21 +1420,14 @@ fn retire_record_confirmed_with(
             "reservation target is outside runs root",
         ));
     }
-    fs::rename(&reservation, target).map_err(|error| {
-        LaneError::operation(
-            "retire-record",
-            format!("{}: {error}", reservation.display()),
-        )
-    })?;
-    fs::File::open(root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| LaneError::operation("retire-record", error.to_string()))?;
+    rename_record(root, &reservation, target)?;
     Ok(
-        json!({"state":"retired","worker_projection":projection_custody,"journal":record["current_retirement"],"record":target,"worker_uid":record["worker_uid"],"preview_sha256":digest}),
+        json!({"state":"retired","worker_projection":projection_custody,"journal":record["current_retirement"],"record":target,WORKER:record[WORKER],"preview_sha256":digest}),
     )
 }
 
 /// Inspect directory entries only. Never open a projected credential or follow a state link.
+#[cfg(unix)]
 fn worker_projection(owner_home: &Path, home: &Path, saved: &Value) -> Result<Value, LaneError> {
     if let Ok(metadata) = fs::symlink_metadata(home)
         && !metadata.is_dir()
@@ -1282,6 +1443,7 @@ fn worker_projection(owner_home: &Path, home: &Path, saved: &Value) -> Result<Va
     inspect_projection(owner_home, home, backend, runtime)
 }
 
+#[cfg(unix)]
 pub(super) fn inspect_projection(
     owner_home: &Path,
     home: &Path,
@@ -1328,6 +1490,7 @@ pub(super) fn inspect_projection(
 // Escape the literal root for find's -path. A leading wildcard would also
 // accept a checkout's own state directory at depth two. The home marker
 // distinguishes an empty search from a helper that never executed.
+#[cfg(unix)]
 fn projection_search(home: &str, state: &str, name: &str) -> Vec<String> {
     let root = home
         .replace('\\', "\\\\")
@@ -1369,6 +1532,7 @@ fn projection_search(home: &str, state: &str, name: &str) -> Vec<String> {
     argv.map(str::to_owned).to_vec()
 }
 
+#[cfg(unix)]
 fn projection_metadata(output: &str, name: &str) -> Result<Value, LaneError> {
     let refuse = || LaneError::input("retire-projection", "invalid worker metadata");
     let mut lines = output.lines();
@@ -1441,7 +1605,7 @@ fn retire_generations(
     );
     let registry = loop_home::load_registry(&registry_path)
         .map_err(|error| LaneError::input("registry-row", error.message()))?;
-    registry
+    let row = registry
         .row(&request.loop_name, owner_home)
         .map_err(|error| LaneError::input("registry-row", error.message()))?;
     let mut rows = registry.rows(owner_home);
@@ -1461,10 +1625,7 @@ fn retire_generations(
             }
             Ok(_) => {}
         }
-        guards.push(crate::install::lock_loop_config(
-            &directory,
-            request.dry_run,
-        )?);
+        guards.push(lock_generation(&directory, request.dry_run)?);
         let settings = Settings::read_beneath(&directory.join("workers.toml"), owner_home)?;
         settings.validate_grant(owner_home, &row.name)?;
         if let Some(digest) = settings.image_digest.as_deref() {
@@ -1494,19 +1655,9 @@ fn retire_generations(
             })?;
             protected.insert(digest.to_owned());
         }
-        if let Some(generation) =
-            crate::install::read_generation(&directory.join("install-generation.json"))?
-        {
-            let digest = generation["image_digest"].as_str().ok_or_else(|| {
-                LaneError::input(
-                    "retire-generations",
-                    "installed generation has no image digest",
-                )
-            })?;
-            protected.insert(digest.to_owned());
-        }
+        protected.extend(installed_image(owner_home, &row.name, &directory)?);
         if let Some(root) = settings.runs_root.as_deref() {
-            let _runs = lock_runs_root(root, false, Uid::effective().as_raw())?;
+            let _runs = lock_runs_root(root, false, caller())?;
             for entry in fs::read_dir(root)
                 .map_err(|error| LaneError::input("retire-generations", error.to_string()))?
             {
@@ -1534,11 +1685,33 @@ fn retire_generations(
     // Keep every loop lock alive through the inventory and mutations.
     let _held_lock_count = guards.len();
     let templates = template_retirement_candidates(
-        owner_home,
+        &templates_folder(owner_home, &row),
         &request.loop_name,
         &protected,
         current_template.as_deref(),
     )?;
+    let images = image_candidates(owner_home, &request.loop_name, &protected)?;
+    let candidates = json!({"templates":templates,"images":images});
+    if request.dry_run {
+        return Ok(
+            json!({"schema":1,"command":"retire","loop":request.loop_name,"generations":true,"dry_run":true,"candidates":candidates,"changed":false,"wall_seconds":begun.elapsed().as_secs_f64()}),
+        );
+    }
+    let journal = json!({"current_retirement":{"planned_paths":templates}});
+    let moved = apply_retirement_paths(&journal).map_err(retire_error)?;
+    let changed = !moved.is_empty();
+    Ok(
+        json!({"schema":1,"command":"retire","loop":request.loop_name,"generations":true,"dry_run":false,"candidates":candidates,"retired_templates":moved,"retired_images":[],"changed":changed,"wall_seconds":begun.elapsed().as_secs_f64()}),
+    )
+}
+
+/// List the unreferenced images with the command that removes each.
+#[cfg(unix)]
+fn image_candidates(
+    owner_home: &Path,
+    _loop_name: &str,
+    protected: &std::collections::BTreeSet<String>,
+) -> Result<Vec<Value>, LaneError> {
     let podman = Path::new("/usr/bin/podman");
     crate::pinned::owner_executable(podman, Uid::effective().as_raw())?;
     let environment = build::podman_environment(owner_home)?;
@@ -1555,38 +1728,61 @@ fn retire_generations(
         30,
         "retire-images",
     )?;
-    let images = image_retirement_candidates(&inventory, &protected)?;
-    let candidates = json!({"templates":templates,"images":images});
-    if request.dry_run {
-        return Ok(
-            json!({"schema":1,"command":"retire","loop":request.loop_name,"generations":true,"dry_run":true,"candidates":candidates,"changed":false,"wall_seconds":begun.elapsed().as_secs_f64()}),
-        );
-    }
-    let journal = json!({"current_retirement":{"planned_paths":templates}});
-    let moved = apply_retirement_paths(&journal).map_err(retire_error)?;
-    let changed = !moved.is_empty();
-    Ok(
-        json!({"schema":1,"command":"retire","loop":request.loop_name,"generations":true,"dry_run":false,"candidates":candidates,"retired_templates":moved,"retired_images":[],"changed":changed,"wall_seconds":begun.elapsed().as_secs_f64()}),
-    )
+    image_retirement_candidates(&inventory, protected)
+}
+
+#[cfg(unix)]
+fn lock_generation(
+    directory: &Path,
+    dry_run: bool,
+) -> Result<crate::install::InstallGuard, LaneError> {
+    crate::install::lock_loop_config(directory, dry_run)
+}
+
+/// The image that the installation of a loop records.
+#[cfg(unix)]
+fn installed_image(
+    _owner_home: &Path,
+    _loop_name: &str,
+    directory: &Path,
+) -> Result<Option<String>, LaneError> {
+    crate::install::read_generation(&directory.join("install-generation.json"))?
+        .map(|generation| {
+            generation["image_digest"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    LaneError::input(
+                        "retire-generations",
+                        "installed generation has no image digest",
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// The folder that holds the templates of every vendor of a loop.
+#[cfg(unix)]
+fn templates_folder(owner_home: &Path, row: &loop_home::LoopRecord) -> PathBuf {
+    owner_home
+        .join(".var/loops")
+        .join(&row.name)
+        .join("runner-templates")
 }
 
 fn template_retirement_candidates(
-    owner_home: &Path,
+    templates_folder: &Path,
     loop_name: &str,
     protected: &std::collections::BTreeSet<String>,
     current_template: Option<&Path>,
 ) -> Result<Vec<Value>, LaneError> {
     let mut templates = Vec::new();
     for vendor in [build::payload::CODEX, build::payload::CLAUDE] {
-        let template_root = owner_home
-            .join(".var/loops")
-            .join(loop_name)
-            .join("runner-templates")
-            .join(vendor.name);
+        let template_root = templates_folder.join(vendor.name);
         if !template_root.exists() {
             continue;
         }
-        let _template_parent = home::pin_parent(&template_root, Uid::effective().as_raw())?;
+        let _template_parent = home::pin_parent(&template_root, caller())?;
         let template_entries = match fs::read_dir(&template_root) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1641,6 +1837,7 @@ fn template_retirement_candidates(
     Ok(templates)
 }
 
+#[cfg(unix)]
 fn image_retirement_candidates(
     inventory: &str,
     protected: &std::collections::BTreeSet<String>,
@@ -1679,7 +1876,7 @@ fn image_retirement_candidates(
     Ok(candidates)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     /// ´test:unit:retire-observer-branch-reads-report-and-keeps-retire-refusals´
     #[test]

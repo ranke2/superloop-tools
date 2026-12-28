@@ -1,36 +1,60 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{
     FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
+#[cfg(unix)]
 use nix::unistd::{Gid, Uid, fchownat};
 use serde_json::{Value, json};
 
-use crate::build::{self, executable, sha256};
+use crate::build;
+#[cfg(unix)]
+use crate::build::{executable, sha256};
+#[cfg(unix)]
 use crate::container_helper::ProcessPresence;
 use crate::error::LaneError;
+#[cfg(unix)]
 use crate::home;
-use crate::plan::{Plan, protected_identifier_path, protected_identity_dir};
+#[cfg(unix)]
+use crate::load_plan;
+use crate::plan::Plan;
+#[cfg(unix)]
+use crate::plan::{protected_identifier_path, protected_identity_dir};
 use crate::settings::Settings;
-use crate::{load_plan, valid_run_name};
+use crate::valid_run_name;
 
 // Fresh Podman preparation has no useful progress signal; this bounds a hang
 // without treating ordinary host-load delay as a failed launch.
+#[cfg(unix)]
 const PREPARATION_HANG_SECONDS: u64 = 600;
 
 /// Read the current host list for the backend bound into a protected plan.
@@ -53,31 +77,58 @@ pub mod checkout;
 pub mod checkpoint;
 pub mod door_scope;
 pub mod driver_report;
+#[cfg(unix)]
 pub mod exercise;
+#[cfg(unix)]
 pub mod exercise_entry;
+#[cfg(unix)]
 pub(crate) mod exercise_resources;
 pub mod follow;
 pub mod harvest;
 pub mod imports;
 pub mod letters;
+#[cfg(unix)]
 pub mod matrix;
 mod migration_inventory;
 pub mod network_evidence;
 pub(crate) mod probe;
+#[cfg(unix)]
 pub mod reader_entry;
 pub mod reaping;
 pub mod repin_door;
+#[cfg(unix)]
 pub mod reply_entry;
 pub mod report;
 mod reservation_census;
+#[cfg(windows)]
+pub(crate) use reservation_census::records as reservation_records;
 pub mod retire;
 pub mod rotation;
 pub mod rounds;
+#[cfg(unix)]
+pub(crate) mod seed;
+#[cfg(windows)]
+#[path = "launch/seed_windows.rs"]
 pub(crate) mod seed;
 pub mod settle;
 pub mod steering;
 pub(crate) mod thread_files;
 pub(crate) mod workspace;
+
+#[cfg(windows)]
+#[path = "launch/reservation_windows.rs"]
+mod reservation_host;
+#[cfg(windows)]
+#[path = "launch/start_windows.rs"]
+mod start_host;
+#[cfg(windows)]
+pub use reservation_host::record_hosts;
+#[cfg(windows)]
+pub(crate) use reservation_host::*;
+#[cfg(windows)]
+pub(crate) use start_host::*;
+#[cfg(windows)]
+pub use start_host::{run, run_with_failure_report};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DeclaredSource {
@@ -90,6 +141,7 @@ pub(crate) struct DeclaredSource {
 /// # Errors
 ///
 /// Refuses a missing plan or conflicting owner rows.
+#[cfg(unix)]
 pub(crate) fn recorded_loop_uid(record: &Value) -> Result<u32, LaneError> {
     let document = record
         .get("plan")
@@ -176,12 +228,14 @@ pub struct LaunchRequest {
     pub(crate) rotation_source: Option<RotationSource>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct RotationSource {
     pub descriptor: OwnedFd,
     pub digest: String,
 }
 
+#[cfg(unix)]
 fn rotation_source_bytes(
     descriptor: &OwnedFd,
     expected: &str,
@@ -245,6 +299,7 @@ fn rotation_child_refusal(error: LaneError) -> LaneError {
     error
 }
 
+#[cfg(unix)]
 pub(crate) fn pin_rotation_source_at(
     parent: &File,
     name: &str,
@@ -321,6 +376,10 @@ impl LaunchRequest {
                 | "--backend"
                 | "--compute-workspace" => {
                     let option = rest[index].as_str();
+                    #[cfg(windows)]
+                    if option == "--podman-bin" {
+                        return Err(container_program_refused("launch"));
+                    }
                     let value = rest.get(index + 1).ok_or_else(|| {
                         LaneError::input("usage", format!("{option} needs a value"))
                     })?;
@@ -428,6 +487,12 @@ impl LaunchRequest {
             rotation_source: None,
         })
     }
+}
+
+/// Refuse the option that names a container program, which no Windows command starts.
+#[cfg(windows)]
+fn container_program_refused(command: &str) -> LaneError {
+    crate::host_refusal::refused(&format!("{command} --podman-bin"), "a container runtime")
 }
 
 #[derive(Clone, Debug)]
@@ -617,6 +682,10 @@ impl RecordHostsRequest {
                 "--reviewed-pool" if !reviewed_pool => reviewed_pool = true,
                 "--host" | "--podman-bin" => {
                     let option = rest[index].as_str();
+                    #[cfg(windows)]
+                    if option == "--podman-bin" {
+                        return Err(container_program_refused("record-hosts"));
+                    }
                     let value = rest.get(index + 1).ok_or_else(|| {
                         LaneError::input("usage", format!("{option} needs a value"))
                     })?;
@@ -673,6 +742,7 @@ fn settings_path(owner_home: &Path, loop_name: &str) -> PathBuf {
         .join("workers.toml")
 }
 
+#[cfg(unix)]
 fn installed_generation(owner_home: &Path, loop_name: &str) -> Result<Value, LaneError> {
     let path = settings_path(owner_home, loop_name).with_file_name("install-generation.json");
     let record = crate::install::read_generation(&path)?.ok_or_else(|| {
@@ -693,6 +763,7 @@ fn installed_generation(owner_home: &Path, loop_name: &str) -> Result<Value, Lan
 /// Return the complete owner-reviewed Claude program digest from the installed generation.
 /// The helper's executable supplier cannot replace this independent reference
 /// (´proto:superlooplane:claude-owner-program-binding´).
+#[cfg(unix)]
 pub(crate) fn reviewed_claude_program_digest(
     owner_home: &Path,
     loop_name: &str,
@@ -704,6 +775,7 @@ pub(crate) fn reviewed_claude_program_digest(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn reviewed_claude_program_digest_bound(
     owner_home: &Path,
     loop_name: &str,
@@ -738,6 +810,7 @@ pub(crate) fn reviewed_claude_program_digest_bound(
     Ok(expected.to_owned())
 }
 
+#[cfg(unix)]
 fn installed_proxy(owner_home: &Path, request: &LaunchRequest) -> Result<PathBuf, LaneError> {
     let record = installed_generation(owner_home, &request.loop_name)?;
     let recorded = record["proxy_bin"].as_str().ok_or_else(|| {
@@ -766,11 +839,13 @@ fn installed_proxy(owner_home: &Path, request: &LaunchRequest) -> Result<PathBuf
     Ok(selected.to_path_buf())
 }
 
+#[cfg(unix)]
 pub(crate) fn launch_environment(owner_home: &Path) -> Result<BTreeMap<String, String>, LaneError> {
     let marker = superloop_cli_common::host_priority::inherited_marker();
     launch_environment_with_marker(owner_home, marker.as_deref())
 }
 
+#[cfg(unix)]
 fn launch_environment_with_marker(
     owner_home: &Path,
     marker: Option<&str>,
@@ -930,6 +1005,7 @@ const fn backend_program_check(backend: crate::settings::BoxBackend) -> &'static
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn private_podman_environment_from(
     owner_home: &Path,
     configured: Option<&str>,
@@ -957,6 +1033,7 @@ pub(crate) fn private_podman_environment_from(
     Ok(environment)
 }
 
+#[cfg(unix)]
 pub(crate) fn private_podman_environment(
     owner_home: &Path,
 ) -> Result<BTreeMap<String, String>, LaneError> {
@@ -969,6 +1046,7 @@ pub(crate) fn private_podman_environment(
     )
 }
 
+#[cfg(unix)]
 fn select_worker_identity(
     plan: &mut Plan,
     owner_home: &Path,
@@ -1019,6 +1097,7 @@ fn select_worker_identity(
     plan.select_mailbox(&source, &identity, service)
 }
 
+#[cfg(unix)]
 pub(crate) fn worker_range(owner_home: &Path, loop_name: &str) -> Result<(u32, u32), LaneError> {
     let block = home::read_allocations(owner_home)?
         .require(loop_name)
@@ -1038,6 +1117,7 @@ pub(crate) fn worker_range(owner_home: &Path, loop_name: &str) -> Result<(u32, u
 /// # Errors
 ///
 /// Refuses a duplicate UID, changed reservation, or missing external scope.
+#[cfg(unix)]
 pub(crate) fn door_registration(
     runs: &std::os::fd::OwnedFd,
     row: &Value,
@@ -1099,6 +1179,7 @@ pub(crate) fn door_registration(
     selected.ok_or_else(|| LaneError::input("door-peer", "peer has no live registered run"))
 }
 
+#[cfg(unix)]
 pub(crate) fn door_registration_from_record(
     row: &Value,
     loop_name: &str,
@@ -1128,6 +1209,7 @@ pub(crate) fn door_registration_from_record(
 /// Read one door reservation through the same protected descriptor path used by registration.
 /// # Errors
 /// Refuses a missing, replaced or unprotected reservation.
+#[cfg(unix)]
 pub(crate) fn door_reservation(
     runs: &std::os::fd::OwnedFd,
     run: &str,
@@ -1136,6 +1218,7 @@ pub(crate) fn door_reservation(
     checkout::read_record_bound(runs, run, owner).map(|(record, _)| record)
 }
 
+#[cfg(unix)]
 pub(crate) fn door_probe_registration(
     runs: &std::os::fd::OwnedFd,
     row: &Value,
@@ -1161,6 +1244,7 @@ pub(crate) fn door_probe_registration(
     door_registration_from_record(row, loop_name, run, peer_uid, &record)
 }
 
+#[cfg(unix)]
 pub(crate) fn lock_runs_root(
     root: &Path,
     exclusive: bool,
@@ -1177,6 +1261,7 @@ pub(crate) fn lock_runs_root(
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn lock_run_preparation(
     root: &Path,
     run: &str,
@@ -1217,6 +1302,7 @@ pub(crate) fn lock_run_preparation(
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn lock_mailbox(
     root: &Path,
     run: &str,
@@ -1250,6 +1336,7 @@ pub(crate) fn lock_mailbox(
         .map_err(|(_file, error)| LaneError::operation("letter-lock", error.to_string()))
 }
 
+#[cfg(unix)]
 pub(crate) fn lock_mailbox_at(
     root: &std::os::fd::OwnedFd,
     run: &str,
@@ -1283,7 +1370,7 @@ pub(crate) fn reservation_path(root: &Path, run: &str) -> PathBuf {
     root.join(format!(".reservation-{run}.json"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn retire_dead_helper_sockets(
     driver_dir: &Path,
     record: &Value,
@@ -1297,7 +1384,7 @@ fn retire_dead_helper_sockets(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn retire_dead_helper_sockets_with(
     driver_dir: &Path,
     record: &Value,
@@ -1313,6 +1400,7 @@ fn retire_dead_helper_sockets_with(
     Ok(stale.into_iter().map(|(path, _)| path).collect())
 }
 
+#[cfg(unix)]
 fn inspect_dead_helper_sockets_with(
     driver_dir: &Path,
     record: &Value,
@@ -1420,6 +1508,7 @@ fn read_reservation_raw(
     read_reservation_raw_with(path, check_node, true)
 }
 
+#[cfg(unix)]
 fn read_reservation_raw_with(
     path: &Path,
     check_node: bool,
@@ -1451,6 +1540,7 @@ fn read_reservation_raw_with(
     read_reservation_file_raw(opened, path, check_node, strict_reply)
 }
 
+#[cfg(unix)]
 pub(crate) fn read_reservation_file(
     opened: std::io::Result<File>,
     path: &Path,
@@ -1459,6 +1549,7 @@ pub(crate) fn read_reservation_file(
     Ok(read_reservation_file_raw(opened, path, check_node, true)?.map(|(record, _)| record))
 }
 
+#[cfg(unix)]
 fn read_reservation_file_raw(
     opened: std::io::Result<File>,
     path: &Path,
@@ -1521,6 +1612,12 @@ fn read_reservation_file_raw(
     retire::absences::validate(&record)?;
     retire::rewrite::validate(&record)?;
     repin_door::validate(&record)?;
+    verify_workspace_context(&record)?;
+    Ok(Some((record, bytes)))
+}
+
+/// Require that a record and the workspace grant of its plan name the same run.
+fn verify_workspace_context(record: &Value) -> Result<(), LaneError> {
     let workspace = crate::plan::workspace_snapshot(&record["plan"])?;
     if workspace.as_ref().is_some_and(|snapshot| {
         record["loop"] != snapshot.grant.loop_name || record["run"] != snapshot.grant.run
@@ -1530,7 +1627,7 @@ fn read_reservation_file_raw(
             "reservation and workspace identities differ",
         ));
     }
-    Ok(Some((record, bytes)))
+    Ok(())
 }
 
 pub(crate) fn publish_reservation(path: &Path, record: &Value) -> Result<(), LaneError> {
@@ -1543,7 +1640,7 @@ pub(crate) fn publish_reservation(path: &Path, record: &Value) -> Result<(), Lan
     publish_reservation_bytes_named(path, &bytes, attempt)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn publish_reservation_bytes(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
     publish_reservation_bytes_named(path, bytes, None)
 }
@@ -1556,6 +1653,7 @@ fn publish_reservation_bytes_named(
     publish_reservation_bytes_at(path, bytes, attempt, None)
 }
 
+#[cfg(unix)]
 fn publish_reservation_bytes_at(
     path: &Path,
     bytes: &[u8],
@@ -1642,7 +1740,7 @@ fn publish_reservation_bytes_at(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn retire_partial(path: &Path, label: &str) -> Result<Option<PathBuf>, LaneError> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1668,7 +1766,7 @@ fn retire_partial(path: &Path, label: &str) -> Result<Option<PathBuf>, LaneError
     Ok(Some(retired))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn select_free_uid(
     root: &Path,
     run: &str,
@@ -1678,7 +1776,7 @@ pub(crate) fn select_free_uid(
     select_free_uid_with_census(root, run, base, count).map(|(uid, _skipped)| uid)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn select_free_uid_with_census(
     root: &Path,
     run: &str,
@@ -1687,6 +1785,7 @@ fn select_free_uid_with_census(
 ) -> Result<(u32, Vec<String>), LaneError> {
     select_free_uid_with_history(root, run, base, count, &std::collections::BTreeSet::new())
 }
+#[cfg(unix)]
 fn select_registered_worker_uid(
     owner_home: &Path,
     loop_name: &str,
@@ -1699,6 +1798,7 @@ fn select_registered_worker_uid(
         .map_err(|error| LaneError::input("mail-birth", error.to_string()))?;
     select_free_uid_with_history(root, run, base, count, &reserved)
 }
+#[cfg(unix)]
 fn select_free_uid_with_history(
     root: &Path,
     run: &str,
@@ -1714,6 +1814,7 @@ fn select_free_uid_with_history(
 /// # Errors
 ///
 /// Refuses an existing run, malformed prior record, or exhausted range.
+#[cfg(unix)]
 pub fn choose_worker_uid(owner_home: &Path, loop_name: &str, run: &str) -> Result<u32, LaneError> {
     let (plan, _settings) = load_plan(owner_home, loop_name, run, (0, 0))?;
     let root = plan
@@ -1814,6 +1915,7 @@ fn observation_reservation(root: &Path, loop_name: &str, run: &str) -> Result<()
 /// # Errors
 ///
 /// Refuses an absent, oversized, or malformed observation.
+#[cfg(unix)]
 pub fn private_observed_hosts(
     owner_home: &Path,
     loop_name: &str,
@@ -1833,9 +1935,19 @@ pub fn private_observed_hosts(
     let _protected_root = home::pin_parent(root, 0)?;
     observation_reservation(root, loop_name, run)?;
     let bytes = crate::pinned::read_private(root, &path, 0, 0o600, 32_768)?;
-    let source = std::str::from_utf8(&bytes)
+    observation_report(loop_name, run, &path, &bytes)
+}
+
+/// Name the hosts of one protected observation file.
+fn observation_report(
+    loop_name: &str,
+    run: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Value, LaneError> {
+    let source = std::str::from_utf8(bytes)
         .map_err(|error| LaneError::input("host-observation", error.to_string()))?;
-    let hosts = parse_observation(source, run, &path)?;
+    let hosts = parse_observation(source, run, path)?;
     let connected = hosts
         .iter()
         .filter_map(|(host, reached)| reached.then_some(host))
@@ -1850,6 +1962,7 @@ pub fn private_observed_hosts(
 /// # Errors
 ///
 /// Refuses unobserved names, a conflicting prior list, or a failed settings check.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn record_hosts(owner_home: &Path, request: &RecordHostsRequest) -> Result<Value, LaneError> {
     let lane_bin = std::env::current_exe()
@@ -1857,6 +1970,7 @@ pub fn record_hosts(owner_home: &Path, request: &RecordHostsRequest) -> Result<V
     record_hosts_with_lane_bin(owner_home, request, &lane_bin)
 }
 
+#[cfg(unix)]
 fn read_observation_private(
     owner_home: &Path,
     request: &RecordHostsRequest,
@@ -1890,6 +2004,7 @@ fn read_observation_private(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn record_hosts_with_lane_bin(
     owner_home: &Path,
@@ -1899,6 +2014,7 @@ pub(crate) fn record_hosts_with_lane_bin(
     record_hosts_with_lane_bin_from(owner_home, request, lane_bin, Path::new("/"), 0)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn record_hosts_with_lane_bin_from(
     owner_home: &Path,
@@ -1964,6 +2080,26 @@ pub(crate) fn record_hosts_with_lane_bin_from(
             "observation does not name this run and its unenforced mode",
         ));
     }
+    record_observed_hosts(
+        owner_home,
+        request,
+        &settings,
+        (backend, configured_hosts),
+        &observation,
+        started,
+    )
+}
+
+/// Report an observation, or write the reviewed hosts of it into the loop's settings.
+#[allow(clippy::too_many_lines)]
+fn record_observed_hosts(
+    owner_home: &Path,
+    request: &RecordHostsRequest,
+    settings: &Settings,
+    (backend, configured_hosts): (crate::settings::BoxBackend, &[String]),
+    observation: &Value,
+    started: std::time::Instant,
+) -> Result<Value, LaneError> {
     if request.list {
         return Ok(
             json!({"schema":1,"command":"record-hosts","loop":request.loop_name,"run":request.run,"changed":false,"observation":observation,"wall_seconds":started.elapsed().as_secs_f64()}),
@@ -2046,6 +2182,7 @@ pub(crate) fn record_hosts_with_lane_bin_from(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn check_mount_roots(
     plan: &Plan,
     settings: &Settings,
@@ -2150,6 +2287,7 @@ pub(crate) fn check_mount_roots(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn image_check(podman: &Path, image: &str, owner_home: &Path) -> Result<(), LaneError> {
     executable(podman, "container program")?;
     let actual = build::inspect_image(podman, image, owner_home)
@@ -2163,11 +2301,13 @@ pub(crate) fn image_check(podman: &Path, image: &str, owner_home: &Path) -> Resu
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_image_check(podman: &Path, image: &str, owner_home: &Path) -> Result<(), LaneError> {
     let environment = private_podman_environment(owner_home)?;
     image_check_with_environment(podman, image, owner_home, &environment)
 }
 
+#[cfg(unix)]
 pub(crate) fn image_check_with_environment(
     podman: &Path,
     image: &str,
@@ -2186,6 +2326,7 @@ pub(crate) fn image_check_with_environment(
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_argv(
     exe_word: &str,
     podman_word: &str,
@@ -2252,6 +2393,7 @@ fn private_argv(
     Ok(argv)
 }
 
+#[cfg(unix)]
 fn runtime_prepare_argv(
     exe_word: &str,
     podman_word: &str,
@@ -2271,6 +2413,7 @@ fn runtime_prepare_argv(
     ])
 }
 
+#[cfg(unix)]
 fn entry_argv(
     driver: &Path,
     plan: &Plan,
@@ -2306,6 +2449,7 @@ fn insert_fresh_model(argv: &mut Vec<String>, selection: &LaunchModel) {
     );
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn entry_argv_round(
     driver: &Path,
@@ -2414,6 +2558,7 @@ fn planned_step_dir_at(driver_dir: &Path, step: &str) -> Result<PathBuf, LaneErr
     )))
 }
 
+#[cfg(unix)]
 fn record_fresh_step_directory(plan: &Plan, run: &str, output: &str) -> Result<(), LaneError> {
     let exit = output.lines().last().and_then(|line| {
         line.split_whitespace()
@@ -2433,6 +2578,7 @@ fn record_fresh_step_directory(plan: &Plan, run: &str, output: &str) -> Result<(
 /// # Errors
 ///
 /// Refuses missing grants and pins before creating a home or running a container.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn run(owner_home: &Path, request: &LaunchRequest) -> Result<Value, LaneError> {
     run_with_host_root(owner_home, request, Path::new("/"), 0)
@@ -2443,6 +2589,7 @@ pub fn run(owner_home: &Path, request: &LaunchRequest) -> Result<Value, LaneErro
 /// # Errors
 ///
 /// Refuses failed preflight, launch, settlement, or report publication.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn run_with_failure_report(
     owner_home: &Path,
@@ -2459,6 +2606,7 @@ pub fn run_with_failure_report(
     )
 }
 
+#[cfg(unix)]
 fn image_report(
     owner_home: &Path,
     loop_name: &str,
@@ -2481,6 +2629,7 @@ fn image_report(
     Ok(report)
 }
 
+#[cfg(unix)]
 fn box_route_probe(
     report: &Value,
     settings: &Settings,
@@ -2531,6 +2680,7 @@ fn box_route_probe(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn check_backend_image_program(
     settings: &Settings,
     generation: &Value,
@@ -2561,6 +2711,7 @@ pub(crate) fn check_backend_image_program(
     Ok(())
 }
 
+#[cfg(unix)]
 const fn backend_pin_files(
     backend: crate::settings::BoxBackend,
 ) -> &'static [(&'static str, &'static str, u32)] {
@@ -2582,6 +2733,7 @@ const fn backend_pin_files(
 /// Bind the selected installed payload to the owner-reviewed build and install records.
 /// Candidate payload bytes and unselected vendor fields cannot replace that reference;
 /// retain the complete digest for the launch binding (´proto:superlooplane:boxed-launch´).
+#[cfg(unix)]
 pub(crate) fn check_backend_pin_records(
     backend: crate::settings::BoxBackend,
     manifest: &Value,
@@ -2639,7 +2791,7 @@ fn persist_settlement_field_with(
         .and_then(|name| name.strip_prefix(".reservation-"))
         .and_then(|name| name.strip_suffix(".json"))
         .ok_or_else(|| LaneError::input("launch-reservation", "reservation name is malformed"))?;
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, crate::account::caller())?;
     let mut record = read_reservation(path)?
         .ok_or_else(|| LaneError::input("launch-reservation", "protected reservation is absent"))?;
     if record["phase"] != "started"
@@ -2659,6 +2811,7 @@ fn persist_settlement_field_with(
     Ok(record)
 }
 
+#[cfg(unix)]
 fn observer_socket_disposition(slot: &crate::SocketSlot, owner: u32) -> Value {
     match slot.metadata() {
         Ok(None) => json!({"state":"absent"}),
@@ -2679,6 +2832,7 @@ fn observer_socket_disposition(slot: &crate::SocketSlot, owner: u32) -> Value {
     }
 }
 
+#[cfg(unix)]
 fn container_absent_by_label(
     request: &LaunchRequest,
     owner_home: &Path,
@@ -2691,6 +2845,7 @@ fn container_absent_by_label(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn container_absent_for_run(
     podman_bin: &Path,
     owner_home: &Path,
@@ -2719,6 +2874,7 @@ pub(crate) fn container_absent_for_run(
     Ok(output.trim().is_empty())
 }
 
+#[cfg(unix)]
 fn recovery_containers(
     request: &LaunchRequest,
     owner_home: &Path,
@@ -2731,6 +2887,7 @@ fn recovery_containers(
     )
 }
 
+#[cfg(unix)]
 fn proved_exited_containers(
     program: &Path,
     owner_home: &Path,
@@ -2785,6 +2942,7 @@ fn proved_exited_containers(
         .collect()
 }
 
+#[cfg(unix)]
 fn exited_inspection(
     inspected: &str,
     id: &str,
@@ -2834,6 +2992,7 @@ fn exited_inspection(
     )
 }
 
+#[cfg(unix)]
 fn interrupted_recovery_preview(
     record: &Value,
     plan: &Plan,
@@ -2868,6 +3027,7 @@ fn interrupted_recovery_preview(
     Ok(preview)
 }
 
+#[cfg(unix)]
 fn apply_recovery_containers(
     request: &LaunchRequest,
     owner_home: &Path,
@@ -2932,6 +3092,7 @@ fn apply_recovery_containers(
     Ok(())
 }
 
+#[cfg(unix)]
 fn record_probe_start(
     reservation: &Path,
     phase: &str,
@@ -2957,6 +3118,7 @@ fn record_probe_start(
     publish_reservation(reservation, &record)
 }
 
+#[cfg(unix)]
 fn record_probe_process(
     reservation: &Path,
     phase: &str,
@@ -2980,6 +3142,7 @@ fn record_probe_process(
     publish_reservation(reservation, &record)
 }
 
+#[cfg(unix)]
 fn record_probe_end(reservation: &Path, phase: &str, role: &str) -> Result<(), LaneError> {
     let mut record = read_reservation(reservation)?
         .ok_or_else(|| LaneError::input("bound-source", "probe reservation is absent"))?;
@@ -2995,6 +3158,7 @@ fn record_probe_end(reservation: &Path, phase: &str, role: &str) -> Result<(), L
     publish_reservation(reservation, &record)
 }
 
+#[cfg(unix)]
 fn prove_probe_absence_with(
     record: &Value,
     mut presence: impl FnMut(u32, u64) -> crate::container_helper::ProcessPresence,
@@ -3054,6 +3218,7 @@ fn prove_probe_absence_with(
     }
 }
 
+#[cfg(unix)]
 fn require_probe_absence_proof(
     record: &Value,
     mut presence: impl FnMut(u32, u64) -> crate::container_helper::ProcessPresence,
@@ -3114,6 +3279,7 @@ fn attempt_belongs_to_round(marker: &Value, record: &Value) -> bool {
         .is_some_and(|rounds| rounds.len() == 1)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn attempt_evidence_complete(
     driver_dir: &Path,
@@ -3452,6 +3618,7 @@ fn completed_recovery_guidance(record: &Value) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn interrupted_settlement_with(
     record: &Value,
     plan: &Plan,
@@ -3559,6 +3726,7 @@ fn interrupted_settlement_with(
     Ok(preview)
 }
 
+#[cfg(unix)]
 fn interrupted_driver_end(
     record: &Value,
     presence: impl FnMut(u32, u64) -> crate::container_helper::ProcessPresence,
@@ -3669,6 +3837,7 @@ fn interrupted_settlement_success(current: &Value, evidence: &Value) -> bool {
         )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finish_interrupted_settlement_with(
     reservation: &Path,
@@ -3836,7 +4005,7 @@ fn publish_interrupted_phase(
     expected: &Value,
     success: bool,
     evidence: &Value,
-    owner: u32,
+    owner: crate::account::Account,
 ) -> Result<Value, LaneError> {
     let root = reservation
         .parent()
@@ -3885,6 +4054,7 @@ fn publish_interrupted_phase(
     Ok(current)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn complete_interrupted_launch(
     owner_home: &Path,
@@ -4021,6 +4191,7 @@ pub(crate) fn settlement_document(text: &str) -> Result<Value, LaneError> {
     Ok(document)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_with_host_root(
     owner_home: &Path,
@@ -4037,6 +4208,7 @@ pub(crate) fn run_with_host_root(
     )
 }
 
+#[cfg(unix)]
 fn proxy_service_for_launch(
     loop_name: &str,
     observe: bool,
@@ -4050,6 +4222,7 @@ fn proxy_service_for_launch(
     Ok(json!({"verdict":"passed","unit":unit,"active_state":"active","invocation":invocation}))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_with_host_root_and_proxy(
     owner_home: &Path,
@@ -4068,6 +4241,7 @@ pub(crate) fn run_with_host_root_and_proxy(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_with_host_root_and_proxy_with_fallback(
     owner_home: &Path,
@@ -4090,27 +4264,28 @@ fn run_with_host_root_and_proxy_with_fallback(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type HelperParentHook = fn(&Path) -> Result<(), LaneError>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static BEFORE_HELPER_PARENT: std::cell::Cell<Option<HelperParentHook>> = const { std::cell::Cell::new(None) };
     static BEFORE_PRE_DRIVER_SAVE: std::cell::Cell<Option<HelperParentHook>> = const { std::cell::Cell::new(None) };
     static LAUNCH_IDENTITY_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_before_helper_parent(hook: HelperParentHook) {
     BEFORE_HELPER_PARENT.with(|slot| slot.set(Some(hook)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_before_pre_driver_save(hook: HelperParentHook, scope: Option<bool>) {
     BEFORE_PRE_DRIVER_SAVE.with(|slot| slot.set(Some(hook)));
     LAUNCH_IDENTITY_FAILURE.with(|slot| slot.set(scope));
 }
 
+#[cfg(unix)]
 fn launch_process_start(pid: u32) -> Result<u64, LaneError> {
     #[cfg(test)]
     if LAUNCH_IDENTITY_FAILURE.with(|slot| slot.get() == Some(false)) {
@@ -4120,6 +4295,7 @@ fn launch_process_start(pid: u32) -> Result<u64, LaneError> {
     crate::container_helper::process_start(pid)
 }
 
+#[cfg(unix)]
 fn launch_run_scope(loop_name: &str) -> Result<Option<Value>, LaneError> {
     #[cfg(test)]
     {
@@ -4136,7 +4312,7 @@ fn launch_run_scope(loop_name: &str) -> Result<Option<Value>, LaneError> {
     reaping::current_scope(loop_name).map(Some)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_run_with_program(
     owner_home: &Path,
     request: &LaunchRequest,
@@ -4153,6 +4329,7 @@ pub(crate) fn fixture_run_with_program(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_with_program(
     owner_home: &Path,
@@ -5165,6 +5342,7 @@ fn run_with_program(
     report::finish_with_fallback(&verified_runs, &request.run, None, report?, on_failure)
 }
 
+#[cfg(unix)]
 fn record_failed_pre_driver(
     reservation: &Path,
     proxy: &mut Option<(Child, crate::SocketSlot)>,
@@ -5238,6 +5416,7 @@ fn record_failed_pre_driver(
 ///
 /// # Errors
 /// Refuses an invalid window, missing reservation or untrusted namespace.
+#[cfg(unix)]
 pub fn private_reply_candidates(
     owner_home: &Path,
     loop_name: &str,
@@ -5264,6 +5443,7 @@ pub fn private_reply_candidates(
 /// # Errors
 ///
 /// Refuses a linked or foreign run directory and an invalid worker reply.
+#[cfg(unix)]
 pub fn private_settle(owner_home: &Path, loop_name: &str, run: &str) -> Result<Value, LaneError> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(LaneError::input(
@@ -5299,6 +5479,7 @@ pub fn private_settle(owner_home: &Path, loop_name: &str, run: &str) -> Result<V
     )
 }
 
+#[cfg(unix)]
 pub(super) fn verify_settlement_driver_dir(root: &Path, loop_uid: u32) -> Result<(), LaneError> {
     let meta = fs::symlink_metadata(root)
         .map_err(|error| LaneError::input("driver-dir", format!("{}: {error}", root.display())))?;
@@ -5315,6 +5496,7 @@ pub(super) fn verify_settlement_driver_dir(root: &Path, loop_uid: u32) -> Result
 }
 
 // First-dispatch stop accounting must survive a subsequent helper-stop refusal.
+#[cfg(unix)]
 fn finish_dispatch_observer(
     reservation: &Path,
     proxy: &mut Option<(Child, crate::SocketSlot)>,
@@ -5353,6 +5535,7 @@ pub(super) fn settlement_observer_ready(
         }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn record_readback(
     plan: &Plan,
@@ -5363,6 +5546,7 @@ fn record_readback(
     record_readback_with_owner(plan, loop_name, run, persist, 0)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn record_readback_with_owner(
     plan: &Plan,
@@ -5491,6 +5675,7 @@ fn record_readback_with_owner(
     Ok(readback)
 }
 
+#[cfg(unix)]
 fn inspect_readback(path: &Path, worker_uid: u32) -> Result<Value, LaneError> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -5535,6 +5720,7 @@ fn inspect_readback(path: &Path, worker_uid: u32) -> Result<Value, LaneError> {
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 fn start_observer(
@@ -5660,6 +5846,7 @@ fn start_observer(
     ))
 }
 
+#[cfg(unix)]
 fn identify_started_observer(
     child: &mut Child,
     observer_absence_proved: &mut bool,
@@ -5724,6 +5911,7 @@ fn reservation_differences(record: &Value, next: &Value) -> Vec<&'static str> {
     .collect()
 }
 
+#[cfg(unix)]
 fn prior_attempt_started(driver_dir: &Path) -> Result<bool, LaneError> {
     for attempt in 1..=4 {
         let path = protected_identifier_path(driver_dir, attempt)?;
@@ -5910,6 +6098,7 @@ pub(crate) fn terminal_before_launcher(record: &Value) -> bool {
             })
 }
 
+#[cfg(unix)]
 fn recorded_observer_socket(record: &Value) -> Result<Option<PathBuf>, LaneError> {
     if !record["plan"]["vendor_mode"].is_string() {
         return Ok(None);
@@ -5940,6 +6129,7 @@ fn recorded_observer_socket(record: &Value) -> Result<Option<PathBuf>, LaneError
     Ok(Some(Path::new(parent).join(name)))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn recovery_record_with(
     record: &Value,
@@ -6132,6 +6322,7 @@ fn recovery_record_with(
     ))
 }
 
+#[cfg(unix)]
 fn preview_dead_preparation(
     root: &Path,
     plan: &Plan,
@@ -6196,8 +6387,10 @@ fn preview_dead_preparation(
     )
 }
 
+#[cfg(unix)]
 const RETIREMENT_NAME_LIMIT: usize = 4096;
 
+#[cfg(unix)]
 fn planned_retirement(path: &Path, run: &str, index: usize) -> Result<Option<Value>, LaneError> {
     let metadata = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -6257,6 +6450,7 @@ fn planned_retirement(path: &Path, run: &str, index: usize) -> Result<Option<Val
     ))
 }
 
+#[cfg(unix)]
 fn apply_retirement_paths(record: &Value) -> Result<Vec<PathBuf>, LaneError> {
     let paths = record["current_retirement"]["planned_paths"]
         .as_array()
@@ -6321,6 +6515,7 @@ fn apply_retirement_paths(record: &Value) -> Result<Vec<PathBuf>, LaneError> {
     Ok(retired)
 }
 
+#[cfg(unix)]
 fn remove_retired_observer_socket(record: &Value) -> Result<Value, LaneError> {
     let Some(path) = record["current_retirement"]["observer_socket"].as_str() else {
         return Ok(json!({"state":"none"}));
@@ -6353,6 +6548,7 @@ fn remove_retired_observer_socket(record: &Value) -> Result<Value, LaneError> {
     }
 }
 
+#[cfg(unix)]
 fn finish_preparation_retirement(
     record: &mut Value,
     reservation: &Path,
@@ -6416,6 +6612,7 @@ fn finish_preparation_retirement(
     Ok(retired)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn stage_preparation_retirement_with(
     record: &Value,
@@ -6488,6 +6685,7 @@ fn stage_preparation_retirement_with(
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn replace_preparation_with(
     record: &Value,
@@ -6515,6 +6713,7 @@ fn replace_preparation_with(
     finish_preparation_retirement(next, reservation, driver_dir)
 }
 
+#[cfg(unix)]
 fn helper_argv(
     exe_word: &str,
     run_dir: &Path,
@@ -6538,6 +6737,7 @@ fn helper_argv(
     ])
 }
 
+#[cfg(unix)]
 pub(super) fn preflight_helper_round(
     request: &LaunchRequest,
     plan: &Plan,
@@ -6605,6 +6805,7 @@ pub(super) fn preflight_helper_round(
     Ok(report)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn start_helper_with_program(
     request: &LaunchRequest,
@@ -6631,6 +6832,7 @@ fn start_helper_with_program(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn start_helper_observed(
     request: &LaunchRequest,
@@ -6874,6 +7076,7 @@ fn helper_control_warnings(bytes: &[u8], output: &mut impl std::io::Write) {
     }
 }
 
+#[cfg(unix)]
 fn helper_stop_with_stderr(
     result: Result<(), LaneError>,
     helper: &mut Child,
@@ -6891,6 +7094,7 @@ fn helper_stop_with_stderr(
     Ok(())
 }
 
+#[cfg(unix)]
 fn stop_helper(
     child: &mut Child,
     plan: &Plan,
@@ -6899,6 +7103,7 @@ fn stop_helper(
     stop_helper_with_bound(child, plan, verified_runs, Duration::from_secs(90))
 }
 
+#[cfg(unix)]
 fn stop_helper_with_bound(
     child: &mut Child,
     plan: &Plan,
@@ -6922,6 +7127,7 @@ fn stop_helper_with_bound(
     wait_helper_after_stop(child, handshake, Instant::now() + stop_bound, stop_bound)
 }
 
+#[cfg(unix)]
 fn helper_stop_handshake(plan: &Plan, verified_runs: &OwnedFd) -> Result<(), LaneError> {
     let control = crate::container_helper::control_socket_path(&plan.driver_dir)?;
     let slot = crate::SocketSlot::beneath(
@@ -6953,6 +7159,7 @@ fn helper_stop_handshake(plan: &Plan, verified_runs: &OwnedFd) -> Result<(), Lan
     Ok(())
 }
 
+#[cfg(unix)]
 fn wait_helper_after_stop(
     child: &mut Child,
     handshake: Result<(), LaneError>,
@@ -6971,6 +7178,7 @@ fn wait_helper_after_stop(
     }
 }
 
+#[cfg(unix)]
 fn wait_helper_exit(
     child: &mut Child,
     deadline: Instant,
@@ -7003,6 +7211,7 @@ fn wait_helper_exit(
     }
 }
 
+#[cfg(unix)]
 fn stop_observer(child: &mut Child) -> Result<Value, LaneError> {
     let prior = child
         .try_wait()
@@ -7104,6 +7313,7 @@ fn record_dispatch_letter(
 /// # Errors
 ///
 /// Refuses a different namespace identity, settings, letter, or destination.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 pub fn private_make(
@@ -7309,6 +7519,7 @@ pub fn private_make(
     Ok(result)
 }
 
+#[cfg(unix)]
 fn pin_runtime_dir(
     driver_dir: &Path,
     owner_uid: u32,
@@ -7345,6 +7556,7 @@ fn pin_runtime_dir(
     Ok((root_fd, runtime_fd))
 }
 
+#[cfg(unix)]
 fn create_runtime_file(parent: &OwnedFd, name: &str, mode: u32) -> Result<fs::File, LaneError> {
     nix::fcntl::openat(
         parent,
@@ -7356,6 +7568,7 @@ fn create_runtime_file(parent: &OwnedFd, name: &str, mode: u32) -> Result<fs::Fi
     .map_err(|error| LaneError::input("runtime-file", format!("{name}: {error}")))
 }
 
+#[cfg(unix)]
 fn refreshed_client_environment(
     bytes: &[u8],
     device: u64,
@@ -7394,6 +7607,7 @@ fn refreshed_client_environment(
     Ok(refreshed)
 }
 
+#[cfg(unix)]
 fn client_environment_bytes(
     driver_dir: &Path,
     runs_root: &OwnedFd,
@@ -7443,6 +7657,7 @@ fn client_environment_bytes(
     Ok(bytes)
 }
 
+#[cfg(unix)]
 fn prepare_client_environment(
     driver_dir: &Path,
     runs_root: &OwnedFd,
@@ -7454,6 +7669,7 @@ fn prepare_client_environment(
     publish_client_environment(runtime_dir, loop_uid, &bytes)
 }
 
+#[cfg(unix)]
 fn publish_client_environment(
     runtime_dir: &OwnedFd,
     loop_uid: u32,
@@ -7462,6 +7678,7 @@ fn publish_client_environment(
     publish_client_environment_named(runtime_dir, loop_uid, bytes, None)
 }
 
+#[cfg(unix)]
 fn publish_client_environment_named(
     runtime_dir: &OwnedFd,
     loop_uid: u32,
@@ -7512,6 +7729,7 @@ fn publish_client_environment_named(
 /// # Errors
 ///
 /// Refuses changed declarations, allocation, runtime program, or selected plan.
+#[cfg(unix)]
 pub(crate) fn pinned_plan_from_record(
     owner_home: &Path,
     loop_name: &str,
@@ -7529,6 +7747,7 @@ pub(crate) fn pinned_plan_from_record(
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn pinned_plan_from_record_admitted(
     owner_home: &Path,
     loop_name: &str,
@@ -7629,6 +7848,7 @@ pub(crate) fn pinned_plan_from_record_admitted(
 /// # Errors
 ///
 /// Refuses a differing mount, input digest, image identifier, proxy socket, or backend.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn private_prepare_runtime(
     owner_home: &Path,
@@ -7846,6 +8066,7 @@ pub fn private_prepare_runtime(
     Ok(evidence)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn check_pins(
     plan: &Plan,
@@ -8015,6 +8236,496 @@ pub(crate) fn check_pins(
 }
 
 #[cfg(test)]
+mod shared_tests {
+    use std::fmt::Write as _;
+
+    use serde_json::{Value, json};
+
+    use super::{LaunchRequest, RecordHostsRequest, parse_observation, reservation_differences};
+
+    /// ´test:unit:source-declarations-bound-and-validate-local-bare-names´
+    #[test]
+    fn source_declarations_bound_and_validate_local_bare_names() {
+        let names = super::declared_sources(
+            b"Model: gpt-6-sol\nEffort: high\nSources: tools notes\n\nWork.\n",
+        )
+        .expect("declared sources");
+        assert_eq!(
+            names
+                .iter()
+                .map(|source| source.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tools", "notes"]
+        );
+        assert!(names.iter().all(|source| source.seed.is_none()));
+        let seed = "a".repeat(40);
+        let seeded = super::declared_sources(format!("Sources: tools@{seed} notes\n").as_bytes())
+            .expect("seeded source");
+        assert_eq!(seeded[0].seed.as_deref(), Some(seed.as_str()));
+        assert_eq!(seeded[1].seed, None);
+        let rows = super::declared_source_rows(&seeded);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"name":"tools","seed":seed,"source_identity":null,"seeded_at_unix_ns":null}),
+                json!({"name":"notes","seed":null,"source_identity":null,"seeded_at_unix_ns":null}),
+            ]
+        );
+        assert_eq!(
+            super::declared_sources(b"Model: gpt-6-sol\n\nWork.\n").expect("no declaration"),
+            Vec::<super::DeclaredSource>::new()
+        );
+        for letter in [
+            "Sources: tools tools\n",
+            "Sources: ../tools\n",
+            "Sources: tools\nSources: notes\n",
+            "Sources: tools@a\n",
+            "Sources: tools@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tools\n",
+        ] {
+            assert_eq!(
+                super::declared_sources(letter.as_bytes())
+                    .expect_err("invalid sources")
+                    .kind,
+                "letter-sources"
+            );
+        }
+    }
+
+    /// ´test:unit:managed-series-pins-the-catalogue-winner´
+    #[test]
+    fn managed_series_pins_the_catalogue_winner() {
+        use crate::settings::BoxBackend;
+        let fixture = tempfile::tempdir().expect("source");
+        let cache = fixture.path().join("models_cache.json");
+        let select = |letter: &[u8]| {
+            super::LaunchModel::select(letter, Some("series:sol"), Some("high")).expect("selector")
+        };
+        let resolve = |letter: &[u8]| select(letter).resolve(BoxBackend::Codex, fixture.path());
+        assert_eq!(resolve(b"").unwrap_err().kind, "model-catalogue");
+        assert!(resolve(b"Model: literal").unwrap().request.is_none());
+        assert!(
+            select(b"")
+                .resolve(BoxBackend::Claude, fixture.path())
+                .is_err()
+        );
+        let fetched = "2024-01-01T00:00:00.123456789Z";
+        let document = json!({"fetched_at":fetched,"client_version":"1","models":[
+            {"slug":"gpt-6.9-sol","visibility":"list"},
+            {"slug":"gpt-6.10-sol","visibility":"list"},
+            {"slug":"gpt-7-sol","visibility":"hide"}
+        ]});
+        std::fs::write(&cache, document.to_string()).unwrap();
+        let launch = resolve(b"Model: series:sol").expect("letter");
+        assert_eq!(launch.model, "gpt-6.10-sol");
+        assert_eq!(
+            launch.request.as_ref().unwrap()["catalogue"]["fetched_at"],
+            fetched
+        );
+        let saved = launch.record();
+        assert_eq!(saved, select(b"Model: gpt-6.10-sol").record());
+        assert_eq!(resolve(b"").unwrap().model, launch.model);
+        let record = json!({"model_selection":saved,"model_request":launch.request});
+        let settle = || {
+            select(b"Model: series:sol")
+                .dispatch(Some(&record), BoxBackend::Codex, fixture.path())
+                .unwrap()
+        };
+        std::fs::write(&cache, document.to_string().replace("6.10", "9.10")).unwrap();
+        assert_eq!(resolve(b"").unwrap().model, "gpt-9.10-sol");
+        assert_eq!(settle().record(), saved);
+        std::fs::remove_file(&cache).unwrap();
+        assert_eq!(settle().request, launch.request);
+        assert_eq!(settle().record(), saved);
+        std::fs::write(&cache, b"{}").unwrap();
+        assert_eq!(resolve(b"").unwrap_err().kind, "model-catalogue");
+        assert_eq!(
+            select(b"Model: series:sol")
+                .pinned(&saved, launch.request.as_ref())
+                .record(),
+            saved
+        );
+    }
+
+    /// ´test:unit:letter-model-overrides-flags-and-missing-values-refuse´
+    #[test]
+    fn letter_model_overrides_flags_and_missing_values_refuse() {
+        let selection = super::LaunchModel::select(
+            b"Model: gpt-6-sol\nReasoning effort: high\n\nRead back.\n",
+            Some("gpt-5.6-sol"),
+            Some("low"),
+        )
+        .expect("opening declaration");
+        assert_eq!(
+            selection.record(),
+            json!({"model":"gpt-6-sol","effort":"high","model_source":"letter","effort_source":"letter"})
+        );
+        let fallback =
+            super::LaunchModel::select(b"Read back.\n", Some("gpt-6-sol"), Some("xhigh"))
+                .expect("recorded flags");
+        assert_eq!(fallback.record()["model_source"], "launch-flag");
+        assert_eq!(fallback.record()["effort_source"], "launch-flag");
+        assert_eq!(
+            super::LaunchModel::select(b"Read back.\n", None, Some("high"))
+                .expect_err("model absent")
+                .kind,
+            "letter-model"
+        );
+    }
+
+    /// ´test:unit:launch-refuses-argument-repetition-and-keeps-one-letter´
+    #[test]
+    fn launch_refuses_argument_repetition_and_keeps_one_letter() {
+        let args = [
+            "alpha",
+            "R",
+            "--letter",
+            "/fixture/letter",
+            "--observe",
+            "--dry-run",
+        ]
+        .map(String::from);
+        let parsed = LaunchRequest::parse(&args).expect("launch form");
+        assert!(parsed.observe && parsed.dry_run);
+        assert_eq!(parsed.door_scope, crate::door::Scope::Review);
+        assert_eq!(parsed.letter.to_string_lossy(), "/fixture/letter");
+        let review = [
+            "alpha",
+            "R",
+            "--letter",
+            "/fixture/letter",
+            "--door-scope",
+            "review",
+        ]
+        .map(String::from);
+        assert_eq!(
+            LaunchRequest::parse(&review)
+                .expect("review form")
+                .door_scope,
+            crate::door::Scope::Review
+        );
+        let invalid = [
+            "alpha",
+            "R",
+            "--letter",
+            "/fixture/letter",
+            "--door-scope",
+            "all",
+        ]
+        .map(String::from);
+        assert_eq!(
+            LaunchRequest::parse(&invalid)
+                .expect_err("scope refusal")
+                .kind,
+            "door-scope"
+        );
+        let repeated = [
+            "alpha",
+            "R",
+            "--letter",
+            "/fixture/letter",
+            "--letter",
+            "/fixture/other",
+        ]
+        .map(String::from);
+        assert_eq!(
+            LaunchRequest::parse(&repeated).expect_err("repeat").status,
+            2
+        );
+    }
+
+    /// ´test:unit:rotation-private-refusal-keeps-the-source-name-and-digests´
+    #[test]
+    fn rotation_private_refusal_keeps_the_source_name_and_digests() {
+        let expected = "a".repeat(64);
+        let actual = "b".repeat(64);
+        for phase in ["prepare-home", "prepare-runtime"] {
+            let child = crate::error::LaneError::operation(
+                phase,
+                format!(
+                    "private step exited 2: rotate-source: expected digest {expected} differs from inbox digest {actual} wall_seconds=0.125000"
+                ),
+            );
+            let refusal = super::rotation_child_refusal(child);
+            assert_eq!(refusal.kind, "rotate-source");
+            assert!(refusal.detail.contains(&expected));
+            assert!(refusal.detail.contains(&actual));
+            assert!(!refusal.detail.contains("wall_seconds"));
+        }
+    }
+
+    /// ´test:unit:observed-host-record-needs-one-run-marker-and-only-host-ports´
+    #[test]
+    fn observed_host_record_needs_one_run_marker_and_only_host_ports() {
+        let path = std::path::Path::new("/fixture/observed-hosts.txt");
+        let hosts = parse_observation("mode=observing run=R enforcing=false\napi.example.com:443 connected=1\nauth.example.com:443 connected=0\n", "R", path).expect("observed hosts");
+        assert_eq!(hosts.get("api.example.com"), Some(&true));
+        assert_eq!(hosts.get("auth.example.com"), Some(&false));
+        assert_eq!(
+            parse_observation(
+                "mode=enforcing run=R enforcing=true\napi.example.com:443 connected=1\n",
+                "R",
+                path
+            )
+            .expect_err("enforced")
+            .status,
+            2
+        );
+        assert_eq!(
+            parse_observation(
+                "mode=observing run=other enforcing=false\napi.example.com:443 connected=1\n",
+                "R",
+                path
+            )
+            .expect_err("other run")
+            .status,
+            2
+        );
+        assert_eq!(
+            parse_observation(
+                "mode=observing run=R enforcing=false\napi.example.com:8443 connected=1\n",
+                "R",
+                path
+            )
+            .expect_err("other port")
+            .status,
+            2
+        );
+        let args = ["alpha", "R", "--host", "api.example.com"].map(String::from);
+        assert_eq!(
+            RecordHostsRequest::parse(&args).expect("selection").hosts,
+            ["api.example.com"]
+        );
+        let pool = [
+            "alpha",
+            "R",
+            "--host",
+            "api.example.com",
+            "--host",
+            "api.eu.example.com",
+            "--reviewed-pool",
+        ]
+        .map(String::from);
+        assert!(
+            RecordHostsRequest::parse(&pool)
+                .expect("reviewed pool")
+                .reviewed_pool
+        );
+        let listed = RecordHostsRequest::parse(&["alpha", "R", "--list"].map(String::from))
+            .expect("list only");
+        assert!(listed.list && listed.hosts.is_empty());
+        let mut many = String::from("mode=observing run=R enforcing=false\n");
+        for index in 0..129 {
+            writeln!(&mut many, "host{index}.example.com:443 connected=1").expect("host line");
+        }
+        assert_eq!(
+            parse_observation(&many, "R", path)
+                .expect_err("reader shares writer's host bound")
+                .kind,
+            "host-observation"
+        );
+    }
+
+    /// ´test:unit:stale-preparation-names-each-differing-run-field´
+    #[test]
+    fn stale_preparation_names_each_differing_run_field() {
+        let old = json!({"phase":"preparing","loop":"alpha","run":"R","worker_uid":41001,"plan":{"x":1},"letter_source":"/letter-a"});
+        let next = json!({"phase":"preparing","loop":"alpha","run":"R","worker_uid":41002,"plan":{"x":2},"letter_source":"/letter-b"});
+        assert_eq!(
+            reservation_differences(&old, &next),
+            ["worker UID", "plan document", "letter source"]
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the asserted generation binding fails.
+    /// ´test:unit:container-attempt-evidence-is-bound-to-launcher-generation´
+    #[test]
+    fn container_attempt_evidence_is_bound_to_launcher_generation() {
+        let mut record = serde_json::json!({"launcher_pid":42,"launcher_start":100,"rounds":[{"reply_designation":{"state":"unmeasured"},}]});
+        let marker = serde_json::json!({"launcher_pid":42,"launcher_start":100});
+        assert!(super::attempt_belongs_to_round(&marker, &record));
+        record["launcher_start"] = serde_json::json!(101);
+        assert!(!super::attempt_belongs_to_round(&marker, &record));
+        assert!(super::attempt_belongs_to_round(
+            &serde_json::json!({}),
+            &record
+        ));
+        record["rounds"] = serde_json::json!([{}, {}]);
+        assert!(!super::attempt_belongs_to_round(
+            &serde_json::json!({}),
+            &record
+        ));
+    }
+
+    /// # Panics
+    /// Panics only if a driver failure loses whether a child started.
+    /// ´test:unit:driver-completion-distinguishes-runtime-and-start-failure´
+    #[test]
+    fn driver_completion_distinguishes_runtime_and_start_failure() {
+        let result = Err(crate::error::LaneError::operation(
+            "driver-launch",
+            "runtime failure",
+        ));
+        for (started, state) in [(false, "not-started"), (true, "completed")] {
+            let end =
+                super::driver_completion(&result, started, &crate::build::ChildEnd::default());
+            assert_eq!(end["state"], state);
+            assert_eq!(end["successful"], false);
+            assert_eq!(end["detail"], "driver-launch: runtime failure");
+        }
+    }
+
+    /// # Panics
+    ///
+    /// Panics only if recovery admits a state outside failed post-driver incompletion.
+    /// ´test:unit:failed-driver-recovery-admission-is-narrow´
+    #[test]
+    fn failed_driver_recovery_admission_is_narrow() {
+        let record = json!({"phase":"failed","driver_entry_pid":crate::dead_pid::DEAD_LOCK_PID,"driver_entry_start":1});
+        assert!(super::failed_driver_recovery(&record));
+        for (key, value) in [
+            ("phase", json!("started")),
+            ("phase", json!("preparing")),
+            ("phase", json!("settled")),
+            ("driver_entry_pid", Value::Null),
+            ("driver_entry_start", Value::Null),
+            ("pre_driver_failure", json!("failure before driver")),
+            ("pre_driver_failure", Value::Null),
+        ] {
+            let mut changed = record.clone();
+            changed[key] = value;
+            assert!(!super::failed_driver_recovery(&changed), "{key}");
+        }
+        for (driver, helper, admitted) in [
+            ("completed", "completed", false),
+            ("completed", "failed", true),
+            ("failed", "completed", true),
+        ] {
+            let mut changed = record.clone();
+            changed["driver_end"] = json!({"state":driver});
+            changed["helper_end"] = json!({"state":helper});
+            assert_eq!(super::failed_driver_recovery(&changed), admitted);
+        }
+    }
+
+    /// ´test:unit:boxed-backend-pinned-comparison-refuses-vendor-change´
+    #[test]
+    fn boxed_backend_pinned_comparison_refuses_vendor_change() {
+        let codex = serde_json::json!({"backend":"codex"});
+        let claude = serde_json::json!({"backend":"claude"});
+        assert_eq!(
+            super::compare_pinned_plan(&codex, &claude)
+                .expect_err("vendor change")
+                .kind,
+            "backend-selection"
+        );
+        assert_eq!(
+            super::compare_pinned_plan(&serde_json::json!({}), &serde_json::json!({}))
+                .expect_err("no implicit backend")
+                .kind,
+            "backend-selection"
+        );
+    }
+
+    /// ´test:unit:changed-plan-detail-names-the-door-repin-route-and-other-pinned-inputs´
+    #[test]
+    fn changed_plan_detail_names_the_door_repin_route_and_other_pinned_inputs() {
+        let saved = serde_json::json!({"backend":"codex","door":{"stub_sha256":"old"},"door_floor":"audit"});
+        let door = serde_json::json!({"backend":"codex","door":{"stub_sha256":"new"},"door_floor":"audit"});
+        let other = serde_json::json!({"backend":"codex","door":{"stub_sha256":"old"},"door_floor":"enforce"});
+        let mixed = serde_json::json!({"backend":"codex","door":{"stub_sha256":"new"},"door_floor":"enforce"});
+        for current in [&door, &mixed] {
+            let error = super::compare_pinned_plan(&saved, current).expect_err("drift");
+            assert_eq!(error.kind, "plan-read");
+            for text in [
+                "launch LOOP RUN --repin-door --dry-run",
+                "both door objects and preview_sha256",
+                "launch LOOP RUN --repin-door --expect-digest HEX",
+                "ordinary resume dry run",
+            ] {
+                assert!(error.detail.contains(text), "{} lacks {text}", error.detail);
+            }
+        }
+        let error = super::compare_pinned_plan(&saved, &other).expect_err("other drift");
+        assert_eq!(error.kind, "plan-read");
+        assert!(
+            error
+                .detail
+                .contains("differing keys: door_floor; reconcile the named pinned inputs")
+        );
+        assert!(!error.detail.contains("--repin-door"));
+        let error = super::compare_pinned_plan(&saved, &mixed).expect_err("mixed drift");
+        assert!(error.detail.contains(
+            "differing keys: door, door_floor; first reconcile the named non-door pinned inputs"
+        ));
+        assert!(super::compare_pinned_plan(&saved, &saved).is_ok());
+    }
+
+    /// ´test:unit:changed-plan-detail-names-door-floor´
+    #[test]
+    fn changed_plan_detail_names_door_floor() {
+        let saved = serde_json::json!({"schema":1,"door_floor":null,"loop":"alpha"});
+        let current = serde_json::json!({"schema":1,"door_floor":"allow","loop":"alpha"});
+        assert_eq!(super::differing_plan_keys(&saved, &current), "door_floor");
+    }
+
+    /// ´test:unit:saved-box-without-priority-marker-names-retirement-route´
+    #[test]
+    fn saved_box_without_priority_marker_names_retirement_route() {
+        let current: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
+        let mut recorded = current.clone();
+        let words = recorded["runtime_argv"]
+            .as_array_mut()
+            .expect("runtime words");
+        let marker = superloop_cli_common::host_priority::MARKER_ENV;
+        let index = words
+            .windows(2)
+            .position(|pair| pair[0] == "-e" && pair[1] == marker)
+            .expect("priority selector");
+        words.drain(index..index + 2);
+        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
+            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
+                .expect("saved vector digest")
+        );
+        let error = super::compare_pinned_plan(&recorded, &current).expect_err("older boxed plan");
+        assert_eq!(error.kind, "plan-read");
+        assert_eq!(
+            error.detail,
+            "protected plan differs from the current pinned plan; differing keys: box_gate, runtime_argv; this saved boxed plan lacks the current priority marker selector; settle and harvest this run, retire it, then start a fresh boxed run for further work; reconciliation of pinned inputs does not apply"
+        );
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!("0".repeat(64));
+        let error = super::compare_pinned_plan(&recorded, &current)
+            .expect_err("unmatched saved hash is ordinary drift");
+        assert!(error.detail.contains("reconcile the named pinned inputs"));
+    }
+
+    /// ´test:unit:other-box-vector-mismatch-keeps-reconciliation-route´
+    #[test]
+    fn other_box_vector_mismatch_keeps_reconciliation_route() {
+        let current: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
+        let mut recorded = current.clone();
+        recorded["runtime_argv"][0] = serde_json::json!("--different-option");
+        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
+            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
+                .expect("changed vector digest")
+        );
+        let error = super::compare_pinned_plan(&recorded, &current).expect_err("other drift");
+        assert_eq!(error.kind, "plan-read");
+        assert!(
+            error
+                .detail
+                .contains("differing keys: box_gate, runtime_argv")
+        );
+        assert!(error.detail.contains("reconcile the named pinned inputs"));
+        assert!(!error.detail.contains("settle and harvest this run"));
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     /// The launch's cleared child environment carries a selected priority chain.
     /// ´test:unit:launch-environment-carries-priority-chain´
@@ -8222,25 +8933,6 @@ mod tests {
         assert_eq!(plan["target"], serde_json::json!(last));
     }
 
-    /// ´test:unit:boxed-backend-pinned-comparison-refuses-vendor-change´
-    #[test]
-    fn boxed_backend_pinned_comparison_refuses_vendor_change() {
-        let codex = serde_json::json!({"backend":"codex"});
-        let claude = serde_json::json!({"backend":"claude"});
-        assert_eq!(
-            super::compare_pinned_plan(&codex, &claude)
-                .expect_err("vendor change")
-                .kind,
-            "backend-selection"
-        );
-        assert_eq!(
-            super::compare_pinned_plan(&serde_json::json!({}), &serde_json::json!({}))
-                .expect_err("no implicit backend")
-                .kind,
-            "backend-selection"
-        );
-    }
-
     /// # Panics
     /// Panics if the saved Claude plan no longer passes the box gate, attestation,
     /// or pinned-plan comparison used by a resumed run.
@@ -8265,48 +8957,6 @@ mod tests {
                 .kind,
             "plan-read"
         );
-    }
-
-    /// ´test:unit:changed-plan-detail-names-the-door-repin-route-and-other-pinned-inputs´
-    #[test]
-    fn changed_plan_detail_names_the_door_repin_route_and_other_pinned_inputs() {
-        let saved = serde_json::json!({"backend":"codex","door":{"stub_sha256":"old"},"door_floor":"audit"});
-        let door = serde_json::json!({"backend":"codex","door":{"stub_sha256":"new"},"door_floor":"audit"});
-        let other = serde_json::json!({"backend":"codex","door":{"stub_sha256":"old"},"door_floor":"enforce"});
-        let mixed = serde_json::json!({"backend":"codex","door":{"stub_sha256":"new"},"door_floor":"enforce"});
-        for current in [&door, &mixed] {
-            let error = super::compare_pinned_plan(&saved, current).expect_err("drift");
-            assert_eq!(error.kind, "plan-read");
-            for text in [
-                "launch LOOP RUN --repin-door --dry-run",
-                "both door objects and preview_sha256",
-                "launch LOOP RUN --repin-door --expect-digest HEX",
-                "ordinary resume dry run",
-            ] {
-                assert!(error.detail.contains(text), "{} lacks {text}", error.detail);
-            }
-        }
-        let error = super::compare_pinned_plan(&saved, &other).expect_err("other drift");
-        assert_eq!(error.kind, "plan-read");
-        assert!(
-            error
-                .detail
-                .contains("differing keys: door_floor; reconcile the named pinned inputs")
-        );
-        assert!(!error.detail.contains("--repin-door"));
-        let error = super::compare_pinned_plan(&saved, &mixed).expect_err("mixed drift");
-        assert!(error.detail.contains(
-            "differing keys: door, door_floor; first reconcile the named non-door pinned inputs"
-        ));
-        assert!(super::compare_pinned_plan(&saved, &saved).is_ok());
-    }
-
-    /// ´test:unit:changed-plan-detail-names-door-floor´
-    #[test]
-    fn changed_plan_detail_names_door_floor() {
-        let saved = serde_json::json!({"schema":1,"door_floor":null,"loop":"alpha"});
-        let current = serde_json::json!({"schema":1,"door_floor":"allow","loop":"alpha"});
-        assert_eq!(super::differing_plan_keys(&saved, &current), "door_floor");
     }
 
     /// ´test:unit:reservation-loop-identity-refuses-conflicting-driver-owner´
@@ -8357,27 +9007,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Panics only if the asserted generation binding fails.
-    /// ´test:unit:container-attempt-evidence-is-bound-to-launcher-generation´
-    #[test]
-    fn container_attempt_evidence_is_bound_to_launcher_generation() {
-        let mut record = serde_json::json!({"launcher_pid":42,"launcher_start":100,"rounds":[{"reply_designation":{"state":"unmeasured"},}]});
-        let marker = serde_json::json!({"launcher_pid":42,"launcher_start":100});
-        assert!(super::attempt_belongs_to_round(&marker, &record));
-        record["launcher_start"] = serde_json::json!(101);
-        assert!(!super::attempt_belongs_to_round(&marker, &record));
-        assert!(super::attempt_belongs_to_round(
-            &serde_json::json!({}),
-            &record
-        ));
-        record["rounds"] = serde_json::json!([{}, {}]);
-        assert!(!super::attempt_belongs_to_round(
-            &serde_json::json!({}),
-            &record
-        ));
-    }
-
     use std::collections::BTreeMap;
     /// # Panics
     /// Panics only if completed-process evidence loses the unsuccessful outcome.
@@ -8388,24 +9017,6 @@ mod tests {
         let end = super::helper_parent_end(42, 100, std::process::ExitStatus::from_raw(256), None);
         assert_eq!(end["state"], "completed");
         assert_eq!(end["successful"], false);
-    }
-
-    /// # Panics
-    /// Panics only if a driver failure loses whether a child started.
-    /// ´test:unit:driver-completion-distinguishes-runtime-and-start-failure´
-    #[test]
-    fn driver_completion_distinguishes_runtime_and_start_failure() {
-        let result = Err(crate::error::LaneError::operation(
-            "driver-launch",
-            "runtime failure",
-        ));
-        for (started, state) in [(false, "not-started"), (true, "completed")] {
-            let end =
-                super::driver_completion(&result, started, &crate::build::ChildEnd::default());
-            assert_eq!(end["state"], state);
-            assert_eq!(end["successful"], false);
-            assert_eq!(end["detail"], "driver-launch: runtime failure");
-        }
     }
 
     /// # Panics
@@ -8514,7 +9125,6 @@ mod tests {
         assert!(completion.get("cause").is_none());
         assert!(completion.get("bound_seconds").is_none());
     }
-    use std::fmt::Write as _;
     use std::fs;
     use std::io::Write as _;
     use std::os::fd::OwnedFd;
@@ -8530,45 +9140,12 @@ mod tests {
         LaunchRequest, RecordHostsRequest, bounded_observer_stderr, create_runtime_file,
         driver_runtime_contract, helper_parent_end, identify_started_observer, inspect_readback,
         lock_run_preparation, lock_runs_root, observation_reservation, observer_exit_detail,
-        parse_observation, pin_runtime_dir, private_podman_environment_from, publish_reservation,
+        pin_runtime_dir, private_podman_environment_from, publish_reservation,
         read_observation_private, record_failed_pre_driver, recovery_record_with,
-        replace_preparation_with, reservation_differences, reservation_path,
-        retire_dead_helper_sockets, retire_dead_helper_sockets_with, retire_partial,
-        select_free_uid, stage_preparation_retirement_with, stop_observer,
+        replace_preparation_with, reservation_path, retire_dead_helper_sockets,
+        retire_dead_helper_sockets_with, retire_partial, select_free_uid,
+        stage_preparation_retirement_with, stop_observer,
     };
-
-    /// # Panics
-    ///
-    /// Panics only if recovery admits a state outside failed post-driver incompletion.
-    /// ´test:unit:failed-driver-recovery-admission-is-narrow´
-    #[test]
-    fn failed_driver_recovery_admission_is_narrow() {
-        let record = json!({"phase":"failed","driver_entry_pid":crate::dead_pid::DEAD_LOCK_PID,"driver_entry_start":1});
-        assert!(super::failed_driver_recovery(&record));
-        for (key, value) in [
-            ("phase", json!("started")),
-            ("phase", json!("preparing")),
-            ("phase", json!("settled")),
-            ("driver_entry_pid", Value::Null),
-            ("driver_entry_start", Value::Null),
-            ("pre_driver_failure", json!("failure before driver")),
-            ("pre_driver_failure", Value::Null),
-        ] {
-            let mut changed = record.clone();
-            changed[key] = value;
-            assert!(!super::failed_driver_recovery(&changed), "{key}");
-        }
-        for (driver, helper, admitted) in [
-            ("completed", "completed", false),
-            ("completed", "failed", true),
-            ("failed", "completed", true),
-        ] {
-            let mut changed = record.clone();
-            changed["driver_end"] = json!({"state":driver});
-            changed["helper_end"] = json!({"state":helper});
-            assert_eq!(super::failed_driver_recovery(&changed), admitted);
-        }
-    }
 
     /// # Panics
     ///
@@ -8687,74 +9264,6 @@ mod tests {
                 .expect("present"),
             small
         );
-    }
-
-    /// ´test:unit:source-declarations-bound-and-validate-local-bare-names´
-    #[test]
-    fn source_declarations_bound_and_validate_local_bare_names() {
-        let names = super::declared_sources(
-            b"Model: gpt-6-sol\nEffort: high\nSources: tools notes\n\nWork.\n",
-        )
-        .expect("declared sources");
-        assert_eq!(
-            names
-                .iter()
-                .map(|source| source.name.as_str())
-                .collect::<Vec<_>>(),
-            ["tools", "notes"]
-        );
-        assert!(names.iter().all(|source| source.seed.is_none()));
-        let seed = "a".repeat(40);
-        let seeded = super::declared_sources(format!("Sources: tools@{seed} notes\n").as_bytes())
-            .expect("seeded source");
-        assert_eq!(seeded[0].seed.as_deref(), Some(seed.as_str()));
-        assert_eq!(seeded[1].seed, None);
-        let rows = super::declared_source_rows(&seeded);
-        assert_eq!(
-            rows,
-            vec![
-                json!({"name":"tools","seed":seed,"source_identity":null,"seeded_at_unix_ns":null}),
-                json!({"name":"notes","seed":null,"source_identity":null,"seeded_at_unix_ns":null}),
-            ]
-        );
-        assert_eq!(
-            super::declared_sources(b"Model: gpt-6-sol\n\nWork.\n").expect("no declaration"),
-            Vec::<super::DeclaredSource>::new()
-        );
-        for letter in [
-            "Sources: tools tools\n",
-            "Sources: ../tools\n",
-            "Sources: tools\nSources: notes\n",
-            "Sources: tools@a\n",
-            "Sources: tools@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tools\n",
-        ] {
-            assert_eq!(
-                super::declared_sources(letter.as_bytes())
-                    .expect_err("invalid sources")
-                    .kind,
-                "letter-sources"
-            );
-        }
-    }
-
-    /// ´test:unit:rotation-private-refusal-keeps-the-source-name-and-digests´
-    #[test]
-    fn rotation_private_refusal_keeps_the_source_name_and_digests() {
-        let expected = "a".repeat(64);
-        let actual = "b".repeat(64);
-        for phase in ["prepare-home", "prepare-runtime"] {
-            let child = crate::error::LaneError::operation(
-                phase,
-                format!(
-                    "private step exited 2: rotate-source: expected digest {expected} differs from inbox digest {actual} wall_seconds=0.125000"
-                ),
-            );
-            let refusal = super::rotation_child_refusal(child);
-            assert_eq!(refusal.kind, "rotate-source");
-            assert!(refusal.detail.contains(&expected));
-            assert!(refusal.detail.contains(&actual));
-            assert!(!refusal.detail.contains("wall_seconds"));
-        }
     }
 
     fn prove_empty_probe_journal(record: &mut Value) {
@@ -8921,86 +9430,6 @@ mod tests {
         assert_eq!(preview["anchor_manifest"]["state"], "bound-on-launch");
     }
 
-    /// ´test:unit:managed-series-pins-the-catalogue-winner´
-    #[test]
-    fn managed_series_pins_the_catalogue_winner() {
-        use crate::settings::BoxBackend;
-        let fixture = tempfile::tempdir().expect("source");
-        let cache = fixture.path().join("models_cache.json");
-        let select = |letter: &[u8]| {
-            super::LaunchModel::select(letter, Some("series:sol"), Some("high")).expect("selector")
-        };
-        let resolve = |letter: &[u8]| select(letter).resolve(BoxBackend::Codex, fixture.path());
-        assert_eq!(resolve(b"").unwrap_err().kind, "model-catalogue");
-        assert!(resolve(b"Model: literal").unwrap().request.is_none());
-        assert!(
-            select(b"")
-                .resolve(BoxBackend::Claude, fixture.path())
-                .is_err()
-        );
-        let fetched = "2024-01-01T00:00:00.123456789Z";
-        let document = json!({"fetched_at":fetched,"client_version":"1","models":[
-            {"slug":"gpt-6.9-sol","visibility":"list"},
-            {"slug":"gpt-6.10-sol","visibility":"list"},
-            {"slug":"gpt-7-sol","visibility":"hide"}
-        ]});
-        std::fs::write(&cache, document.to_string()).unwrap();
-        let launch = resolve(b"Model: series:sol").expect("letter");
-        assert_eq!(launch.model, "gpt-6.10-sol");
-        assert_eq!(
-            launch.request.as_ref().unwrap()["catalogue"]["fetched_at"],
-            fetched
-        );
-        let saved = launch.record();
-        assert_eq!(saved, select(b"Model: gpt-6.10-sol").record());
-        assert_eq!(resolve(b"").unwrap().model, launch.model);
-        let record = json!({"model_selection":saved,"model_request":launch.request});
-        let settle = || {
-            select(b"Model: series:sol")
-                .dispatch(Some(&record), BoxBackend::Codex, fixture.path())
-                .unwrap()
-        };
-        std::fs::write(&cache, document.to_string().replace("6.10", "9.10")).unwrap();
-        assert_eq!(resolve(b"").unwrap().model, "gpt-9.10-sol");
-        assert_eq!(settle().record(), saved);
-        std::fs::remove_file(&cache).unwrap();
-        assert_eq!(settle().request, launch.request);
-        assert_eq!(settle().record(), saved);
-        std::fs::write(&cache, b"{}").unwrap();
-        assert_eq!(resolve(b"").unwrap_err().kind, "model-catalogue");
-        assert_eq!(
-            select(b"Model: series:sol")
-                .pinned(&saved, launch.request.as_ref())
-                .record(),
-            saved
-        );
-    }
-
-    /// ´test:unit:letter-model-overrides-flags-and-missing-values-refuse´
-    #[test]
-    fn letter_model_overrides_flags_and_missing_values_refuse() {
-        let selection = super::LaunchModel::select(
-            b"Model: gpt-6-sol\nReasoning effort: high\n\nRead back.\n",
-            Some("gpt-5.6-sol"),
-            Some("low"),
-        )
-        .expect("opening declaration");
-        assert_eq!(
-            selection.record(),
-            json!({"model":"gpt-6-sol","effort":"high","model_source":"letter","effort_source":"letter"})
-        );
-        let fallback =
-            super::LaunchModel::select(b"Read back.\n", Some("gpt-6-sol"), Some("xhigh"))
-                .expect("recorded flags");
-        assert_eq!(fallback.record()["model_source"], "launch-flag");
-        assert_eq!(fallback.record()["effort_source"], "launch-flag");
-        assert_eq!(
-            super::LaunchModel::select(b"Read back.\n", None, Some("high"))
-                .expect_err("model absent")
-                .kind,
-            "letter-model"
-        );
-    }
     use crate::container_helper::ProcessPresence;
     use crate::plan::Plan;
 
@@ -10377,17 +10806,6 @@ mod tests {
         );
     }
 
-    /// ´test:unit:stale-preparation-names-each-differing-run-field´
-    #[test]
-    fn stale_preparation_names_each_differing_run_field() {
-        let old = json!({"phase":"preparing","loop":"alpha","run":"R","worker_uid":41001,"plan":{"x":1},"letter_source":"/letter-a"});
-        let next = json!({"phase":"preparing","loop":"alpha","run":"R","worker_uid":41002,"plan":{"x":2},"letter_source":"/letter-b"});
-        assert_eq!(
-            reservation_differences(&old, &next),
-            ["worker UID", "plan document", "letter source"]
-        );
-    }
-
     /// ´test:unit:dead-preparation-with-new-plan-retires-partials-and-records-old-identity´
     #[test]
     fn dead_preparation_with_new_plan_retires_partials_and_records_old_identity() {
@@ -11193,67 +11611,6 @@ mod tests {
         assert!(!outside.join("runtime.argv").exists());
     }
 
-    /// ´test:unit:launch-refuses-argument-repetition-and-keeps-one-letter´
-    #[test]
-    fn launch_refuses_argument_repetition_and_keeps_one_letter() {
-        let args = [
-            "alpha",
-            "R",
-            "--letter",
-            "/fixture/letter",
-            "--observe",
-            "--dry-run",
-        ]
-        .map(String::from);
-        let parsed = LaunchRequest::parse(&args).expect("launch form");
-        assert!(parsed.observe && parsed.dry_run);
-        assert_eq!(parsed.door_scope, crate::door::Scope::Review);
-        assert_eq!(parsed.letter.to_string_lossy(), "/fixture/letter");
-        let review = [
-            "alpha",
-            "R",
-            "--letter",
-            "/fixture/letter",
-            "--door-scope",
-            "review",
-        ]
-        .map(String::from);
-        assert_eq!(
-            LaunchRequest::parse(&review)
-                .expect("review form")
-                .door_scope,
-            crate::door::Scope::Review
-        );
-        let invalid = [
-            "alpha",
-            "R",
-            "--letter",
-            "/fixture/letter",
-            "--door-scope",
-            "all",
-        ]
-        .map(String::from);
-        assert_eq!(
-            LaunchRequest::parse(&invalid)
-                .expect_err("scope refusal")
-                .kind,
-            "door-scope"
-        );
-        let repeated = [
-            "alpha",
-            "R",
-            "--letter",
-            "/fixture/letter",
-            "--letter",
-            "/fixture/other",
-        ]
-        .map(String::from);
-        assert_eq!(
-            LaunchRequest::parse(&repeated).expect_err("repeat").status,
-            2
-        );
-    }
-
     /// ´test:unit:uid-table-skips-driver-runs-and-refuses-malformed-reservations´
     #[test]
     fn uid_table_skips_driver_runs_and_refuses_malformed_reservations() {
@@ -11359,78 +11716,6 @@ mod tests {
                 .expect_err("same run started")
                 .kind,
             "already-exists"
-        );
-    }
-
-    /// ´test:unit:observed-host-record-needs-one-run-marker-and-only-host-ports´
-    #[test]
-    fn observed_host_record_needs_one_run_marker_and_only_host_ports() {
-        let path = std::path::Path::new("/fixture/observed-hosts.txt");
-        let hosts = parse_observation("mode=observing run=R enforcing=false\napi.example.com:443 connected=1\nauth.example.com:443 connected=0\n", "R", path).expect("observed hosts");
-        assert_eq!(hosts.get("api.example.com"), Some(&true));
-        assert_eq!(hosts.get("auth.example.com"), Some(&false));
-        assert_eq!(
-            parse_observation(
-                "mode=enforcing run=R enforcing=true\napi.example.com:443 connected=1\n",
-                "R",
-                path
-            )
-            .expect_err("enforced")
-            .status,
-            2
-        );
-        assert_eq!(
-            parse_observation(
-                "mode=observing run=other enforcing=false\napi.example.com:443 connected=1\n",
-                "R",
-                path
-            )
-            .expect_err("other run")
-            .status,
-            2
-        );
-        assert_eq!(
-            parse_observation(
-                "mode=observing run=R enforcing=false\napi.example.com:8443 connected=1\n",
-                "R",
-                path
-            )
-            .expect_err("other port")
-            .status,
-            2
-        );
-        let args = ["alpha", "R", "--host", "api.example.com"].map(String::from);
-        assert_eq!(
-            RecordHostsRequest::parse(&args).expect("selection").hosts,
-            ["api.example.com"]
-        );
-        let pool = [
-            "alpha",
-            "R",
-            "--host",
-            "api.example.com",
-            "--host",
-            "api.eu.example.com",
-            "--reviewed-pool",
-        ]
-        .map(String::from);
-        assert!(
-            RecordHostsRequest::parse(&pool)
-                .expect("reviewed pool")
-                .reviewed_pool
-        );
-        let listed = RecordHostsRequest::parse(&["alpha", "R", "--list"].map(String::from))
-            .expect("list only");
-        assert!(listed.list && listed.hosts.is_empty());
-        let mut many = String::from("mode=observing run=R enforcing=false\n");
-        for index in 0..129 {
-            writeln!(&mut many, "host{index}.example.com:443 connected=1").expect("host line");
-        }
-        assert_eq!(
-            parse_observation(&many, "R", path)
-                .expect_err("reader shares writer's host bound")
-                .kind,
-            "host-observation"
         );
     }
 
@@ -11606,60 +11891,5 @@ mod tests {
                 expected
             );
         }
-    }
-
-    /// ´test:unit:saved-box-without-priority-marker-names-retirement-route´
-    #[test]
-    fn saved_box_without_priority_marker_names_retirement_route() {
-        let current: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
-        let mut recorded = current.clone();
-        let words = recorded["runtime_argv"]
-            .as_array_mut()
-            .expect("runtime words");
-        let marker = superloop_cli_common::host_priority::MARKER_ENV;
-        let index = words
-            .windows(2)
-            .position(|pair| pair[0] == "-e" && pair[1] == marker)
-            .expect("priority selector");
-        words.drain(index..index + 2);
-        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
-        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
-            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
-                .expect("saved vector digest")
-        );
-        let error = super::compare_pinned_plan(&recorded, &current).expect_err("older boxed plan");
-        assert_eq!(error.kind, "plan-read");
-        assert_eq!(
-            error.detail,
-            "protected plan differs from the current pinned plan; differing keys: box_gate, runtime_argv; this saved boxed plan lacks the current priority marker selector; settle and harvest this run, retire it, then start a fresh boxed run for further work; reconciliation of pinned inputs does not apply"
-        );
-        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!("0".repeat(64));
-        let error = super::compare_pinned_plan(&recorded, &current)
-            .expect_err("unmatched saved hash is ordinary drift");
-        assert!(error.detail.contains("reconcile the named pinned inputs"));
-    }
-
-    /// ´test:unit:other-box-vector-mismatch-keeps-reconciliation-route´
-    #[test]
-    fn other_box_vector_mismatch_keeps_reconciliation_route() {
-        let current: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
-        let mut recorded = current.clone();
-        recorded["runtime_argv"][0] = serde_json::json!("--different-option");
-        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
-        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
-            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
-                .expect("changed vector digest")
-        );
-        let error = super::compare_pinned_plan(&recorded, &current).expect_err("other drift");
-        assert_eq!(error.kind, "plan-read");
-        assert!(
-            error
-                .detail
-                .contains("differing keys: box_gate, runtime_argv")
-        );
-        assert!(error.detail.contains("reconcile the named pinned inputs"));
-        assert!(!error.detail.contains("settle and harvest this run"));
     }
 }

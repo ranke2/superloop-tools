@@ -1,20 +1,41 @@
 //! Read each round's owner record before its event region.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read as _, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::fd::FromRawFd as _;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access::verify_only_trusted_can_replace,
+    dir::{Access, DirError},
+};
 
-use crate::{build, error::LaneError, home, plan::Plan};
+use crate::account::Account;
+#[cfg(windows)]
+use crate::account::caller;
+#[cfg(unix)]
+use crate::build;
+use crate::{error::LaneError, home, plan::Plan};
+#[cfg(windows)]
+use crate::{host_refusal::detail, pinned::trusted};
 
 use super::{checkout, letters::valid_step};
 
@@ -24,11 +45,20 @@ const MAX_PRIVATE_RESPONSE_BYTES: usize = 1_572_864;
 // Keep at most 524,288 serialized event-array bytes from the newest events.
 const MAX_EVENT_DELTA_BYTES: usize = 524_288;
 
+/// The directory of a round, held while its files are read.
+#[cfg(unix)]
+pub(super) type RoundDir = File;
+/// The directory of a round. It keeps its name while the value lives; the files in it
+/// can be replaced meanwhile.
+#[cfg(windows)]
+pub(super) type RoundDir = crate::held::HeldDir;
+
 /// Render the protected round record before its driver observations.
 ///
 /// # Errors
 ///
 /// Refuses a missing run, malformed observation, changed home or invalid event boundary.
+#[cfg(unix)]
 pub fn run(
     owner_home: &Path,
     loop_name: &str,
@@ -51,6 +81,41 @@ pub fn run(
     )
 }
 
+/// Render the protected round record before its driver observations.
+///
+/// The calling process reads both itself: the record and the round's files carry the
+/// owner's rule, so no second identity takes part and the record is read once.
+///
+/// # Errors
+///
+/// Refuses a missing run, changed home, a round that others can change, or an invalid
+/// event boundary.
+#[cfg(windows)]
+pub fn run(
+    owner_home: &Path,
+    loop_name: &str,
+    run: &str,
+    selected: Option<&str>,
+    round_only: bool,
+    writer: &mut impl Write,
+) -> Result<(), LaneError> {
+    if let Some(step) = selected {
+        valid_step(step)?;
+    }
+    let (plan, _, runs) = checkout::open_run(owner_home, loop_name, run)?;
+    let (record, _) = checkout::read_record_bound(&runs, run, caller())?;
+    validate_record(&plan, &record, loop_name, run)?;
+    run_from_record(
+        &plan,
+        &record,
+        selected,
+        writer,
+        round_only,
+        |step, directory| read_private_record(&plan, &record, step, directory),
+    )
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn run_bound_to_writer(
     owner_home: &Path,
@@ -110,6 +175,7 @@ fn run_bound_to_writer(
 /// # Errors
 ///
 /// Refuses a missing or malformed context record and changed round identity.
+#[cfg(unix)]
 pub fn context(owner_home: &Path, loop_name: &str, run: &str) -> Result<Value, LaneError> {
     let caller = Uid::effective().as_raw();
     let (plan, settings) = crate::load_plan_for_record(owner_home, loop_name, run, (caller, 0))?;
@@ -129,6 +195,7 @@ pub fn context(owner_home: &Path, loop_name: &str, run: &str) -> Result<Value, L
 /// # Errors
 ///
 /// Refuses a changed identity or failed private context read.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn context_bound(
     owner_home: &Path,
@@ -185,6 +252,7 @@ pub(super) fn context_bound(
 /// # Errors
 ///
 /// Refuses a missing, changed or malformed driver record.
+#[cfg(unix)]
 pub fn private_context(
     owner_home: &Path,
     loop_name: &str,
@@ -237,6 +305,7 @@ pub fn private_context(
     parse_context_state(&bytes)
 }
 
+#[cfg(unix)]
 fn received_runs(expected: &Path) -> Result<OwnedFd, LaneError> {
     let (declared, runs) = home::private_runs()?;
     if declared != expected {
@@ -325,7 +394,7 @@ pub(super) fn recorded_directory(plan: &Plan, round: &Value) -> Result<PathBuf, 
         LaneError::input("follow-record", "round has no recorded driver directory")
     })?;
     let directory = PathBuf::from(recorded);
-    if recorded.ends_with('/')
+    if recorded.ends_with(std::path::is_separator)
         || !directory.is_absolute()
         || directory == plan.driver_dir
         || !directory.starts_with(&plan.driver_dir)
@@ -385,6 +454,7 @@ fn run_from_record(
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_request(
     exe_word: &str,
     owner_home: &Path,
@@ -406,6 +476,7 @@ fn private_request(
 /// # Errors
 ///
 /// Refuses a directory or owner home that cannot be passed as a path word.
+#[cfg(unix)]
 pub fn private_follow_argv(
     owner_home: &Path,
     loop_name: &str,
@@ -429,6 +500,7 @@ pub fn private_follow_argv(
     ])
 }
 
+#[cfg(unix)]
 fn require_private_identity(
     actual: &str,
     expected: &str,
@@ -443,6 +515,7 @@ fn require_private_identity(
     Ok(())
 }
 
+#[cfg(unix)]
 fn bound_private_record(
     runs: &OwnedFd,
     run: &str,
@@ -460,6 +533,7 @@ fn bound_private_record(
 /// # Errors
 ///
 /// Refuses a changed reservation, directory or event boundary.
+#[cfg(unix)]
 pub fn private_read(
     owner_home: &Path,
     loop_name: &str,
@@ -492,6 +566,7 @@ pub fn private_read(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn private_read_from_bound(
     plan: &Plan,
@@ -520,11 +595,118 @@ fn read_private_record(
         record,
         step,
         requested_directory,
-        |pinned, size, uid| {
-            lane_lifecycle::validated_event_boundaries_at(pinned, size, uid)
-                .map_err(|error| LaneError::input("follow-boundary", error.to_string()))
-        },
+        validated_boundaries,
     )
+}
+
+#[cfg(unix)]
+fn validated_boundaries(
+    pinned: &RoundDir,
+    size: usize,
+    account: Account,
+) -> Result<lane_lifecycle::ValidatedEventBoundaries, LaneError> {
+    lane_lifecycle::validated_event_boundaries_at(pinned, size, account)
+        .map_err(|error| LaneError::input("follow-boundary", error.to_string()))
+}
+
+/// Validate the archives of a round, which belong to the owner. The lifecycle judges the
+/// directories; each boundary file carries a rule of its own, which is judged here.
+#[cfg(windows)]
+pub(super) fn validated_boundaries(
+    pinned: &RoundDir,
+    size: usize,
+    _account: Account,
+) -> Result<lane_lifecycle::ValidatedEventBoundaries, LaneError> {
+    let validated = crate::held::current_owner()
+        .and_then(|owner| lane_lifecycle::validated_event_boundaries_at(pinned, size, &owner))
+        .map_err(|error| LaneError::input("follow-boundary", error.to_string()))?;
+    open_regular_at(pinned, ".event-start", "follow-boundary", false)?;
+    for step in validated.archives.keys() {
+        for name in ["event-start.txt", "event-end.txt"] {
+            let name = format!(r"steps\{step}\{name}");
+            open_regular_at(pinned, &name, "follow-boundary", false)?;
+        }
+    }
+    Ok(validated)
+}
+
+/// The account that owns the round's directories.
+#[cfg(unix)]
+pub(super) fn round_account(record: &Value) -> Result<Account, LaneError> {
+    super::recorded_loop_uid(record)
+}
+
+/// The account that owns the round's directories. The driver directory carries the
+/// owner's rule, because no loop has an identity of its own here.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix sibling refuses a record"
+)]
+pub(super) const fn round_account(_record: &Value) -> Result<Account, LaneError> {
+    Ok(Account::Owner)
+}
+
+/// Hold the directory of a round, or report that it is absent from the run's directory.
+#[cfg(unix)]
+fn pin_round(
+    runs_root: &Path,
+    plan: &Plan,
+    directory: &Path,
+    account: Account,
+) -> Result<Option<RoundDir>, LaneError> {
+    let pinned_run = home::pin_loop_round(
+        runs_root,
+        &plan.driver_dir,
+        Uid::effective().as_raw(),
+        account,
+    )?;
+    let name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| LaneError::input("follow-record", "round directory name is absent"))?;
+    match openat2(
+        &pinned_run,
+        name,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    ) {
+        Ok(_) => (),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => {
+            return Err(LaneError::input(
+                "unsafe-path",
+                format!("{}: {error}", directory.display()),
+            ));
+        }
+    }
+    home::pin_loop_round_at(&pinned_run, &plan.driver_dir, directory, account)
+        .map(|pinned| Some(File::from(pinned)))
+}
+
+/// Hold the directory of a round, or report that it is absent from the run's directory.
+#[cfg(windows)]
+fn pin_round(
+    runs_root: &Path,
+    plan: &Plan,
+    directory: &Path,
+    account: Account,
+) -> Result<Option<RoundDir>, LaneError> {
+    let pinned_run = home::pin_loop_round(runs_root, &plan.driver_dir, caller(), account)?;
+    let name = directory
+        .file_name()
+        .ok_or_else(|| LaneError::input("follow-record", "round directory name is absent"))?;
+    match pinned_run.open_dir(Path::new(name), Access::Traverse) {
+        Ok(_) => {
+            home::pin_loop_round_at(&pinned_run, &plan.driver_dir, directory, account).map(Some)
+        }
+        Err(DirError::NotFound) => Ok(None),
+        Err(error) => Err(LaneError::input(
+            "unsafe-path",
+            format!("{}: {}", directory.display(), detail(&error)),
+        )),
+    }
 }
 
 fn read_private_record_with(
@@ -533,9 +715,9 @@ fn read_private_record_with(
     step: &str,
     requested_directory: &Path,
     validate: impl FnOnce(
-        &File,
+        &RoundDir,
         usize,
-        u32,
+        Account,
     ) -> Result<lane_lifecycle::ValidatedEventBoundaries, LaneError>,
 ) -> Result<String, LaneError> {
     valid_step(step)?;
@@ -557,51 +739,24 @@ fn read_private_record_with(
         .driver_dir
         .parent()
         .ok_or_else(|| LaneError::input("follow-record", "runs root is absent"))?;
-    let loop_uid = super::recorded_loop_uid(record)?;
-    let pinned_run = home::pin_loop_round(
-        runs_root,
-        &plan.driver_dir,
-        Uid::effective().as_raw(),
-        loop_uid,
-    )?;
-    let name = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| LaneError::input("follow-record", "round directory name is absent"))?;
-    match openat2(
-        &pinned_run,
-        name,
-        OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    ) {
-        Ok(_) => (),
-        Err(Errno::ENOENT) => {
-            let phase = round["phase"]
-                .as_str()
-                .ok_or_else(|| LaneError::input("follow-record", "round phase is absent"))?;
-            let detail = if phase == "running" {
-                format!(
-                    "{}: round driver directory is absent before its driver starts",
-                    directory.display()
-                )
-            } else {
-                format!(
-                    "{}: round driver directory is absent with phase {phase}",
-                    directory.display()
-                )
-            };
-            return Err(LaneError::input("follow-round-directory", detail));
-        }
-        Err(error) => {
-            return Err(LaneError::input(
-                "unsafe-path",
-                format!("{}: {error}", directory.display()),
-            ));
-        }
-    }
-    let pinned = home::pin_loop_round_at(&pinned_run, &plan.driver_dir, &directory, loop_uid)?;
-    let pinned = File::from(pinned);
+    let account = round_account(record)?;
+    let Some(pinned) = pin_round(runs_root, plan, &directory, account)? else {
+        let phase = round["phase"]
+            .as_str()
+            .ok_or_else(|| LaneError::input("follow-record", "round phase is absent"))?;
+        let detail = if phase == "running" {
+            format!(
+                "{}: round driver directory is absent before its driver starts",
+                directory.display()
+            )
+        } else {
+            format!(
+                "{}: round driver directory is absent with phase {phase}",
+                directory.display()
+            )
+        };
+        return Err(LaneError::input("follow-round-directory", detail));
+    };
     let events = open_regular_at(&pinned, "events.jsonl", "follow-events", false)?
         .ok_or_else(|| LaneError::input("follow-events", "events.jsonl is absent"))?;
     let events = read_regular(events, "follow-events")?;
@@ -610,7 +765,7 @@ fn read_private_record_with(
         .filter(|item| item["driver_dir"] == round["driver_dir"])
         .cloned()
         .collect::<Vec<_>>();
-    let validated = validate(&pinned, events.len(), loop_uid)?;
+    let validated = validate(&pinned, events.len(), account)?;
     let boundaries = boundaries_for_rounds(&validated, &group, events.len())?;
     render(record, &[], &events, &boundaries, Some(step))
 }
@@ -657,8 +812,32 @@ fn boundaries_for_rounds(
     Ok(boundaries)
 }
 
+/// Open one file of a held round directory that only the owner, the host and its
+/// administrators may change, which the directory's own rule does not promise. The open
+/// file does not keep another program from replacing or removing its name.
+#[cfg(windows)]
 pub(super) fn open_regular_at(
-    directory: &File,
+    directory: &RoundDir,
+    name: &str,
+    kind: &'static str,
+    optional: bool,
+) -> Result<Option<File>, LaneError> {
+    let refusal = |error: &dyn std::error::Error| {
+        LaneError::input(kind, format!("{name}: {}", detail(error)))
+    };
+    let file = match directory.open_file(Path::new(name), Access::Read) {
+        Ok(file) => file,
+        Err(DirError::NotFound) if optional => return Ok(None),
+        Err(error) => return Err(refusal(&error)),
+    };
+    verify_only_trusted_can_replace(file.as_handle(), &trusted(Account::Owner)?)
+        .map_err(|error| refusal(&error))?;
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+pub(super) fn open_regular_at(
+    directory: &RoundDir,
     name: &str,
     kind: &'static str,
     optional: bool,
@@ -812,10 +991,22 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::rc::Rc;
+
+    #[cfg(windows)]
+    use crate::pinned::fixtures::{file, folder, junction, open_to_stranger, private};
+
+    /// The driver directory of the records whose files no test opens.
+    #[cfg(unix)]
+    const RUN: &str = "/runs/R";
+    #[cfg(windows)]
+    const RUN: &str = "C:/runs/R";
 
     struct ProbeWriter(Rc<RefCell<(Vec<u8>, bool)>>);
 
@@ -836,11 +1027,11 @@ mod tests {
     fn public_follow_flushes_record_before_private_refusal() {
         let plan = Plan {
             home: PathBuf::from("/home/worker"),
-            driver_dir: PathBuf::from("/runs/R"),
+            driver_dir: PathBuf::from(RUN),
             letter: PathBuf::new(),
             document: json!({}),
         };
-        let record = json!({"rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"running","driver_dir":"/runs/R/first-dispatch"}]});
+        let record = json!({"rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"running","driver_dir":format!("{RUN}/first-dispatch")}]});
         let state = Rc::new(RefCell::new((Vec::new(), false)));
         let mut writer = ProbeWriter(Rc::clone(&state));
         let mut calls = 0;
@@ -888,6 +1079,7 @@ mod tests {
     }
 
     /// ´test:unit:public-follow-renders-running-round-from-recorded-directory´
+    #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn public_follow_renders_running_round_from_recorded_directory() {
@@ -1132,13 +1324,13 @@ mod tests {
     fn public_follow_resumed_round_reuses_first_directory() {
         let plan = Plan {
             home: PathBuf::from("/home/worker"),
-            driver_dir: PathBuf::from("/runs/R"),
+            driver_dir: PathBuf::from(RUN),
             letter: PathBuf::new(),
             document: json!({}),
         };
         let record = json!({"rounds":[
-            {"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"settled","driver_dir":"/runs/R/first-dispatch"},
-            {"reply_designation":{"state":"unmeasured"},"step":"review","phase":"running","driver_dir":"/runs/R/first-dispatch"}
+            {"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"settled","driver_dir":format!("{RUN}/first-dispatch")},
+            {"reply_designation":{"state":"unmeasured"},"step":"review","phase":"running","driver_dir":format!("{RUN}/first-dispatch")}
         ]});
         let mut output = Vec::new();
         run_from_record(
@@ -1149,7 +1341,7 @@ mod tests {
             false,
             |step, directory| {
                 assert_eq!(step, "review");
-                assert_eq!(directory, Path::new("/runs/R/first-dispatch"));
+                assert_eq!(directory, Path::new(&format!("{RUN}/first-dispatch")));
                 Ok("{\"kind\":\"letter\"}\n".into())
             },
         )
@@ -1162,7 +1354,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[0],
-            json!({"kind":"round","round":"review","driver_dir":"/runs/R/first-dispatch","phase":"running"})
+            json!({"kind":"round","round":"review","driver_dir":format!("{RUN}/first-dispatch"),"phase":"running"})
         );
         assert_eq!(lines[1]["kind"], "letter");
     }
@@ -1172,13 +1364,13 @@ mod tests {
     fn public_follow_round_only_uses_reservation_without_private_read() {
         let plan = Plan {
             home: PathBuf::from("/home/worker"),
-            driver_dir: PathBuf::from("/runs/R"),
+            driver_dir: PathBuf::from(RUN),
             letter: PathBuf::new(),
             document: json!({}),
         };
         let record = json!({"rounds":[
-            {"step":"dispatch","phase":"settled","driver_dir":"/runs/R/first-dispatch","reply_designation":{"state":"unmeasured"}},
-            {"step":"review","phase":"running","driver_dir":"/runs/R/second-review","reply_designation":{"state":"unmeasured"}}
+            {"step":"dispatch","phase":"settled","driver_dir":format!("{RUN}/first-dispatch"),"reply_designation":{"state":"unmeasured"}},
+            {"step":"review","phase":"running","driver_dir":format!("{RUN}/second-review"),"reply_designation":{"state":"unmeasured"}}
         ]});
         let mut calls = Vec::new();
         let mut all = Vec::new();
@@ -1235,7 +1427,7 @@ mod tests {
     fn public_follow_refuses_missing_recorded_directory() {
         let plan = Plan {
             home: PathBuf::from("/home/worker"),
-            driver_dir: PathBuf::from("/runs/R"),
+            driver_dir: PathBuf::from(RUN),
             letter: PathBuf::new(),
             document: json!({}),
         };
@@ -1248,6 +1440,7 @@ mod tests {
         assert_eq!(error.detail, "round has no recorded driver directory");
     }
 
+    #[cfg(unix)]
     fn assert_link_refusals(plan: &Plan, saved: &Value, step_dir: &Path) {
         // A pinned step alone does not authorize links in its boundary archive.
         symlink(step_dir, step_dir.join("steps")).expect("linked steps");
@@ -1283,6 +1476,7 @@ mod tests {
     }
 
     /// ´test:unit:public-follow-refuses-foreign-owned-archive´
+    #[cfg(unix)]
     #[test]
     fn public_follow_refuses_foreign_owned_archive() {
         let fixture = tempfile::tempdir_in("/tmp").expect("fixture");
@@ -1373,6 +1567,7 @@ mod tests {
     }
 
     /// ´test:unit:follow-refuses-a-broken-archived-boundary-chain´
+    #[cfg(unix)]
     #[test]
     fn follow_refuses_a_broken_archived_boundary_chain() {
         let fixture = tempfile::tempdir_in("/tmp").expect("fixture");
@@ -1414,5 +1609,142 @@ mod tests {
                 .line()
                 .contains("step dispatch: end 2 != current start 3")
         );
+    }
+
+    /// A run directory with one round of the owner, and the record that names it.
+    #[cfg(windows)]
+    fn round() -> (tempfile::TempDir, Plan, Value, PathBuf) {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let rule = private().for_subtree();
+        let run = folder(fixture.path(), "r", &rule);
+        let step = folder(&run, "first-dispatch", &rule);
+        file(&step, "events.jsonl", &private(), b"{\"seq\":1}\n");
+        file(&step, ".event-start", &private(), b"0\n");
+        let plan = Plan {
+            home: fixture.path().join("home"),
+            driver_dir: run,
+            letter: PathBuf::new(),
+            document: json!({}),
+        };
+        let record = json!({"rounds":[{"step":"dispatch","phase":"running","driver_dir":step}]});
+        (fixture, plan, record, step)
+    }
+
+    #[cfg(windows)]
+    fn followed(plan: &Plan, record: &Value) -> Result<String, LaneError> {
+        let mut output = Vec::new();
+        run_from_record(plan, record, None, &mut output, false, |step, directory| {
+            read_private_record(plan, record, step, directory)
+        })?;
+        Ok(String::from_utf8(output).expect("text"))
+    }
+
+    /// ´test:unit:windows-follow-reads-across-a-replacement-of-the-event-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_follow_reads_across_a_replacement_of_the_event_file() {
+        let (_fixture, plan, record, step) = round();
+        assert!(
+            followed(&plan, &record)
+                .expect("round")
+                .contains("\"seq\":1")
+        );
+        let held = crate::held::HeldDir::open_root(&step).expect("held round");
+        let opened = open_regular_at(&held, "events.jsonl", "follow-events", false)
+            .expect("event file")
+            .expect("present");
+        // The open reader keeps neither the replacement nor the next reader out.
+        file(&step, "next", &private(), b"{\"seq\":2}\n");
+        fs::rename(step.join("next"), step.join("events.jsonl")).expect("replacement");
+        assert_eq!(
+            read_regular(opened, "follow-events").expect("opened bytes"),
+            b"{\"seq\":1}\n"
+        );
+        assert!(
+            followed(&plan, &record)
+                .expect("round")
+                .contains("\"seq\":2")
+        );
+        assert!(
+            open_regular_at(&held, "context.jsonl", "follow-events", true)
+                .expect("optional file")
+                .is_none()
+        );
+    }
+
+    /// ´test:unit:windows-follow-refuses-absent-linked-and-foreign-rounds´
+    #[cfg(windows)]
+    #[test]
+    fn windows_follow_refuses_absent_linked_and_foreign_rounds() {
+        let refusal = |plan: &Plan, record: &Value| {
+            let error = followed(plan, record).expect_err("refused round");
+            assert_eq!(error.status, 2, "{error}");
+            error.kind
+        };
+        let (fixture, plan, record, step) = round();
+        junction(&step.join("steps"), fixture.path());
+        assert_eq!(refusal(&plan, &record), "follow-boundary");
+        fs::remove_dir(step.join("steps")).expect("remove linked archive");
+        followed(&plan, &record).expect("round without the link");
+
+        fs::remove_file(step.join("events.jsonl")).expect("remove events");
+        junction(&step.join("events.jsonl"), fixture.path());
+        assert_eq!(refusal(&plan, &record), "follow-events");
+
+        fs::remove_dir(step.join("events.jsonl")).expect("remove linked events");
+        fs::remove_dir_all(&step).expect("remove round");
+        assert_eq!(refusal(&plan, &record), "follow-round-directory");
+        junction(&step, fixture.path());
+        assert_eq!(refusal(&plan, &record), "unsafe-path");
+
+        let foreign = folder(
+            &plan.driver_dir,
+            "foreign",
+            &crate::pinned::fixtures::shared(),
+        );
+        let events = file(&foreign, "events.jsonl", &private(), b"{}\n");
+        let marker = file(&foreign, ".event-start", &private(), b"0\n");
+        let record = json!({"rounds":[{"step":"dispatch","phase":"running","driver_dir":foreign}]});
+        followed(&plan, &record).expect("a reader changes nothing");
+        let steps = folder(&foreign, "steps", &private());
+        let archive = folder(&steps, "earlier", &private());
+        file(&archive, "event-start.txt", &private(), b"0\n");
+        let end = file(&archive, "event-end.txt", &private(), b"0\n");
+        followed(&plan, &record).expect("a private archive");
+        open_to_stranger(&end);
+        assert_eq!(refusal(&plan, &record), "follow-boundary");
+        fs::remove_dir_all(&steps).expect("remove archive");
+        followed(&plan, &record).expect("round without the archive");
+        open_to_stranger(&marker);
+        assert_eq!(refusal(&plan, &record), "follow-boundary");
+        open_to_stranger(&events);
+        assert_eq!(refusal(&plan, &record), "follow-events");
+    }
+
+    /// ´test:unit:windows-recorded-directory-is-one-plain-name-below-the-run´
+    #[cfg(windows)]
+    #[test]
+    fn windows_recorded_directory_is_one_plain_name_below_the_run() {
+        let plan = Plan {
+            home: PathBuf::from(r"C:\home"),
+            driver_dir: PathBuf::from(r"C:\runs\r"),
+            letter: PathBuf::new(),
+            document: json!({}),
+        };
+        let directory = |text: &str| recorded_directory(&plan, &json!({"driver_dir":text}));
+        directory(r"C:\runs\r\first-dispatch").expect("a round");
+        for text in [
+            r"C:\runs\r",
+            r"C:\runs\r\first\",
+            "C:/runs/r/first/",
+            r"C:\runs\r\..\first",
+            r"C:\runs\r\a\b",
+            r"\runs\r\first",
+            r"C:first",
+            r"D:\runs\r\first",
+        ] {
+            let error = directory(text).expect_err(text);
+            assert_eq!((error.status, error.kind), (2, "follow-record"));
+        }
     }
 }

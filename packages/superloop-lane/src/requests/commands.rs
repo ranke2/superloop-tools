@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 
 use super::store::{ReadFailure, Store};
 use super::{Mode, modes::ModeTarget};
+#[cfg(windows)]
+use crate::door_node::lock_loop_config;
 use crate::error::LaneError;
+#[cfg(unix)]
+use crate::install::lock_loop_config;
 
 #[path = "channel_commands.rs"]
 mod collection;
@@ -27,7 +31,7 @@ thread_local! {
 const WAIT_DEFAULT_SECONDS: u64 = 60;
 const WAIT_MAX_SECONDS: u64 = 600;
 
-pub const REQUESTS_USAGE: &str = "publish-snapshot LOOP|provision-registry LOOP [--state-root DIR] [--dry-run]|rewrite LOOP {--dry-run|--expect-digest HEX}|rebuild-index LOOP|status LOOP [--pending]|list LOOP [--pending] [--state waiting|observed|marked|adjudicated]|wait LOOP [--state waiting|observed|marked|adjudicated] [--run RUN] [--timeout SECONDS (default 60, maximum 600; 200 ms minimum pause, twice shared-hold wall after slow reads; timeout exits 1 and names lock contention if unread; other record refusals exit 2)]|triage LOOP [RUN (compatibility array)] (stdin cap 65,536 bytes; about 100 typical 600-byte label lines)|review LOOP REQUEST_ID|adjudicate LOOP (JSON on stdin)|modes LOOP|set-mode LOOP {loop MODE|class CLASS MODE} SETTER EVIDENCE [REQUEST_ID ...]|correct-mode LOOP CLASS REQUEST_ID SETTER";
+pub use crate::shared_names::REQUESTS_USAGE;
 
 fn usage() -> LaneError {
     LaneError::input(
@@ -255,7 +259,7 @@ pub fn run(
         }
         [action, loop_name, flag] if action == "rewrite" && flag == "--dry-run" => {
             let config = owner_home.join(".config/loops").join(loop_name);
-            let _configuration = crate::install::lock_loop_config(&config, false)?;
+            let _configuration = lock_loop_config(&config, false)?;
             emit(
                 output,
                 &Store::open(owner_home, loop_name, false)?.rewrite(None)?,
@@ -263,20 +267,13 @@ pub fn run(
         }
         [action, loop_name, flag, digest] if action == "rewrite" && flag == "--expect-digest" => {
             let config = owner_home.join(".config/loops").join(loop_name);
-            let _configuration = crate::install::lock_loop_config(&config, false)?;
+            let _configuration = lock_loop_config(&config, false)?;
             let settings = crate::settings::Settings::read(&config.join("workers.toml"))?;
             let socket = settings.socket_dir.ok_or_else(|| {
                 LaneError::input("requests-rewrite-idle", "socket directory absent")
             })?;
-            let door = crate::home::pin_parent(
-                &socket.join("door"),
-                nix::unistd::Uid::effective().as_raw(),
-            )?;
-            let _stopped = nix::fcntl::Flock::lock(
-                std::fs::File::from(door),
-                nix::fcntl::FlockArg::LockExclusiveNonblock,
-            )
-            .map_err(|(_, error)| {
+            let door = crate::home::pin_parent(&socket.join("door"), crate::account::caller())?;
+            let _stopped = crate::held::hold_idle_door(door).map_err(|error| {
                 LaneError::input(
                     "requests-rewrite-idle",
                     format!("stop the door service: {error}"),

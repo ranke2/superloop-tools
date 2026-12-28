@@ -1,17 +1,37 @@
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fstat};
+#[cfg(unix)]
 use nix::unistd::Uid;
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::net::{Shutdown, TcpStream};
+use std::net::{SocketAddr, ToSocketAddrs as _};
+#[cfg(unix)]
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+mod vendor_proxy_windows;
 
 static NEXT_OBSERVATION_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -36,6 +56,7 @@ fn resolve(host: &str) -> io::Result<SocketAddr> {
     Ok(addresses[0])
 }
 
+#[cfg(unix)]
 fn request_host(stream: &mut UnixStream) -> io::Result<String> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut bytes = Vec::with_capacity(256);
@@ -58,7 +79,12 @@ fn request_host(stream: &mut UnixStream) -> io::Result<String> {
             ));
         }
     }
-    let text = std::str::from_utf8(&bytes)
+    connect_host(&bytes)
+}
+
+/// Read the one admitted request form from a complete header.
+fn connect_host(bytes: &[u8]) -> io::Result<String> {
+    let text = std::str::from_utf8(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let line = text.split("\r\n").next().unwrap_or_default();
     let words = line.split(' ').collect::<Vec<_>>();
@@ -80,15 +106,23 @@ fn request_host(stream: &mut UnixStream) -> io::Result<String> {
     Ok(host.to_owned())
 }
 
+/// The runs root held by its inherited descriptor.
+#[cfg(unix)]
+type HeldRuns = OwnedFd;
+/// The runs root held by a handle of a link-free descent.
+#[cfg(windows)]
+type HeldRuns = superloop_cli_common::platform::dir::Dir;
+
 struct Observation {
     path: PathBuf,
-    runs: OwnedFd,
+    runs: HeldRuns,
     run: String,
     hosts: BTreeMap<String, bool>,
 }
 
 impl Observation {
-    fn publish(&self) -> io::Result<()> {
+    /// The bounded record as published on every host.
+    fn content(&self) -> io::Result<Vec<u8>> {
         let mut bytes = format!("mode=observing run={} enforcing=false\n", self.run).into_bytes();
         for (host, connected) in &self.hosts {
             writeln!(bytes, "{host}:443 connected={}", u8::from(*connected))?;
@@ -99,6 +133,12 @@ impl Observation {
                 "observation limit reached",
             ));
         }
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    fn publish(&self) -> io::Result<()> {
+        let bytes = self.content()?;
         let next = self.path.with_extension(format!(
             "next-{}-{}",
             std::process::id(),
@@ -152,6 +192,7 @@ impl Observation {
     }
 }
 
+#[cfg(unix)]
 fn handle(
     mut client: UnixStream,
     hosts: &[String],
@@ -229,6 +270,7 @@ fn handle(
     Ok(())
 }
 
+#[cfg(unix)]
 type ProxyParameters = (
     PathBuf,
     u32,
@@ -238,6 +280,7 @@ type ProxyParameters = (
     Option<PathBuf>,
 );
 
+#[cfg(unix)]
 fn observation_root(fd: RawFd, owner: u32) -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::new(
@@ -266,6 +309,7 @@ fn observation_root(fd: RawFd, owner: u32) -> io::Result<OwnedFd> {
     }
 }
 
+#[cfg(unix)]
 fn observation_state(
     observation: Option<&(String, PathBuf, RawFd)>,
     owner: u32,
@@ -283,10 +327,12 @@ fn observation_state(
         .transpose()
 }
 
+#[cfg(unix)]
 fn parameters() -> Result<ProxyParameters, String> {
     parameters_from(&std::env::args().skip(1).collect::<Vec<_>>())
 }
 
+#[cfg(unix)]
 fn parameters_from(args: &[String]) -> Result<ProxyParameters, String> {
     let mut socket = None;
     let mut group = None;
@@ -369,6 +415,7 @@ fn parameters_from(args: &[String]) -> Result<ProxyParameters, String> {
     ))
 }
 
+#[cfg(unix)]
 fn socket_directory(
     socket: &Path,
     owner_home: &Path,
@@ -385,6 +432,7 @@ fn socket_directory(
         .map_err(io::Error::other)
 }
 
+#[cfg(unix)]
 fn serve(
     socket: &Path,
     group: u32,
@@ -480,6 +528,7 @@ fn serve(
     Ok(())
 }
 
+#[cfg(unix)]
 fn main() {
     superloop_machine_output::version_or_exit("vendor-proxy", env!("CARGO_PKG_VERSION"), None);
     let result = parameters().map_err(io::Error::other).and_then(
@@ -500,6 +549,15 @@ fn main() {
     }
 }
 
+/// Serve the attested channel of one run; a property that the host lacks is refused
+/// by name with status two.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    superloop_machine_output::version_or_exit("vendor-proxy", env!("CARGO_PKG_VERSION"), None);
+    vendor_proxy_windows::run()
+}
+
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

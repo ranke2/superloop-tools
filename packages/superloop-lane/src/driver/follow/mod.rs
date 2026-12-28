@@ -4,12 +4,17 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lane_lifecycle::parse_utc_instant;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::clock::clock_with_sleep;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError};
 use superloop_machine_output::{ControlPlaneRecord, EarlyExit, ExitClass};
 
 use super::monitor_lock;
@@ -227,6 +232,44 @@ fn usage_exit() -> EarlyExit {
         ControlPlaneRecord::usage_error(COMMAND_NAME, "invalid_arguments"),
         ExitClass::Usage,
     )
+}
+
+/// Holding the run directory opens each directory of its path, so a right to pass
+/// through a parent by path alone does not suffice.
+#[cfg(windows)]
+const ACCESSIBLE_RUN_DIRECTORY: &str = "an accessible run directory";
+
+/// The storage property that a run directory lacks for reading its delivery
+/// cursor without following a link.
+///
+/// Links in the given path are resolved first. An absent directory lacks none,
+/// and one that another process holds lacks none: the poll reports the failure.
+#[cfg(windows)]
+fn refusal(run_dir: &Path) -> Option<&'static str> {
+    let resolved = match fs::canonicalize(run_dir) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return (error.kind() == io::ErrorKind::PermissionDenied)
+                .then_some(ACCESSIBLE_RUN_DIRECTORY);
+        }
+    };
+    Dir::open_root_with(&resolved, Access::Traverse)
+        .err()
+        .and_then(|error| missing_property(&error))
+}
+
+#[cfg(windows)]
+const fn missing_property(error: &DirError) -> Option<&'static str> {
+    match error {
+        DirError::StorageUnsupported(_) => Some("a run directory held on local NTFS storage"),
+        DirError::PathForm => Some("a run directory below the root of a local drive"),
+        DirError::LinkRefused(_) => Some("a run directory path without unresolved links"),
+        DirError::NameRefused(_) => {
+            Some("a run directory path of names that Windows can represent")
+        }
+        DirError::System(_) => Some(ACCESSIBLE_RUN_DIRECTORY),
+        _ => None,
+    }
 }
 
 /// Poll until one complete schema-two document is emitted.
@@ -935,19 +978,31 @@ fn sample_state_cost(run_dir: &Path, offset: u64, cost: &Cost) -> String {
 // on the awake clock; boot elapsed since publication can overcount a sleep
 // only until the producer publishes its next capture.
 fn monitor_awake_age(monitor: &MonitorState) -> Option<u64> {
+    Some(
+        monitor
+            .quiet
+            .saturating_add(boot_seconds()?.checked_sub(monitor.boot)?),
+    )
+}
+
+/// Whole seconds since boot including host sleep, from procfs.
+#[cfg(unix)]
+fn boot_seconds() -> Option<u64> {
     let uptime = fs::read_to_string("/proc/uptime").ok()?;
-    let boot = uptime
+    uptime
         .split_whitespace()
         .next()?
         .split('.')
         .next()?
         .parse::<u64>()
-        .ok()?;
-    Some(
-        monitor
-            .quiet
-            .saturating_add(boot.checked_sub(monitor.boot)?),
-    )
+        .ok()
+}
+
+/// Whole seconds since boot including host sleep, from the interrupt clock on
+/// which the driver records a capture's `boot`.
+#[cfg(windows)]
+fn boot_seconds() -> Option<u64> {
+    clock_with_sleep().ok().map(|time| time.as_secs())
 }
 
 fn event_age(
@@ -1132,6 +1187,7 @@ struct BudgetCursor {
 }
 
 // Waits inspect the same monitor publication without advancing a delivery cursor.
+#[cfg(unix)]
 pub(crate) fn wait_sample(run: &Path) -> Option<(bool, bool, Option<u64>)> {
     let (_, pid, _, alive, worker) = read_driver(run)?;
     let expiry = alive
@@ -1214,35 +1270,49 @@ fn budget_records(
 
 fn mark_budget_delivered(run_dir: &Path, cursor: Option<&BudgetCursor>) -> Result<(), FeedError> {
     if let Some(cursor) = cursor {
-        let path = run_dir.join(".budget-notice");
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_error| FeedError::BudgetNotice)?
-            .as_nanos();
-        let temporary = run_dir.join(format!(".budget-notice-{}-{stamp}.tmp", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|_error| FeedError::BudgetNotice)?;
-        file.write_all(
-            format!(
-                "{} {} {} {} {}\n",
-                cursor.pid, cursor.step, cursor.budget, cursor.wall, cursor.state
-            )
-            .as_bytes(),
-        )
-        .map_err(|_error| FeedError::BudgetNotice)?;
-        file.sync_all().map_err(|_error| FeedError::BudgetNotice)?;
-        fs::rename(&temporary, path).map_err(|_error| FeedError::BudgetNotice)?;
-        fs::File::open(run_dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_error| FeedError::BudgetNotice)?;
+        let line = format!(
+            "{} {} {} {} {}\n",
+            cursor.pid, cursor.step, cursor.budget, cursor.wall, cursor.state
+        );
+        publish_budget_cursor(run_dir, line.as_bytes())?;
     }
     Ok(())
 }
 
-fn read_budget_cursor(run_dir: &Path) -> Result<Option<BudgetCursor>, FeedError> {
+/// Replace the delivery cursor durably: file, rename and directory are synced.
+#[cfg(unix)]
+fn publish_budget_cursor(run_dir: &Path, line: &[u8]) -> Result<(), FeedError> {
+    let path = run_dir.join(".budget-notice");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_error| FeedError::BudgetNotice)?
+        .as_nanos();
+    let temporary = run_dir.join(format!(".budget-notice-{}-{stamp}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|_error| FeedError::BudgetNotice)?;
+    file.write_all(line)
+        .map_err(|_error| FeedError::BudgetNotice)?;
+    file.sync_all().map_err(|_error| FeedError::BudgetNotice)?;
+    fs::rename(&temporary, path).map_err(|_error| FeedError::BudgetNotice)?;
+    fs::File::open(run_dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_error| FeedError::BudgetNotice)
+}
+
+/// Replace the delivery cursor through the lifecycle's publication below the held
+/// run directory. Durability is requested from the host, not confirmed.
+#[cfg(windows)]
+fn publish_budget_cursor(run_dir: &Path, line: &[u8]) -> Result<(), FeedError> {
+    lane_lifecycle::atomic_write(&run_dir.join(".budget-notice"), line)
+        .map_err(|_error| FeedError::BudgetNotice)
+}
+
+/// Open the delivery cursor as a regular file; a link in its place is refused.
+#[cfg(unix)]
+fn open_budget_cursor(run_dir: &Path) -> Result<Option<File>, FeedError> {
     let path = run_dir.join(".budget-notice");
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -1264,6 +1334,32 @@ fn read_budget_cursor(run_dir: &Path) -> Result<Option<BudgetCursor>, FeedError>
     {
         return Err(FeedError::BudgetNotice);
     }
+    Ok(Some(file))
+}
+
+/// Open the delivery cursor as a regular file below the held run directory. A link
+/// in its place is refused, and the directory is held for this open alone, so the
+/// follower never keeps it from being moved.
+#[cfg(windows)]
+fn open_budget_cursor(run_dir: &Path) -> Result<Option<File>, FeedError> {
+    let resolved = match fs::canonicalize(run_dir) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_error) => return Err(FeedError::BudgetNotice),
+    };
+    match Dir::open_root_with(&resolved, Access::Traverse)
+        .and_then(|held| held.open_file(Path::new(".budget-notice"), Access::Read))
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(DirError::NotFound) => Ok(None),
+        Err(_error) => Err(FeedError::BudgetNotice),
+    }
+}
+
+fn read_budget_cursor(run_dir: &Path) -> Result<Option<BudgetCursor>, FeedError> {
+    let Some(file) = open_budget_cursor(run_dir)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     file.take(257)
         .read_to_end(&mut bytes)
@@ -1503,7 +1599,7 @@ fn parse_decimal(value: &str) -> Option<u64> {
         .then(|| value.parse().ok())?
 }
 
-fn utc_instant(epoch: u64) -> String {
+pub(crate) fn utc_instant(epoch: u64) -> String {
     let days = epoch / 86_400;
     let (year, month, day) = civil_from_days(days);
     let second = epoch % 86_400;

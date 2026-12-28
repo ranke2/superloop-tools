@@ -112,3 +112,27 @@ Successful calls without unpublished event or budget evidence write nothing to s
 `.feed-offset` contains one nonnegative ASCII decimal byte position followed by LF. A missing, unreadable, malformed, or negative offset recovers to zero; a positive offset beyond a regressed or missing event source is an `evidence_continuity_failure`. Bare inspection leaves every cursor absent or byte- and metadata-identical. `--save-offset` saves `.feed-offset` and `.budget-notice` after capture publication. Budget transitions publish once; legacy letter positions and receipt sidecars are ignored.
 
 With `--save-offset`, the offset advances to the sampled event size only after the entire envelope is written and flushed. An incomplete publication retains the previous accepted offset. Capture invocations must not share one offset file concurrently.
+
+## Windows hosts · `sec:workermonitor:windows-hosts`
+
+On Windows the grammar, the documents, the statuses and the files of a run directory are the same. Three properties arise differently:
+
+|Property|Windows form|
+|--------|------------|
+|Capture age|`boot` is compared with the interrupt clock that includes standby and hibernation, on which the driver records it.|
+|Process evidence|A process counts as present unless the host shows that it has ended or that no process has its identifier. A refused observation counts as present.|
+|Delivery cursor|`.budget-notice` is opened without following a link below the held run directory, and replaced through a new sibling with one rename. Durability is requested from the host, not confirmed. A program that keeps the cursor open without sharing deletion ends the saving capture with `budget_notice_failure` after its publication; the old cursor stays, and the next capture repeats the record.|
+
+The follower opens every file so that the driver can write, rename and delete it meanwhile, and it holds the run directory only while it opens or replaces the cursor.
+
+Windows may record a modification time late while the writer keeps its handle open. The log then counts as quiet and its delta is served before the bounce window ends; it is never withheld for that reason.
+
+Opening the cursor without links needs a run directory on a local NTFS volume, below the drive root. Links in the given path are resolved first. Any other place is refused before the first poll with status 2, an empty standard output and one line on standard error:
+
+```text
+host-unsupported: driver follow requires a run directory held on local NTFS storage
+```
+
+The other properties are `a run directory below the root of a local drive`, which also covers network paths, `a run directory path without unresolved links`, `a run directory path of names that Windows can represent` and `an accessible run directory`.
+
+The last one is stricter than on Linux. Opening the cursor opens each directory from the drive root to the run directory, and the account needs the rights to traverse it and to read its attributes and access rule. A parent that the account may only pass through by path is refused, although the files below it can be read, and so is a run directory that denies these rights. A directory that disappears or is held exclusively by another process is no missing property; the capture reports it as its own failure with status 1.

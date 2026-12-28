@@ -1,4 +1,5 @@
 //! Archived node debt through the built command and the production node helper.
+#![cfg(unix)]
 #![cfg(debug_assertions)]
 
 use std::fs;

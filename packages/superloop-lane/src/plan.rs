@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::LaneError;
 use crate::settings::Settings;
+use crate::shared_names::CLAUDE_PRINT_ARGUMENTS;
 
 #[derive(Debug)]
 pub struct Plan {
@@ -420,16 +421,7 @@ fn mount(mounts: &mut Vec<Value>, source: &str, target: &str, access: &str, kind
     mounts.push(json!({"access": access, "kind": kind, "measurement": "provisional; launch must verify", "source": source, "target": target}));
 }
 
-// Exact environment names supplied by the two supported clients. Keep this
-// list beside the box vector that decides which names can enter the worker.
-pub(crate) const VENDOR_CREDENTIAL_VARIABLES: [&str; 6] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENAI_AUTH_TOKEN",
-    "CODEX_API_KEY",
-];
+pub(crate) use crate::shared_names::VENDOR_CREDENTIAL_VARIABLES;
 
 fn vendor_credential_variable(name: &str) -> bool {
     VENDOR_CREDENTIAL_VARIABLES.contains(&name)
@@ -736,16 +728,6 @@ pub(crate) fn mount_inventory(
 fn arg(args: &mut Vec<String>, option: &str, value: impl AsRef<str>) {
     args.push(format!("{option}={}", value.as_ref()));
 }
-
-const CLAUDE_PRINT_ARGUMENTS: [&str; 7] = [
-    "-p",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-    "--permission-mode",
-    "bypassPermissions",
-    "--dangerously-skip-permissions",
-];
 
 fn check_claude_command(document: &Value, words: &[&str]) -> Result<(), LaneError> {
     if words.first() != Some(&"/home/worker/.local/bin/claude") {

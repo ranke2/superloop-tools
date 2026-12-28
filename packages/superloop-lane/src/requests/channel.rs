@@ -8,6 +8,8 @@ use request_core::{Collection, Decision, Kind, Request, State};
 use serde_json::{Value, json};
 
 use super::{DoorRecord, LaneError, Store, problem, read_leaf, replace_leaf};
+#[cfg(windows)]
+use crate::held::{LockFile, exists_no_follow};
 use client::Client;
 use execute_command::door_record::{
     DoorDecision, DoorProjection, same_execution_effect, unclaimed_withdrawal_effect,
@@ -561,7 +563,7 @@ impl Store {
     }
 
     fn bound_client(&self) -> Result<Option<Client>, LaneError> {
-        read_leaf(self.state_dir(), BINDING, self.owner, 4096)?
+        read_leaf(self.state_dir(), BINDING, self.owner(), 4096)?
             .map(|bytes| {
                 let value: Value = serde_json::from_slice(&bytes).map_err(core)?;
                 Client::decode(&value, &self.loop_name)
@@ -569,7 +571,9 @@ impl Store {
             .transpose()
     }
 
-    fn channel_view_key(&self) -> Option<(u64, u64)> {
+    /// What the request lock file is, for a view that belongs to one hold of it.
+    #[cfg(unix)]
+    fn channel_view_key(&self) -> Option<super::LockKey> {
         let stat = nix::sys::stat::fstatat(
             self.state_dir(),
             super::LOCK_FILE,
@@ -577,6 +581,35 @@ impl Store {
         )
         .ok()?;
         Some((stat.st_dev, stat.st_ino))
+    }
+
+    /// What the request lock file is, for a view that belongs to one hold of it. The
+    /// file is opened without its content, which a holder excludes.
+    #[cfg(windows)]
+    fn channel_view_key(&self) -> Option<super::LockKey> {
+        LockFile::open(self.state_dir(), super::LOCK_FILE, self.owner())
+            .ok()
+            .map(|file| file.key())
+    }
+
+    /// Whether a run has live custody. A link counts, so that opening it refuses.
+    #[cfg(unix)]
+    fn live_custody(&self, run: &str) -> Result<bool, LaneError> {
+        match nix::sys::stat::fstatat(
+            &self.runs,
+            format!(".launch-{run}").as_str(),
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Err(nix::errno::Errno::ENOENT) => Ok(false),
+            Err(error) => Err(core(error)),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    /// Whether a run has live custody. A link counts, so that opening it refuses.
+    #[cfg(windows)]
+    fn live_custody(&self, run: &str) -> Result<bool, LaneError> {
+        exists_no_follow(self.runs_dir(), &format!(".launch-{run}")).map_err(core)
     }
 
     // Only door-row questions may use this view. Its tokens were returned by
@@ -624,7 +657,7 @@ impl Store {
         if let Some(key) = key {
             super::view::replace_with_tokens(key, collection.clone(), tokens);
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::after_read(client);
         Ok(collection)
     }
@@ -835,13 +868,13 @@ impl Store {
         let guard = if changing {
             Some(self.write_lock(lock_path(action))?)
         } else {
-            if read_leaf(self.state_dir(), super::LOCK_FILE, self.owner, 4096)?.is_none() {
+            if !self.lock_file_present()? {
                 initial = Some(self.list_with_status()?);
             }
-            if read_leaf(self.state_dir(), super::LOCK_FILE, self.owner, 4096)?.is_none() {
-                None
-            } else {
+            if self.lock_file_present()? {
                 Some(self.lock(false)?)
+            } else {
+                None
             }
         };
         if let Some(id) = id {
@@ -976,7 +1009,7 @@ impl Store {
                 self.state_dir(),
                 BINDING,
                 &serde_json::to_vec(&client.value(&self.loop_name)).map_err(core)?,
-                self.owner,
+                self.owner(),
                 4096,
             )?;
         }
@@ -1081,7 +1114,7 @@ impl Store {
         if let Some(key) = self.channel_view_key() {
             super::view::replace(key, None);
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::after_commit(self);
         self.channel_mirror_report(&next);
         if !changed.is_empty() {
@@ -1197,14 +1230,8 @@ impl Store {
             .collect::<std::collections::BTreeSet<_>>();
         for run in runs {
             // Retired custody is immutable; its common record remains available.
-            match nix::sys::stat::fstatat(
-                &self.runs,
-                format!(".launch-{run}").as_str(),
-                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-            ) {
-                Err(nix::errno::Errno::ENOENT) => continue,
-                Err(error) => return Err(core(error)),
-                Ok(_) => {}
+            if !self.live_custody(run)? {
+                continue;
             }
             let custody = self.custody(run)?;
             let (old, revision, rows) = self.read_run_with_channel(run, Some(collection))?;
@@ -1223,7 +1250,7 @@ impl Store {
                 &custody,
                 super::RUN_FILE,
                 &next,
-                self.owner,
+                self.owner(),
                 super::MAX_RUN_BYTES,
             )?;
         }
@@ -1342,9 +1369,9 @@ impl Store {
                 .ok_or_else(|| core("service request disappeared"))?,
         )
         .map_err(core)?;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::capture_service_before(&preview, &next, &input);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::before_owner_commit(&mut input);
         if let Some(key) = self.channel_view_key() {
             super::view::replace(key, None);
@@ -1361,11 +1388,11 @@ impl Store {
                 return self.service_after_conflict(client, id, action, document, record, error);
             }
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let mut committed = committed;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::after_reply(&mut committed);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         view_tests::capture_service_boundaries(&preview, &next, &input, &committed);
         if committed["result"] != preview["result"]
             || (committed["rows"]
@@ -1482,6 +1509,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view belongs to one lock file, also while a holder excludes its content.
+    ///
+    /// ´test:unit:windows-channel-view-key-names-the-held-lock-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_channel_view_key_names_the_held_lock_file() {
+        let fixture = super::super::rewrite::windows_tests::Fixture::new();
+        let store = &fixture.store;
+        assert!(store.channel_view_key().is_none());
+        let held = store.lock(true).expect("request lock");
+        let key = store.channel_view_key().expect("held lock file");
+        drop(held);
+        assert_eq!(store.channel_view_key(), Some(key));
+        let path = fixture.state.join(super::super::LOCK_FILE);
+        std::fs::rename(&path, fixture.state.join("retired")).expect("retired lock file");
+        drop(store.lock(true).expect("new request lock"));
+        assert_ne!(store.channel_view_key(), Some(key));
+    }
+
+    /// A junction under a run's name counts as custody, so that opening it refuses
+    /// instead of leaving the run out.
+    ///
+    /// ´test:unit:windows-channel-counts-linked-custody-as-present´
+    #[cfg(windows)]
+    #[test]
+    fn windows_channel_counts_linked_custody_as_present() {
+        use crate::pinned::fixtures::{folder, junction, private};
+
+        let fixture = super::super::rewrite::windows_tests::Fixture::new();
+        let store = &fixture.store;
+        let live = folder(&fixture.runs, ".launch-R", &private());
+        junction(&fixture.runs.join(".launch-linked"), &live);
+        assert!(store.live_custody("R").expect("live run"));
+        assert!(!store.live_custody("Q").expect("retired run"));
+        assert!(store.live_custody("linked").expect("linked run"));
+        assert!(store.custody("linked").is_err());
+    }
 
     /// ´test:unit:imported-real-waiter-refusal-marks-unperformed-departure´
     #[test]
@@ -1739,6 +1804,7 @@ mod tests {
     }
 
     /// ´test:unit:channel-projection-hoist-preserves-records-and-first-match´
+    #[cfg(unix)]
     #[test]
     fn channel_projection_hoist_preserves_records_and_first_match() {
         use crate::requests::{Mode, tests::waiting};

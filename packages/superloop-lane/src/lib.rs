@@ -1,38 +1,103 @@
 #![doc = include_str!("../README.md")]
 
+pub mod account;
+#[cfg(windows)]
+#[path = "box_entry_windows.rs"]
+pub mod box_entry;
 pub mod build;
+#[cfg(unix)]
 pub mod container_entry;
 pub mod container_helper;
+#[cfg(unix)]
 pub mod creation_entry;
+#[cfg(unix)]
 pub mod credential;
+#[cfg(windows)]
+#[path = "credential_windows.rs"]
+pub mod credential;
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "the commands that retire a run are refused")
+)]
 pub mod door;
 pub mod door_node;
+pub mod door_peer;
 pub mod driver;
+#[cfg(windows)]
+pub mod engine;
+#[cfg(windows)]
+pub mod engine_gate;
 pub mod error;
+#[cfg(unix)]
 mod fixture_exec;
 
 #[cfg(test)]
 #[path = "../../lane-lifecycle/src/dead_pid.rs"]
 mod dead_pid;
 pub mod gateway_dispatch;
+pub mod held;
+#[cfg(unix)]
 pub mod home;
+#[cfg(windows)]
+#[path = "home_windows.rs"]
+pub mod home;
+pub mod host_refusal;
+#[cfg(unix)]
 pub mod install;
+#[cfg(windows)]
+#[path = "install_windows.rs"]
+pub mod install;
+#[cfg(unix)]
 pub mod install_door;
+#[cfg(windows)]
+#[path = "install_door_windows.rs"]
+pub mod install_door;
+#[cfg(unix)]
 pub mod install_private;
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "the rounds that call the rest are refused")
+)]
 pub mod launch;
+#[cfg(unix)]
 mod pinned;
+#[cfg(windows)]
+pub mod pinned;
 pub mod placement;
+#[cfg(unix)]
 pub mod plan;
+#[cfg(windows)]
+#[path = "plan_windows.rs"]
+pub mod plan;
+#[cfg(windows)]
+mod plan_confined;
 pub mod prepare;
+#[cfg(windows)]
+mod program_start;
 pub mod repair;
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "the door service and the request forms that call the rest are refused"
+    )
+)]
 pub mod requests;
+pub mod route_child;
 pub mod routes;
+#[cfg(unix)]
 mod runtime_admission;
+#[cfg(unix)]
 pub mod runtime_entry;
 pub mod settings;
+pub mod shared_names;
+#[cfg(unix)]
 pub mod sign_in;
 pub mod signin_home;
+#[cfg(windows)]
+pub mod supervise;
 pub mod vendor_net;
+#[cfg(unix)]
 pub mod waits;
 pub mod worker_launch;
 pub mod workspace_executor;
@@ -44,6 +109,7 @@ use error::LaneError;
 use plan::Plan;
 use settings::Settings;
 
+#[cfg(unix)]
 pub(crate) const FIRST_DISPATCH_PROMPT: &str =
     "Read /home/worker/brief.txt and carry out the work it describes, reporting as the brief asks.";
 
@@ -60,6 +126,7 @@ pub fn valid_run_name(run: &str) -> bool {
 
 /// Upper bound for a socket address through a directory descriptor, including
 /// the widest possible descriptor number.
+#[cfg(unix)]
 #[must_use]
 pub(crate) fn socket_address_length(name: &str) -> usize {
     format!("/proc/self/fd/{}/{}", i32::MAX, name).len()
@@ -67,12 +134,14 @@ pub(crate) fn socket_address_length(name: &str) -> usize {
 
 /// A socket name whose address, checks, metadata changes and removal all use
 /// one verified directory descriptor.
+#[cfg(unix)]
 pub struct SocketSlot {
     directory: std::os::fd::OwnedFd,
     name: std::ffi::OsString,
     address: PathBuf,
 }
 
+#[cfg(unix)]
 impl SocketSlot {
     /// Reuse a verified directory for another socket name.
     ///
@@ -227,6 +296,7 @@ impl SocketSlot {
 /// # Errors
 ///
 /// Refuses an invalid name, unsafe settings path, setting, or registry row.
+#[cfg(unix)]
 pub fn load_plan(
     home: &Path,
     loop_name: &str,
@@ -236,6 +306,84 @@ pub fn load_plan(
     load_plan_with_door(home, loop_name, run, caller, true)
 }
 
+/// Load settings and the entry's registry row to plan one run.
+///
+/// # Errors
+///
+/// Refuses an invalid name, unsafe settings path, setting, registry row, an
+/// unallocated loop, or a loop with mailboxes, whose mail root no confined worker is
+/// granted.
+#[cfg(windows)]
+pub fn load_plan(home: &Path, loop_name: &str, run: &str) -> Result<(Plan, Settings), LaneError> {
+    load_launch_preview_plan(home, loop_name, run, None)
+}
+
+/// Load the plan of a launch, whose backend must be open for execution.
+#[cfg(windows)]
+pub(crate) fn load_launch_plan(
+    home: &Path,
+    loop_name: &str,
+    run: &str,
+    requested: Option<settings::BoxBackend>,
+) -> Result<(Plan, Settings), LaneError> {
+    load_launch_plan_core(home, loop_name, run, requested, true)
+}
+
+/// Build a launch candidate without opening runtime admission. Only the
+/// read-only forms may use this loader.
+#[cfg(windows)]
+pub(crate) fn load_launch_preview_plan(
+    home: &Path,
+    loop_name: &str,
+    run: &str,
+    requested: Option<settings::BoxBackend>,
+) -> Result<(Plan, Settings), LaneError> {
+    load_launch_plan_core(home, loop_name, run, requested, false)
+}
+
+#[cfg(windows)]
+fn load_launch_plan_core(
+    home: &Path,
+    loop_name: &str,
+    run: &str,
+    requested: Option<settings::BoxBackend>,
+    admitted: bool,
+) -> Result<(Plan, Settings), LaneError> {
+    let settings = read_plan_settings(home, loop_name, run)?;
+    let backend = settings.launch_backend(requested)?;
+    if admitted {
+        backend.require_runtime()?;
+    }
+    settings.validate_grant(home, loop_name)?;
+    let registry_file = read_plan_registry(home)?;
+    let row = registry_file
+        .row(loop_name, home)
+        .map_err(|error| LaneError::input("registry-row", error.message()))?;
+    let registry: serde_json::Value = serde_json::from_str(
+        &row.to_registry_json_with_runs_root(registry_file.runs_root(loop_name)),
+    )
+    .map_err(|error| LaneError::input("registry-row", error.to_string()))?;
+    let allocations = loop_home::allocations::allocations_path(home);
+    let mailbox = loop_home::allocations::Allocations::read(&allocations)
+        .and_then(|allocations| allocations.require(loop_name).map(|own| own.mailbox))
+        .map_err(|error| LaneError::input("allocations", error.message()))?;
+    if mailbox {
+        return Err(host_refusal::refused("plan", "a mail store"));
+    }
+    install::require_installed(home, loop_name, settings.image_digest.as_deref())?;
+    let plan = Plan::build_with_door(
+        home,
+        loop_name,
+        run,
+        &settings,
+        &registry,
+        true,
+        Some(backend),
+    )?;
+    Ok((plan, settings))
+}
+
+#[cfg(unix)]
 pub(crate) fn load_launch_plan(
     home: &Path,
     loop_name: &str,
@@ -255,6 +403,7 @@ pub(crate) fn load_launch_plan(
 
 /// Build a launch candidate without opening runtime admission. Only the
 /// read-only dry-run branch may use this loader.
+#[cfg(unix)]
 pub(crate) fn load_launch_preview_plan(
     home: &Path,
     loop_name: &str,
@@ -265,6 +414,7 @@ pub(crate) fn load_launch_preview_plan(
     load_launch_plan_core(home, loop_name, run, caller, requested, None)
 }
 
+#[cfg(unix)]
 pub(crate) fn load_launch_plan_admitted(
     home: &Path,
     loop_name: &str,
@@ -276,6 +426,7 @@ pub(crate) fn load_launch_plan_admitted(
     load_launch_plan_core(home, loop_name, run, caller, backend, Some(admission))
 }
 
+#[cfg(unix)]
 fn load_launch_plan_core(
     home: &Path,
     loop_name: &str,
@@ -306,6 +457,7 @@ fn load_launch_plan_core(
 /// # Errors
 ///
 /// Refuses invalid settings, registry fields, or other plan inputs.
+#[cfg(unix)]
 pub(crate) fn load_plan_for_record(
     home: &Path,
     loop_name: &str,
@@ -315,6 +467,38 @@ pub(crate) fn load_plan_for_record(
     load_plan_for_record_with_door(home, loop_name, run, caller, false)
 }
 
+/// Name the paths of a saved run without asking whether it could start.
+///
+/// The spelling is that of the plan, because the run's record repeats it as text.
+///
+/// # Errors
+///
+/// Refuses invalid settings, registry fields, or an absent runs root.
+#[cfg(windows)]
+pub(crate) fn load_plan_for_record(
+    home: &Path,
+    loop_name: &str,
+    run: &str,
+) -> Result<(Plan, Settings), LaneError> {
+    let settings = read_plan_settings(home, loop_name, run)?;
+    settings.validate_grant(home, loop_name)?;
+    let root = settings
+        .runs_root
+        .as_deref()
+        .ok_or_else(|| LaneError::input("runs-grant", "runs_root is absent"))?;
+    let lane = home
+        .join(".cache/tmp")
+        .join(format!("lane-{loop_name}-{run}"));
+    let plan = Plan {
+        document: serde_json::json!({"schema":1,"loop":loop_name,"run":run}),
+        driver_dir: root.join(run),
+        letter: lane.join("brief.txt"),
+        home: lane,
+    };
+    Ok((plan, settings))
+}
+
+#[cfg(unix)]
 pub(crate) fn load_plan_for_record_with_door(
     home: &Path,
     loop_name: &str,
@@ -352,6 +536,7 @@ pub(crate) fn load_plan_for_record_with_door(
     )
 }
 
+#[cfg(unix)]
 fn load_plan_with_door(
     home: &Path,
     loop_name: &str,
@@ -383,6 +568,7 @@ fn read_plan_settings(home: &Path, loop_name: &str, run: &str) -> Result<Setting
     read_worker_settings(home, loop_name)
 }
 
+#[cfg(unix)]
 fn read_worker_settings(home: &Path, loop_name: &str) -> Result<Settings, LaneError> {
     let settings_path = home
         .join(".config/loops")
@@ -396,6 +582,25 @@ fn read_worker_settings(home: &Path, loop_name: &str) -> Result<Settings, LaneEr
     Ok(settings)
 }
 
+/// Read the settings of one loop directly; no Windows process holds them for another.
+#[cfg(windows)]
+fn read_worker_settings(home: &Path, loop_name: &str) -> Result<Settings, LaneError> {
+    Settings::read(
+        &home
+            .join(".config/loops")
+            .join(loop_name)
+            .join("workers.toml"),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn read_plan_registry(home: &Path) -> Result<loop_home::registry::Registry, LaneError> {
+    let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
+    loop_home::load_registry(&path)
+        .map_err(|error| LaneError::input("registry-row", error.message()))
+}
+
+#[cfg(unix)]
 pub(crate) fn read_plan_registry(home: &Path) -> Result<loop_home::registry::Registry, LaneError> {
     if let Some(configuration) = runtime_entry::plan_configuration(home)? {
         return Ok(configuration.registry);
@@ -405,6 +610,7 @@ pub(crate) fn read_plan_registry(home: &Path) -> Result<loop_home::registry::Reg
         .map_err(|error| LaneError::input("registry-row", error.message()))
 }
 
+#[cfg(unix)]
 fn load_plan_with_settings(
     home: &Path,
     loop_name: &str,
@@ -478,6 +684,7 @@ fn load_plan_with_settings(
 /// # Errors
 ///
 /// Refuses an absent or nonabsolute home.
+#[cfg(unix)]
 pub fn caller_home() -> Result<PathBuf, LaneError> {
     let home =
         std::env::var_os("HOME").ok_or_else(|| LaneError::input("home", "HOME is absent"))?;
@@ -488,9 +695,86 @@ pub fn caller_home() -> Result<PathBuf, LaneError> {
     Ok(path)
 }
 
+/// Read the caller's absolute profile directory as the standard library names it;
+/// `HOME` is not read.
+///
+/// # Errors
+///
+/// Refuses an absent or nonabsolute profile.
+#[cfg(windows)]
+pub fn caller_home() -> Result<PathBuf, LaneError> {
+    absolute_profile(std::env::home_dir())
+}
+
+#[cfg(windows)]
+fn absolute_profile(profile: Option<PathBuf>) -> Result<PathBuf, LaneError> {
+    let path = profile.ok_or_else(|| LaneError::input("home", "profile directory is absent"))?;
+    if !path.is_absolute() {
+        return Err(LaneError::input(
+            "home",
+            "profile directory must be absolute",
+        ));
+    }
+    Ok(path)
+}
+
+/// The test starts itself once with a foreign absolute `HOME` and once without
+/// one; only a named profile may answer.
+///
+/// # Panics
+/// Panics if `HOME` changes the result or the profile is not returned.
+/// ´test:unit:windows-caller-home-ignores-the-home-variable´
+#[cfg(all(test, windows))]
+#[test]
+fn windows_caller_home_ignores_the_home_variable() {
+    const CHILD: &str = "SUPERLOOP_LANE_CALLER_HOME_CHILD";
+    const PROFILE: &str = r"C:\profiles\owner";
+
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(caller_home().ok(), Some(PathBuf::from(PROFILE)));
+        return;
+    }
+    for home in [Some(r"C:\elsewhere\owner"), None] {
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .args(["--exact", "windows_caller_home_ignores_the_home_variable"])
+            .env(CHILD, "1")
+            .env("USERPROFILE", PROFILE)
+            .env_remove("HOME");
+        if let Some(home) = home {
+            child.env("HOME", home);
+        }
+        let output = child.output().expect("isolated caller home test");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "HOME {home:?}: {report}");
+        assert!(report.contains("1 passed"), "HOME {home:?}: {report}");
+    }
+}
+
+/// # Panics
+/// Panics if a profile without a drive and root is accepted.
+/// ´test:unit:windows-caller-home-refuses-an-unusable-profile´
+#[cfg(all(test, windows))]
+#[test]
+fn windows_caller_home_refuses_an_unusable_profile() {
+    for profile in [
+        None,
+        Some(""),
+        Some("owner"),
+        Some(r"\owner"),
+        Some("C:owner"),
+    ] {
+        let error = absolute_profile(profile.map(PathBuf::from)).expect_err("unusable profile");
+        assert_eq!((error.status, error.kind), (2, "home"));
+    }
+}
+
+#[cfg(unix)]
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "../tests/support/registry_entry.rs"]
 mod registry_fixture;

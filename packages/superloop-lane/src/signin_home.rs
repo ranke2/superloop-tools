@@ -1,24 +1,54 @@
 //! Prepare and inspect the loop-owned Codex sign-in source.
 
 pub(crate) mod claude;
+#[cfg(unix)]
 mod claude_fs;
+#[cfg(windows)]
+#[path = "signin_home/claude_fs_windows.rs"]
+pub(crate) mod claude_fs;
+#[cfg(unix)]
 mod claude_move;
+#[cfg(unix)]
 pub mod claude_pool_import;
+#[cfg(windows)]
+#[path = "signin_home/claude_pool_import_windows.rs"]
+pub mod claude_pool_import;
+#[cfg(unix)]
 mod claude_rewrite;
+#[cfg(unix)]
 mod claude_scan;
 mod reconcile;
 mod repair;
+mod ssh_text;
+#[cfg(windows)]
+#[path = "signin_home/upkeep_windows.rs"]
+mod upkeep;
+#[cfg(windows)]
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
 };
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+
+use crate::shared_names::route_header;
+#[cfg(windows)]
+pub use windows::prepare_claude_charter;
+#[cfg(windows)]
+pub(crate) use windows::validate_charter;
+#[cfg(windows)]
+use windows::{
+    bind_auth, canonical_key, canonical_ready, check_existing_home, claude_overview, create,
+    home_key, home_text, incomplete, native_text, owner_home, ssh_value, verify_objects,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -75,6 +105,13 @@ fn varied_line(label: &str, expected: &str, current: &str) -> VariedLine {
 
 struct Node {
     name: String,
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "the written stanza derives the alias from the name"
+        )
+    )]
     alias: String,
     host: String,
     port: String,
@@ -95,6 +132,7 @@ fn name_valid(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+#[cfg(unix)]
 fn ssh_value(source: &str, alias: &str, key: &str) -> String {
     let mut active = false;
     for line in source.lines() {
@@ -139,6 +177,7 @@ fn aliases(source: &str, node: &str) -> Vec<String> {
     }
 }
 
+#[cfg(unix)]
 fn canonical_key(value: &str, owner: &Path) -> PathBuf {
     let path = value
         .strip_prefix("~/")
@@ -183,6 +222,7 @@ struct RegistryRecord {
     project: String,
 }
 
+#[cfg(unix)]
 impl RegistryRecord {
     fn plan(&self) -> serde_json::Value {
         json!({"path":self.path,"mode":0o600,"before":null,"after":self.bytes,"action":"write"})
@@ -242,14 +282,33 @@ fn registry_record(owner: &Path, name: &str) -> Result<Option<RegistryRecord>> {
                 error.message()
             )
         })?;
+    // The record is never replaced, so it must not claim a separation that nothing proves,
+    // with a home in the profile, where other loops read.
+    #[cfg(windows)]
+    if row.boundary == loop_home::registry::Boundary::EntryService {
+        return Err(format!(
+            "identity-strength-insufficient: prepare-signin-home requires proof that an entry service issues the marker of its loop; loop {name} declares entry-service"
+        ));
+    }
     let session = row.session.ok_or_else(|| {
         format!(
             "registry-record: {name}: no session id: {}",
             configuration.display()
         )
     })?;
+    #[cfg(unix)]
     let project = row.launch.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let project = native_text(&row.launch)?;
+    #[cfg(unix)]
     let home = row.home.to_string_lossy();
+    #[cfg(windows)]
+    let home = std::borrow::Cow::from(native_text(&row.home)?);
+    #[cfg(unix)]
+    let identity = format!("LOOP_UID={}", row.uid);
+    // An identifier is never stored; the row names the separation instead.
+    #[cfg(windows)]
+    let identity = format!("LOOP_BOUNDARY={}", row.boundary.as_str());
     if [name, session.as_str(), project.as_str(), home.as_ref()]
         .iter()
         .any(|value| value.contains(['\n', '\r', '\0']))
@@ -260,14 +319,21 @@ fn registry_record(owner: &Path, name: &str) -> Result<Option<RegistryRecord>> {
         ));
     }
     let bytes = format!(
-        "LOOP_NAME={name}\nLOOP_SID={session}\nLOOP_CWD={project}\nLOOP_UID={}\nLOOP_HOME={home}\n",
-        row.uid
+        "LOOP_NAME={name}\nLOOP_SID={session}\nLOOP_CWD={project}\n{identity}\nLOOP_HOME={home}\n"
     );
     Ok(Some(RegistryRecord {
         path,
         bytes,
         project,
     }))
+}
+
+/// The owner's home that `HOME` names.
+#[cfg(unix)]
+fn owner_home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is required".into())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -301,9 +367,7 @@ fn settings(args: &[String], verify: bool) -> Result<Settings> {
     }
     let name = name.ok_or("loop name is required")?;
     loop_home::validate_name(&name).map_err(|error| error.message().to_owned())?;
-    let owner = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is required")?;
+    let owner = owner_home()?;
     let value = |key: &str| values.get(key).cloned().unwrap_or_default();
     let charter = charter(&owner, values.get("--charter"))?;
     let home = values
@@ -560,6 +624,7 @@ pub(crate) fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf
     std::path::absolute(path).map_err(|error| format!("--charter: {error}"))
 }
 
+#[cfg(unix)]
 pub(crate) fn validate_charter(path: &Path) -> Result<()> {
     let readable = fs::OpenOptions::new()
         .read(true)
@@ -585,6 +650,7 @@ pub(crate) fn validate_claude_charter(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -614,6 +680,7 @@ pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
     directory.ensure_charter_link(&charter, false)
 }
 
+#[cfg(unix)]
 fn owner_uid() -> u32 {
     #[cfg(debug_assertions)]
     if let Some(uid) = std::env::var("SUPERLOOP_SIGNIN_TEST_OWNER_UID")
@@ -636,14 +703,7 @@ fn header(settings: &Settings) -> String {
     )
 }
 
-pub(super) fn route_header(name: &str, nodes: &[&str]) -> String {
-    format!(
-        "# Worker-server access for the {} superloop's Codex lanes.\n# Selected estate nodes; the brief scopes which alias a lane may use. Values\n# selected from the instance routes registry ({});\n# registry of record: ~/.local/share/orchestration-instance/servers.md. The key is the loop's own worker\n# key, opening only the loop's own confined account.\n",
-        name,
-        nodes.join(",")
-    )
-}
-
+#[cfg(unix)]
 fn home_key(settings: &Settings) -> Result<PathBuf> {
     Ok(settings
         .home
@@ -658,14 +718,17 @@ fn config(settings: &Settings) -> String {
     )
 }
 
+#[cfg(unix)]
 fn link_matches(path: &Path, target: &Path) -> bool {
     path.exists() && fs::read_link(path).is_ok_and(|actual| actual == target)
 }
 
+#[cfg(unix)]
 fn canonical_auth(settings: &Settings) -> PathBuf {
     crate::credential::sign_in_dir(&settings.owner, &settings.name).join("auth.json")
 }
 
+#[cfg(unix)]
 fn canonical_ready(settings: &Settings) -> Result<bool> {
     loop_home::validate_name(&settings.name).map_err(|error| error.message().to_owned())?;
     let auth = canonical_auth(settings);
@@ -713,6 +776,7 @@ fn canonical_ready(settings: &Settings) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(unix)]
 fn bind_auth(settings: &Settings, home: &Path) -> Result<bool> {
     if !canonical_ready(settings)? {
         return Ok(false);
@@ -781,6 +845,15 @@ fn verify(mut settings: Settings) -> Result<(u8, String)> {
         settings.missing.push("home".into());
         return Ok(verification_report(&settings));
     }
+    verify_objects(&mut settings)?;
+    verify_config(&mut settings);
+    verify_ssh(&mut settings)?;
+    Ok(verification_report(&settings))
+}
+
+/// Judge the modes and links of an existing home.
+#[cfg(unix)]
+fn verify_objects(settings: &mut Settings) -> Result<()> {
     for (path, label) in [
         (settings.home.clone(), "home-mode-700"),
         (settings.home.join("keys"), "keys-mode-700"),
@@ -792,9 +865,9 @@ fn verify(mut settings: Settings) -> Result<(u8, String)> {
     let auth = settings.home.join("auth.json");
     if fs::symlink_metadata(&auth).is_ok_and(|m| m.is_file()) {
         settings.missing.push("sign-in-link".into());
-    } else if !link_matches(&auth, &canonical_auth(&settings)) {
+    } else if !link_matches(&auth, &canonical_auth(settings)) {
         settings.missing.push("sign-in".into());
-    } else if !canonical_ready(&settings).unwrap_or(false) {
+    } else if !canonical_ready(settings).unwrap_or(false) {
         settings.missing.push("sign-in-source".into());
     }
     let mut links = vec![(
@@ -804,7 +877,7 @@ fn verify(mut settings: Settings) -> Result<(u8, String)> {
     )];
     if !settings.key.as_os_str().is_empty() {
         links.push((
-            home_key(&settings)?,
+            home_key(settings)?,
             settings.key.clone(),
             format!(
                 "keys/{}",
@@ -821,14 +894,24 @@ fn verify(mut settings: Settings) -> Result<(u8, String)> {
             settings.missing.push(label);
         }
     }
-    let current = text(&settings.home.join("config.toml"));
+    Ok(())
+}
+
+/// Read a content file of the home for the comparison with its expected lines.
+#[cfg(unix)]
+fn home_text(settings: &Settings, name: &str) -> String {
+    text(&settings.home.join(name))
+}
+
+fn verify_config(settings: &mut Settings) {
+    let current = home_text(settings, "config.toml");
     if current
         .lines()
         .any(|line| line == "sandbox_mode = \"workspace-write\"")
     {
         settings.missing.push("config-sandbox-default".into());
     }
-    let expected = config(&settings);
+    let expected = config(settings);
     let labels = [
         "config-workspace-section",
         "config-network",
@@ -849,32 +932,24 @@ fn verify(mut settings: Settings) -> Result<(u8, String)> {
             }
         }
     }
-    verify_ssh(&mut settings)?;
-    Ok(verification_report(&settings))
 }
 
 fn verify_ssh(settings: &mut Settings) -> Result<()> {
-    let current = text(&settings.home.join("ssh_config"));
+    let current = home_text(settings, "ssh_config");
     if header(settings)
         .lines()
         .any(|line| !current.lines().any(|existing| existing == line))
     {
         settings.missing.push("ssh-header".into());
     }
-    let known = settings
-        .home
-        .join("known_hosts.routes")
-        .to_string_lossy()
-        .into_owned();
-    if text(&settings.home.join("known_hosts.routes"))
-        != crate::routes::known_hosts(&settings.routes)
-    {
+    let known = crate::routes::option_path(&settings.home.join("known_hosts.routes"));
+    if home_text(settings, "known_hosts.routes") != crate::routes::known_hosts(&settings.routes) {
         settings.missing.push("known-hosts".into());
     }
     if settings.nodes.is_empty() {
         return Ok(());
     }
-    let key = home_key(settings)?.to_string_lossy().into_owned();
+    let key = crate::routes::option_path(&home_key(settings)?);
     for node in &settings.nodes {
         for (option, value, label) in [
             ("hostname", node.host.as_str(), "host"),
@@ -883,7 +958,11 @@ fn verify_ssh(settings: &mut Settings) -> Result<()> {
             ("identityfile", key.as_str(), "key"),
             ("identitiesonly", "yes", "identities"),
             ("userknownhostsfile", known.as_str(), "known-hosts"),
-            ("globalknownhostsfile", "/dev/null", "global-hosts"),
+            (
+                "globalknownhostsfile",
+                crate::routes::NULL_DEVICE,
+                "global-hosts",
+            ),
             ("stricthostkeychecking", "yes", "host-key"),
             ("updatehostkeys", "no", "update-host-keys"),
         ] {
@@ -943,6 +1022,7 @@ fn verification_report(settings: &Settings) -> (u8, String) {
     )
 }
 
+#[cfg(unix)]
 struct StagedHome {
     parent: OwnedFd,
     directory: OwnedFd,
@@ -950,6 +1030,7 @@ struct StagedHome {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 fn staged_directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
     use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
     let directory = openat2(
@@ -970,12 +1051,14 @@ fn staged_directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
     Ok(directory)
 }
 
+#[cfg(unix)]
 impl Drop for StagedHome {
     fn drop(&mut self) {
         let _cleanup = fs::remove_dir_all(&self.path);
     }
 }
 
+#[cfg(unix)]
 fn stage_home(settings: &Settings) -> Result<StagedHome> {
     static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = settings.home.parent().ok_or("home parent missing")?;
@@ -1018,6 +1101,7 @@ fn stage_home(settings: &Settings) -> Result<StagedHome> {
     }
 }
 
+#[cfg(unix)]
 fn create(settings: &Settings) -> Result<String> {
     let staged = stage_home(settings)?;
     nix::sys::stat::mkdirat(&staged.directory, "keys", nix::sys::stat::Mode::S_IRWXU)
@@ -1116,8 +1200,19 @@ fn create(settings: &Settings) -> Result<String> {
     ))
 }
 
+/// Check an existing home before a repeated preparation.
+#[cfg(unix)]
+fn check_existing_home(settings: &Settings) -> Result<()> {
+    let meta = fs::symlink_metadata(&settings.home).map_err(|error| error.to_string())?;
+    if !meta.is_dir() || meta.uid() != owner_uid() || meta.mode() & 0o7777 != 0o700 {
+        return Err("sign-in-home-owner-mode-type".into());
+    }
+    Ok(())
+}
+
 // Use exactly the ordinary host driver's registry and selected owner home.
 // Boxed and custody dispatch select their execution homes separately.
+#[cfg(unix)]
 fn claude_overview() -> Result<(u8, String)> {
     let owner = crate::caller_home().map_err(|error| error.to_string())?;
     let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), &owner);
@@ -1228,28 +1323,26 @@ pub fn command(args: &[String], check: bool) -> u8 {
             return repair::run(settings).map(|out| (0, out));
         }
         if fs::symlink_metadata(&settings.home).is_ok() {
-            let meta = fs::symlink_metadata(&settings.home).map_err(|error| error.to_string())?;
-            if !meta.is_dir() || meta.uid() != owner_uid() || meta.mode() & 0o7777 != 0o700 {
-                return Err("sign-in-home-owner-mode-type".into());
-            }
+            check_existing_home(&settings)?;
             if let Some(record) = &settings.record {
                 record.write(&settings.owner)?;
             }
             if canonical_ready(&settings)? {
                 bind_auth(&settings, &settings.home)?;
-                return Ok((
-                    0,
-                    format!(
-                        "CODEX-HOME {} SIGN-IN-LINKED sign-in-link={}{}",
-                        settings.name,
-                        canonical_auth(&settings).display(),
-                        if settings.nodes.is_empty() {
-                            " routes=no-active-routes"
-                        } else {
-                            ""
-                        }
-                    ),
-                ));
+                #[cfg(unix)]
+                let out = format!(
+                    "CODEX-HOME {} SIGN-IN-LINKED sign-in-link={}{}",
+                    settings.name,
+                    canonical_auth(&settings).display(),
+                    if settings.nodes.is_empty() {
+                        " routes=no-active-routes"
+                    } else {
+                        ""
+                    }
+                );
+                #[cfg(windows)]
+                let out = incomplete(&settings, true);
+                return Ok((0, out));
             }
             return Ok((
                 3,

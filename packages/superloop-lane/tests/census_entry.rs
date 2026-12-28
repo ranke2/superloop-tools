@@ -1,5 +1,7 @@
 //! Credential evidence observations through the production census command.
 
+#![cfg(unix)]
+
 #[path = "support/entry.rs"]
 mod entry;
 

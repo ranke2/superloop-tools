@@ -1,20 +1,35 @@
 //! Box existence checks and protected host session lookup.
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 use std::path::Path;
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    dir::{Access, DirError, EntryKind, link_count},
+    identity::Principal,
+};
 
+#[cfg(windows)]
+use crate::engine::Engine;
 use crate::error::LaneError;
+use crate::held::HeldDir;
+#[cfg(windows)]
+use crate::host_refusal::{detail, refused};
 use crate::settings::BoxBackend;
 
 fn refusal(detail: impl std::fmt::Display) -> LaneError {
     LaneError::input("round-thread-files", detail.to_string())
 }
 
+#[cfg(unix)]
 fn open(
-    directory: &std::fs::File,
+    directory: impl std::os::fd::AsFd,
     name: &Path,
     flags: OFlag,
 ) -> Result<Option<std::fs::File>, LaneError> {
@@ -37,24 +52,14 @@ pub(super) fn inspect(plan: &crate::plan::Plan, thread: Option<&str>) -> Result<
             "vendor_acceptance":"not-checked: existence does not prove vendor acceptance"}));
     };
     let backend = BoxBackend::from_plan(&plan.document)?;
-    let home = std::fs::File::from(crate::home::pin_parent(
-        &plan.home,
-        nix::unistd::Uid::effective().as_raw(),
-    )?);
+    let home = crate::home::pin_parent(&plan.home, crate::account::caller())?;
     let roots = match backend {
         BoxBackend::Codex => vec![
             ".codex/sessions".to_owned(),
             ".codex/archived_sessions".to_owned(),
         ],
         BoxBackend::Claude => {
-            let words = plan.document["runtime_argv"]
-                .as_array()
-                .ok_or_else(|| refusal("runtime argv absent"))?;
-            let cwd = words
-                .windows(2)
-                .find(|pair| pair[0] == "--workdir")
-                .and_then(|pair| pair[1].as_str())
-                .ok_or_else(|| refusal("workdir absent"))?;
+            let cwd = work_directory(plan)?;
             let slug: String = cwd
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -62,13 +67,55 @@ pub(super) fn inspect(plan: &crate::plan::Plan, thread: Option<&str>) -> Result<
             vec![format!(".claude/projects/{slug}")]
         }
     };
+    let present = scan_roots(&home, plan, backend, &roots, thread)?;
+    Ok(
+        json!({"state":"checked","present":present,"roots":roots,"entry_bound":4096,
+        "vendor_acceptance":"not-checked: existence does not prove vendor acceptance"}),
+    )
+}
+
+/// The folder in which the vendor program started, which names Claude's sessions.
+#[cfg(unix)]
+fn work_directory(plan: &crate::plan::Plan) -> Result<String, LaneError> {
+    let words = plan.document["runtime_argv"]
+        .as_array()
+        .ok_or_else(|| refusal("runtime argv absent"))?;
+    words
+        .windows(2)
+        .find(|pair| pair[0] == "--workdir")
+        .and_then(|pair| pair[1].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| refusal("workdir absent"))
+}
+
+/// The folder in which the vendor program started, which names Claude's sessions.
+#[cfg(windows)]
+fn work_directory(plan: &crate::plan::Plan) -> Result<String, LaneError> {
+    match Engine::from_plan(&plan.document)? {
+        Engine::Confined(confined) => {
+            crate::pinned::path_word(&confined.directory, "round-thread-files")
+        }
+        Engine::ContainerBox { .. } => {
+            Err(refused("session files", "a run that this host confined"))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn scan_roots(
+    home: &HeldDir,
+    plan: &crate::plan::Plan,
+    backend: BoxBackend,
+    roots: &[String],
+    thread: &str,
+) -> Result<bool, LaneError> {
     let worker = plan.document["worker_uid"]
         .as_u64()
         .ok_or_else(|| refusal("worker uid absent"))?;
     let mut remaining = 4096;
     let mut present = false;
-    for root in &roots {
-        if let Some(directory) = open(&home, Path::new(root), OFlag::O_RDONLY | OFlag::O_DIRECTORY)?
+    for root in roots {
+        if let Some(directory) = open(home, Path::new(root), OFlag::O_RDONLY | OFlag::O_DIRECTORY)?
         {
             present |= scan(
                 &directory,
@@ -81,12 +128,109 @@ pub(super) fn inspect(plan: &crate::plan::Plan, thread: Option<&str>) -> Result<
             )?;
         }
     }
-    Ok(
-        json!({"state":"checked","present":present,"roots":roots,"entry_bound":4096,
-        "vendor_acceptance":"not-checked: existence does not prove vendor acceptance"}),
-    )
+    Ok(present)
 }
 
+/// Search the session folders of a run's home.
+///
+/// The confined worker runs under the owner's account, so its files belong to the owner;
+/// another owner's file is no session of this run.
+#[cfg(windows)]
+fn scan_roots(
+    home: &HeldDir,
+    _plan: &crate::plan::Plan,
+    backend: BoxBackend,
+    roots: &[String],
+    thread: &str,
+) -> Result<bool, LaneError> {
+    let worker = crate::held::current_owner().map_err(refusal)?;
+    let mut remaining = 4096;
+    let mut present = false;
+    for root in roots {
+        match home.open_dir(Path::new(root), Access::Read) {
+            Ok(directory) => {
+                present |= scan(
+                    &directory,
+                    backend,
+                    thread,
+                    &worker,
+                    0,
+                    &mut remaining,
+                    &mut |_, _| Ok(()),
+                )?;
+            }
+            Err(DirError::NotFound) => {}
+            Err(error) => return Err(refusal(detail(&error))),
+        }
+    }
+    Ok(present)
+}
+
+#[cfg(windows)]
+fn scan(
+    directory: &HeldDir,
+    backend: BoxBackend,
+    thread: &str,
+    worker: &Principal,
+    depth: usize,
+    remaining: &mut usize,
+    visit: &mut impl FnMut(&HeldDir, &Path) -> Result<(), LaneError>,
+) -> Result<bool, LaneError> {
+    let host = |error: &dyn std::error::Error| refusal(detail(error));
+    if depth > 5 {
+        return Err(refusal("session directory depth exceeds 5"));
+    }
+    if Principal::owner_of(directory.as_handle()).map_err(|error| host(&error))? != *worker {
+        return Err(refusal("session directory owner differs from worker"));
+    }
+    let mut present = false;
+    for entry in directory.read_dir().map_err(|error| host(&error))? {
+        let name = entry
+            .name
+            .to_str()
+            .ok_or_else(|| refusal("session entry name is not Unicode"))?;
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| refusal("session entry bound exceeds 4096"))?;
+        match (entry.kind, backend) {
+            (EntryKind::Directory, BoxBackend::Codex) => {
+                let child = directory
+                    .open_dir(Path::new(name), Access::Read)
+                    .map_err(|error| host(&error))?;
+                present |= scan(&child, backend, thread, worker, depth + 1, remaining, visit)?;
+            }
+            (EntryKind::File, _) if session_file(backend, name, thread) => {
+                let file = directory
+                    .open_file(Path::new(name), Access::Traverse)
+                    .map_err(|error| host(&error))?;
+                if Principal::owner_of(file.as_handle()).map_err(|error| host(&error))? != *worker {
+                    return Err(refusal("session file owner differs from worker"));
+                }
+                visit(directory, Path::new(name))?;
+                present = true;
+            }
+            (EntryKind::Directory, BoxBackend::Claude) | (EntryKind::File, _) => {}
+            (EntryKind::Link, _) => {
+                return Err(refusal(
+                    "session entry is neither a regular file nor directory",
+                ));
+            }
+        }
+    }
+    Ok(present)
+}
+
+/// Whether a file name is that of a recorded thread.
+fn session_file(backend: BoxBackend, name: &str, thread: &str) -> bool {
+    match backend {
+        BoxBackend::Codex => {
+            name.starts_with("rollout-") && name.ends_with(&format!("-{thread}.jsonl"))
+        }
+        BoxBackend::Claude => name == format!("{thread}.jsonl"),
+    }
+}
+
+#[cfg(unix)]
 fn scan(
     directory: &std::fs::File,
     backend: BoxBackend,
@@ -127,12 +271,7 @@ fn scan(
                 BoxBackend::Claude => {}
             }
         } else if meta.is_file() {
-            let matches = match backend {
-                BoxBackend::Codex => {
-                    name.starts_with("rollout-") && name.ends_with(&format!("-{thread}.jsonl"))
-                }
-                BoxBackend::Claude => name == format!("{thread}.jsonl"),
-            };
+            let matches = session_file(backend, name, thread);
             if matches && u64::from(meta.uid()) != worker {
                 return Err(refusal("session file owner differs from worker"));
             }
@@ -150,21 +289,10 @@ fn scan(
 }
 
 /// Pin one rollout without retaining creator metadata.
+#[cfg(unix)]
 pub fn rollout(home: &Path, thread: &str) -> Option<std::fs::File> {
     // A busy home had 90 entries in eleven days. Search all dates to cover resumes.
     // Exhausting 4096 entries discards even a match because uniqueness is uncertain.
-    use std::io::{BufRead, BufReader, Read};
-
-    #[derive(serde::Deserialize)]
-    struct Header {
-        r#type: String,
-        payload: Identity,
-    }
-    #[derive(serde::Deserialize)]
-    struct Identity {
-        id: String,
-        session_id: String,
-    }
     let owner = nix::unistd::Uid::effective().as_raw();
     let root = std::fs::File::from(crate::home::pin_parent(home, owner).ok()?);
     let sessions = open(
@@ -196,7 +324,63 @@ pub fn rollout(home: &Path, thread: &str) -> Option<std::fs::File> {
         },
     )
     .ok()?;
-    let file = found?;
+    bound_rollout(found?, thread)
+}
+
+/// Pin one rollout without retaining creator metadata.
+///
+/// The bound and the refusals are those of Unix. The handle shares writing and deletion, so
+/// a running client keeps its session file.
+#[cfg(windows)]
+pub fn rollout(home: &Path, thread: &str) -> Option<std::fs::File> {
+    let owner = crate::held::current_owner().ok()?;
+    let sessions = crate::home::pin_parent(home, crate::account::caller())
+        .ok()?
+        .open_dir(Path::new("sessions"), Access::Read)
+        .ok()?;
+    let mut found = None;
+    scan(
+        &sessions,
+        BoxBackend::Codex,
+        thread,
+        &owner,
+        0,
+        &mut 4096,
+        &mut |directory, name| {
+            if found.is_some() {
+                return Err(refusal("ambiguous rollout"));
+            }
+            let file = directory
+                .open_file(name, Access::Read)
+                .map_err(|error| refusal(detail(&error)))?;
+            if Principal::owner_of(file.as_handle()).map_err(|error| refusal(detail(&error)))?
+                != owner
+                || link_count(file.as_handle()).map_err(|error| refusal(detail(&error)))? != 1
+            {
+                return Err(refusal("unsafe rollout"));
+            }
+            found = Some(file);
+            Ok(())
+        },
+    )
+    .ok()?;
+    bound_rollout(found?, thread)
+}
+
+/// Return the file if its first line names the thread as its own session.
+fn bound_rollout(file: std::fs::File, thread: &str) -> Option<std::fs::File> {
+    use std::io::{BufRead, BufReader, Read};
+
+    #[derive(serde::Deserialize)]
+    struct Header {
+        r#type: String,
+        payload: Identity,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: String,
+        session_id: String,
+    }
     let mut line = Vec::new();
     BufReader::new((&file).take(65536))
         .read_until(b'\n', &mut line)
@@ -211,7 +395,7 @@ pub fn rollout(home: &Path, thread: &str) -> Option<std::fs::File> {
         .then_some(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     /// ´test:unit:rollout-requires-one-bound-header´
     #[test]
@@ -309,5 +493,100 @@ mod tests {
         )
         .expect_err("bound");
         assert!(error.detail.contains("4096"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::{BoxBackend, inspect, rollout, scan};
+    use crate::held::{HeldDir, current_owner};
+    use crate::pinned::fixtures::{file, folder, junction, private};
+    use crate::plan::Plan;
+
+    fn plan(home: &Path, backend: &str) -> Plan {
+        Plan {
+            home: home.to_path_buf(),
+            driver_dir: home.join("run"),
+            letter: home.join("letter"),
+            document: json!({"backend":backend}),
+        }
+    }
+
+    /// ´test:unit:windows-session-files-are-found-by-name-and-links-refused´
+    #[test]
+    fn windows_session_files_are_found_by_name_and_links_refused() {
+        let fixture = tempfile::tempdir().expect("home");
+        let home = fixture.path();
+        let plan = plan(home, "codex");
+        let present = |thread| inspect(&plan, Some(thread)).map(|found| found["present"].clone());
+        assert_eq!(present("thread-1").expect("no session folder"), false);
+        let rule = private().for_subtree();
+        let day = [".codex", "sessions", "2026", "11"]
+            .iter()
+            .fold(home.to_path_buf(), |parent, name| {
+                folder(&parent, name, &rule)
+            });
+        file(&day, "rollout-time-thread-1.jsonl", &private(), b"");
+        assert_eq!(present("thread-1").expect("a session"), true);
+        assert_eq!(present("thread-2").expect("another thread"), false);
+        junction(&day.join("elsewhere"), home);
+        let error = present("thread-1").expect_err("a link");
+        assert_eq!((error.status, error.kind), (2, "round-thread-files"));
+    }
+
+    /// ´test:unit:windows-session-scan-refuses-an-exhausted-bound-and-depth´
+    #[test]
+    fn windows_session_scan_refuses_an_exhausted_bound_and_depth() {
+        let fixture = tempfile::tempdir().expect("session folder");
+        file(fixture.path(), "one", &private(), b"");
+        let held = HeldDir::open_root(fixture.path()).expect("held folder");
+        let owner = current_owner().expect("own identity");
+        let scanned = |depth, mut allowance: usize| {
+            scan(
+                &held,
+                BoxBackend::Codex,
+                "thread",
+                &owner,
+                depth,
+                &mut allowance,
+                &mut |_, _| Ok(()),
+            )
+        };
+        assert!(!scanned(5, 1).expect("within both bounds"));
+        assert!(scanned(5, 0).expect_err("bound").detail.contains("4096"));
+        assert!(scanned(6, 1).expect_err("depth").detail.contains("depth"));
+    }
+
+    /// ´test:unit:windows-rollout-requires-one-bound-header-and-one-name´
+    #[test]
+    fn windows_rollout_requires_one_bound_header_and_one_name() {
+        let fixture = tempfile::tempdir().expect("home");
+        let sessions = folder(fixture.path(), "sessions", &private().for_subtree());
+        let header = br#"{"type":"session_meta","payload":{"id":"id","session_id":"id"}}"#;
+        let line = [header.as_slice(), b"\n"].concat();
+        let path = file(&sessions, "rollout-a-id.jsonl", &private(), &line);
+        assert!(rollout(fixture.path(), "id").is_some());
+        let second = fixture.path().join("second-name");
+        std::fs::hard_link(&path, &second).expect("second name");
+        assert!(rollout(fixture.path(), "id").is_none());
+        std::fs::remove_file(&second).expect("removed name");
+        file(&sessions, "rollout-b-id.jsonl", &private(), &line);
+        assert!(rollout(fixture.path(), "id").is_none());
+        file(&sessions, "rollout-c-other.jsonl", &private(), &line);
+        assert!(rollout(fixture.path(), "other").is_none());
+    }
+
+    /// ´test:unit:windows-claude-sessions-need-a-confined-plan´
+    #[test]
+    fn windows_claude_sessions_need_a_confined_plan() {
+        let fixture = tempfile::tempdir().expect("home");
+        let mut plan = plan(fixture.path(), "claude");
+        plan.document["runtime_argv"] = json!(["podman", "--workdir", "/home/worker"]);
+        let error = inspect(&plan, Some("thread-1")).expect_err("a container's plan");
+        assert_eq!((error.status, error.kind), (2, "host-unsupported"));
     }
 }

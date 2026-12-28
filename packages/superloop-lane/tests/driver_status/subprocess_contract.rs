@@ -9,6 +9,8 @@
 //! | Stream and state discipline | 4 | Pipe/file invariance and no run-directory mutation or offset advance |
 //! | Producer liveness | 4 | Established TCP, moving I/O, dead driver locks, and absent locks |
 
+#![cfg(unix)]
+
 mod support;
 
 use std::ffi::{OsStr, OsString};

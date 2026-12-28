@@ -15,23 +15,36 @@
 //! If a turn record, process observation, metadata lock or metadata write
 //! fails, the caller reports that reason once and proceeds under flock alone.
 //! A broken turn record never changes the custody checks on the request lock.
+//! Windows has one process number space and the layer names no start of the host.
+//! The process stamp and the bound of a lease tell an entry of an earlier start.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::fs::{self, File};
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode as FileMode, SFlag, fchmod, fstat};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LaneError;
+#[cfg(windows)]
+use crate::held::{HeldDir, LockError, LockFile, LockMode, host_error};
+use crate::held::{LockKey, OwnerId, OwnerRef, owner_ref};
 
-use super::{problem, read_leaf, replace_leaf_without_sync};
+#[cfg(windows)]
+use super::LockHold;
+use super::{Root, problem, read_leaf, replace_leaf_without_sync};
 
 pub(super) const TURN_LOCK: &str = "door-requests-turn.lock";
 pub(super) const TURN_STATE: &str = "door-requests-turn.json";
@@ -44,8 +57,7 @@ thread_local! {
     static FAIL_NEXT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-type Key = (u64, u64);
-type Waiters = BTreeMap<Key, VecDeque<Arc<()>>>;
+type Waiters = HashMap<LockKey, VecDeque<Arc<()>>>;
 
 pub(super) struct Queue {
     waiters: Mutex<Waiters>,
@@ -53,9 +65,9 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            waiters: Mutex::new(BTreeMap::new()),
+            waiters: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
         }
     }
@@ -68,7 +80,7 @@ impl Queue {
         })
     }
 
-    pub fn join(&self, key: Key) -> Ticket<'_> {
+    pub fn join(&self, key: LockKey) -> Ticket<'_> {
         let token = Arc::new(());
         self.lock()
             .entry(key)
@@ -84,12 +96,12 @@ impl Queue {
 
 pub(super) struct Ticket<'a> {
     queue: &'a Queue,
-    key: Key,
+    key: LockKey,
     token: Arc<()>,
 }
 
 impl Ticket<'_> {
-    pub const fn key(&self) -> Key {
+    pub const fn key(&self) -> LockKey {
         self.key
     }
 
@@ -177,6 +189,8 @@ fn turn_error(detail: impl Into<String>) -> LaneError {
     )
 }
 
+/// Milliseconds since the start of the host, sleep included.
+#[cfg(unix)]
 fn uptime_ms() -> Result<u64, LaneError> {
     let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
         .map_err(|error| turn_error(error.to_string()))?;
@@ -188,16 +202,43 @@ fn uptime_ms() -> Result<u64, LaneError> {
         .ok_or_else(|| turn_error("monotonic clock overflow"))
 }
 
+/// Milliseconds since the start of the host, standby and hibernation included.
+#[cfg(windows)]
+fn uptime_ms() -> Result<u64, LaneError> {
+    let time = superloop_cli_common::platform::clock::clock_with_sleep()
+        .map_err(|error| turn_error(host_error(error).to_string()))?;
+    u64::try_from(time.as_millis()).map_err(|error| turn_error(error.to_string()))
+}
+
+/// The kernel's identity of this start of the host.
+#[cfg(unix)]
 fn boot_id() -> Result<String, LaneError> {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|value| value.trim().to_owned())
         .map_err(|error| turn_error(format!("boot identity: {error}")))
 }
 
+/// A fixed word, because the platform layer names no start of the host. [`live`] bounds
+/// an entry of an earlier start instead.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)] // the Unix sibling reads the kernel
+fn boot_id() -> Result<String, LaneError> {
+    Ok("windows-start-unnamed".into())
+}
+
+/// The namespace in which this process sees process numbers.
+#[cfg(unix)]
 fn pid_namespace() -> Result<String, LaneError> {
     fs::read_link("/proc/self/ns/pid")
         .map(|value| value.to_string_lossy().into_owned())
         .map_err(|error| turn_error(format!("pid namespace: {error}")))
+}
+
+/// A fixed word, because the host has one space of process numbers.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)] // the Unix sibling reads the kernel
+fn pid_namespace() -> Result<String, LaneError> {
+    Ok("windows-host".into())
 }
 
 fn process_start(pid: u32) -> Option<u64> {
@@ -209,10 +250,26 @@ fn process_start(pid: u32) -> Option<u64> {
     }
 }
 
+/// Whether an entry keeps its place.
+#[cfg(unix)]
 fn live(entry: &Entry, now: u64, boot: &str, namespace: &str) -> bool {
     live_with(entry, now, boot, namespace, &|pid| {
         superloop_cli_common::bound_roots::pid_live_from_proc(pid)
     })
+}
+
+/// Whether an entry keeps its place.
+///
+/// Within one start of the host no expiry lies further ahead than one lease. A later
+/// one is of an earlier start, whose clock had advanced further. An entry of an earlier
+/// start that passes this bound ends with its process stamp or, where the host refuses
+/// the observation, within one lease.
+#[cfg(windows)]
+fn live(entry: &Entry, now: u64, boot: &str, namespace: &str) -> bool {
+    entry.expires_ms <= now.saturating_add(TURN_LEASE_MS)
+        && live_with(entry, now, boot, namespace, &|pid| {
+            superloop_cli_common::bound_roots::pid_live_from_proc(pid)
+        })
 }
 
 fn live_with(
@@ -234,6 +291,7 @@ fn live_with(
     }
 }
 
+#[cfg(unix)]
 fn open_turn_lock(directory: &OwnedFd, owner: u32) -> Result<File, LaneError> {
     let open = |flags: OFlag| {
         let how = OpenHow::new()
@@ -274,6 +332,8 @@ fn open_turn_lock(directory: &OwnedFd, owner: u32) -> Result<File, LaneError> {
     Ok(File::from(descriptor))
 }
 
+/// Hold the metadata lock, waiting until the deadline.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn metadata_lock(directory: &OwnedFd, owner: u32, deadline: Instant) -> Result<File, LaneError> {
     let file = open_turn_lock(directory, owner)?;
@@ -295,9 +355,36 @@ fn metadata_lock(directory: &OwnedFd, owner: u32, deadline: Instant) -> Result<F
     }
 }
 
+/// Hold the metadata lock, waiting until the deadline.
+///
+/// Each attempt opens the lock file anew and checks its rule and its single name. An
+/// open that another program excludes for a moment counts as a holder.
+#[cfg(windows)]
+fn metadata_lock(
+    directory: &HeldDir,
+    owner: OwnerRef<'_>,
+    deadline: Instant,
+) -> Result<LockHold, LaneError> {
+    loop {
+        let attempt = LockFile::open_or_create(directory, TURN_LOCK, owner)
+            .map_err(LockError::from)
+            .and_then(|file| file.try_lock(LockMode::Exclusive));
+        match attempt {
+            Ok(held) => return Ok(held),
+            Err(LockError::Failed(error)) => {
+                return Err(turn_error(format!("{TURN_LOCK}: {error}")));
+            }
+            Err(LockError::Busy) if Instant::now() >= deadline => {
+                return Err(turn_error("metadata lock wait reached its bound"));
+            }
+            Err(LockError::Busy) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 fn with_state<R>(
-    directory: &OwnedFd,
-    owner: u32,
+    directory: &Root,
+    owner: OwnerRef<'_>,
     deadline: Instant,
     action: impl FnOnce(&mut SharedState, u64) -> Result<(R, bool), LaneError>,
 ) -> Result<R, LaneError> {
@@ -335,23 +422,35 @@ fn with_state<R>(
     Ok(result)
 }
 
+/// Give a ticket its own descriptor of the state directory.
+#[cfg(unix)]
+fn share_directory(directory: &Root) -> Result<Root, LaneError> {
+    nix::unistd::dup(directory).map_err(|error| turn_error(error.to_string()))
+}
+
+/// Let a ticket keep the store's held state directory itself.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)] // the Unix sibling duplicates a descriptor
+fn share_directory(directory: &Root) -> Result<Root, LaneError> {
+    Ok(Arc::clone(directory))
+}
+
 #[derive(Debug)]
 pub(super) struct SharedTicket {
-    directory: OwnedFd,
-    owner: u32,
+    directory: Root,
+    owner: OwnerId,
     number: u64,
     access: Access,
 }
 
 impl SharedTicket {
     pub fn join(
-        directory: &OwnedFd,
-        owner: u32,
+        directory: &Root,
+        owner: OwnerRef<'_>,
         access: Access,
         deadline: Instant,
     ) -> Result<Self, LaneError> {
-        let directory =
-            nix::unistd::dup(directory).map_err(|error| turn_error(error.to_string()))?;
+        let directory = share_directory(directory)?;
         let number = with_state(&directory, owner, deadline, |state, now| {
             if state.entries.len() >= MAX_TICKETS {
                 return Err(turn_error("too many active tickets"));
@@ -375,48 +474,58 @@ impl SharedTicket {
         })?;
         Ok(Self {
             directory,
-            owner,
+            owner: owner.to_owned(),
             number,
             access,
         })
     }
 
     pub fn ready(&self, deadline: Instant) -> Result<bool, LaneError> {
-        with_state(&self.directory, self.owner, deadline, |state, now| {
-            let index = state
-                .entries
-                .iter()
-                .position(|entry| entry.number == self.number)
-                .ok_or_else(|| turn_error("own waiting ticket expired"))?;
-            let renew = state.entries[index].expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
-            if renew {
-                state.entries[index].expires_ms = now.saturating_add(TURN_LEASE_MS);
-            }
-            let own_number = state.entries[index].number;
-            let older = state.entries.iter().any(|entry| {
-                entry.number < own_number
-                    && match self.access {
-                        Access::Read => entry.access == Access::Write,
-                        Access::Write => entry.access == Access::Read,
-                    }
-            });
-            Ok((!older, renew))
-        })
+        with_state(
+            &self.directory,
+            owner_ref(&self.owner),
+            deadline,
+            |state, now| {
+                let index = state
+                    .entries
+                    .iter()
+                    .position(|entry| entry.number == self.number)
+                    .ok_or_else(|| turn_error("own waiting ticket expired"))?;
+                let renew = state.entries[index].expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
+                if renew {
+                    state.entries[index].expires_ms = now.saturating_add(TURN_LEASE_MS);
+                }
+                let own_number = state.entries[index].number;
+                let older = state.entries.iter().any(|entry| {
+                    entry.number < own_number
+                        && match self.access {
+                            Access::Read => entry.access == Access::Write,
+                            Access::Write => entry.access == Access::Read,
+                        }
+                });
+                Ok((!older, renew))
+            },
+        )
     }
 
     pub fn renew_wait(&self, deadline: Instant) -> Result<(), LaneError> {
-        with_state(&self.directory, self.owner, deadline, |state, now| {
-            let own = state
-                .entries
-                .iter_mut()
-                .find(|entry| entry.number == self.number)
-                .ok_or_else(|| turn_error("own waiting ticket expired"))?;
-            let renew = own.expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
-            if renew {
-                own.expires_ms = now.saturating_add(TURN_LEASE_MS);
-            }
-            Ok(((), renew))
-        })
+        with_state(
+            &self.directory,
+            owner_ref(&self.owner),
+            deadline,
+            |state, now| {
+                let own = state
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.number == self.number)
+                    .ok_or_else(|| turn_error("own waiting ticket expired"))?;
+                let renew = own.expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
+                if renew {
+                    own.expires_ms = now.saturating_add(TURN_LEASE_MS);
+                }
+                Ok(((), renew))
+            },
+        )
     }
 }
 
@@ -431,11 +540,16 @@ impl Drop for SharedTicket {
             let removed = if refused {
                 Err(turn_error("fixture ticket removal refused"))
             } else {
-                with_state(&self.directory, self.owner, deadline, |state, _| {
-                    let before = state.entries.len();
-                    state.entries.retain(|entry| entry.number != self.number);
-                    Ok(((), state.entries.len() != before))
-                })
+                with_state(
+                    &self.directory,
+                    owner_ref(&self.owner),
+                    deadline,
+                    |state, _| {
+                        let before = state.entries.len();
+                        state.entries.retain(|entry| entry.number != self.number);
+                        Ok(((), state.entries.len() != before))
+                    },
+                )
             };
             match removed {
                 Ok(()) => return,
@@ -453,6 +567,7 @@ impl Drop for SharedTicket {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use super::super::{Store, tests::Fixture};
@@ -954,5 +1069,233 @@ mod tests {
                     .expect("successor after refused reopen"),
             );
         }
+    }
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+mod windows_tests {
+    use std::time::{Duration, Instant};
+
+    use superloop_cli_common::bound_roots::ProcessObservation;
+
+    use super::super::TURN_EVENTS;
+    use super::super::windows_tests::Fixture;
+    use super::{
+        Access, Entry, Queue, SharedState, SharedTicket, TURN_LEASE_MS, TURN_LOCK, TURN_STATE,
+        boot_id, live, live_with, pid_namespace, process_start, uptime_ms, with_state,
+    };
+    use crate::held::{LockFile, LockMode};
+    use crate::pinned::fixtures::{file, private, shared};
+
+    const NOW: u64 = 1_000_000;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    /// The first ticket, of a writer.
+    fn writer(pid: u32, start: u64, expires_ms: u64) -> Entry {
+        Entry {
+            number: 1,
+            access: Access::Write,
+            pid,
+            start,
+            pid_namespace: pid_namespace().expect("process numbers"),
+            boot: boot_id().expect("start word"),
+            expires_ms,
+        }
+    }
+
+    fn own() -> (u32, u64) {
+        let pid = std::process::id();
+        (pid, process_start(pid).expect("own stamp"))
+    }
+
+    fn keeps(entry: &Entry) -> bool {
+        live(entry, NOW, &entry.boot, &entry.pid_namespace)
+    }
+
+    /// A process that has ended, whose number a handle still keeps.
+    fn ended() -> (std::process::Child, u64) {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/D", "/C", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        let start = process_start(child.id()).expect("stamp of a running child");
+        child.kill().expect("ended child");
+        child.wait().expect("reaped child");
+        (child, start)
+    }
+
+    /// The accepted twin differs from each refused entry in one member.
+    ///
+    /// ´test:unit:windows-turn-entry-needs-its-process-and-its-lease´
+    #[test]
+    fn windows_turn_entry_needs_its_process_and_its_lease() {
+        let (pid, start) = own();
+        assert!(keeps(&writer(pid, start, NOW + TURN_LEASE_MS)));
+        assert!(
+            !keeps(&writer(pid, start, NOW + TURN_LEASE_MS + 1)),
+            "no entry of this start expires later than one lease"
+        );
+        assert!(!keeps(&writer(pid, start, NOW)), "expired");
+        assert!(
+            !keeps(&writer(pid, start + 1, NOW + TURN_LEASE_MS)),
+            "a later process has the number"
+        );
+        let (child, start) = ended();
+        assert!(!keeps(&writer(child.id(), start, NOW + TURN_LEASE_MS)));
+    }
+
+    /// ´test:unit:windows-turn-entry-of-an-unknown-process-ends-by-expiry´
+    #[test]
+    fn windows_turn_entry_of_an_unknown_process_ends_by_expiry() {
+        let entry = writer(42, 17, NOW + 1);
+        let keeps = |now, observation: ProcessObservation| {
+            live_with(&entry, now, &entry.boot, &entry.pid_namespace, &|_| {
+                observation.clone()
+            })
+        };
+        let denied = || ProcessObservation::Unknown("access is denied".into());
+        assert!(keeps(NOW, denied()));
+        assert!(!keeps(NOW + 1, denied()));
+        assert!(!keeps(NOW, ProcessObservation::Dead));
+    }
+
+    /// Both cases store the same older writer; only its process differs.
+    ///
+    /// ´test:unit:windows-turn-passes-over-a-dead-older-writer´
+    #[test]
+    fn windows_turn_passes_over_a_dead_older_writer() {
+        let (child, ended_start) = ended();
+        let (pid, start) = own();
+        for (pid, start, ready) in [(child.id(), ended_start, true), (pid, start, false)] {
+            let fixture = Fixture::new();
+            let now = uptime_ms().expect("clock");
+            let state = SharedState {
+                schema: 1,
+                next: 2,
+                entries: vec![writer(pid, start, now + TURN_LEASE_MS)],
+            };
+            let bytes = serde_json::to_vec(&state).expect("turn record");
+            file(&fixture.state, TURN_STATE, &private(), &bytes);
+            let store = &fixture.store;
+            let reader = SharedTicket::join(&store.state, store.owner(), Access::Read, deadline())
+                .expect("reader ticket");
+            assert_eq!(reader.ready(deadline()).expect("reader turn"), ready);
+        }
+    }
+
+    /// ´test:unit:windows-turn-orders-readers-and-writers´
+    #[test]
+    fn windows_turn_orders_readers_and_writers() {
+        let fixture = Fixture::new();
+        let store = &fixture.store;
+        let join = |access| {
+            SharedTicket::join(&store.state, store.owner(), access, deadline()).expect("ticket")
+        };
+        let ready = |ticket: &SharedTicket| ticket.ready(deadline()).expect("turn");
+        let first = join(Access::Write);
+        let next = join(Access::Write);
+        assert!(ready(&first));
+        assert!(ready(&next), "a writer's intent bars no writer");
+        let reader = join(Access::Read);
+        assert!(!ready(&reader));
+        drop(first);
+        drop(next);
+        assert!(ready(&reader));
+        let later = join(Access::Write);
+        assert!(!ready(&later), "the reader gets its turn");
+        drop(reader);
+        assert!(ready(&later));
+        later.renew_wait(deadline()).expect("renewed ticket");
+        drop(later);
+        let left = with_state(&store.state, store.owner(), deadline(), |state, _| {
+            Ok((state.entries.len(), false))
+        });
+        assert_eq!(left.expect("turn state"), 0);
+    }
+
+    /// ´test:unit:windows-turn-metadata-lock-waits-within-its-bound´
+    #[test]
+    fn windows_turn_metadata_lock_waits_within_its_bound() {
+        let fixture = Fixture::new();
+        let store = &fixture.store;
+        let join = |deadline| {
+            SharedTicket::join(&store.state, store.owner(), Access::Read, deadline).map(drop)
+        };
+        join(deadline()).expect("free lock");
+        let lock =
+            LockFile::open(store.state_dir(), TURN_LOCK, store.owner()).expect("metadata lock");
+        let held = lock.try_lock(LockMode::Exclusive).expect("other holder");
+        let error = join(Instant::now()).expect_err("held lock");
+        assert!(error.detail.contains("reached its bound"), "{error}");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| join(deadline()));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+            waiting.join().expect("waiter").expect("released lock");
+        });
+    }
+
+    /// A refused turn file is reported once and leaves the request lock at work.
+    ///
+    /// ´test:unit:windows-turn-refusal-leaves-the-request-lock-at-work´
+    #[test]
+    fn windows_turn_refusal_leaves_the_request_lock_at_work() {
+        let readable = shared();
+        let private = private();
+        for (name, rule, bytes) in [
+            (TURN_LOCK, &readable, b"".as_slice()),
+            (
+                TURN_STATE,
+                &readable,
+                b"{\"schema\":1,\"next\":1,\"entries\":[]}",
+            ),
+            (TURN_STATE, &private, b"{}"),
+        ] {
+            let fixture = Fixture::new();
+            file(&fixture.state, name, rule, bytes);
+            TURN_EVENTS.with(|events| events.borrow_mut().clear());
+            drop(fixture.store.lock(true).expect("request lock"));
+            let events = TURN_EVENTS.with(|events| events.borrow().clone());
+            assert_eq!(events.len(), 1, "{name}: {events:?}");
+        }
+
+        let fixture = Fixture::new();
+        file(
+            &fixture.state,
+            TURN_STATE,
+            &private,
+            b"{\"schema\":1,\"next\":1,\"entries\":[]}",
+        );
+        TURN_EVENTS.with(|events| events.borrow_mut().clear());
+        drop(fixture.store.lock(true).expect("request lock"));
+        assert!(TURN_EVENTS.with(|events| events.borrow().is_empty()));
+    }
+
+    /// ´test:unit:windows-writer-queue-orders-the-waiters-of-one-file´
+    #[test]
+    fn windows_writer_queue_orders_the_waiters_of_one_file() {
+        let fixture = Fixture::new();
+        let store = &fixture.store;
+        let lock = |name| {
+            LockFile::open_or_create(store.state_dir(), name, store.owner()).expect("lock file")
+        };
+        let (one, other) = (lock("one.lock"), lock("other.lock"));
+        let queue = Queue::new();
+        let first = queue.join(one.key());
+        let next = queue.join(lock("one.lock").key());
+        let independent = queue.join(other.key());
+        assert!(first.is_head());
+        assert!(!next.is_head());
+        assert!(independent.is_head(), "another file has its own queue");
+        drop(first);
+        assert!(next.is_head());
+        drop((next, independent));
+        assert!(queue.lock().is_empty());
     }
 }

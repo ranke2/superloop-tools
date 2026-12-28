@@ -1,19 +1,30 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{Read, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+#[cfg(unix)]
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use serde_json::{Value, json};
 
@@ -23,10 +34,27 @@ use crate::settings::Settings;
 #[path = "build_payload.rs"]
 pub mod payload;
 
+#[cfg(windows)]
+#[path = "build_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{hex_digest, publish_evidence, publish_settings, read_digest};
+#[cfg(windows)]
+use windows::{opened_source, publish_attempt, run_child_with_end};
+#[cfg(windows)]
+pub use windows::{sha256_bytes, standalone_codex};
+#[cfg(windows)]
+#[path = "tool_folder_windows.rs"]
+pub(crate) mod tool_folder;
+#[cfg(windows)]
+pub use tool_folder::run;
+
 const MAX_COMMAND_OUTPUT: usize = 2_097_152;
 const CHILD_READER_GRACE: Duration = Duration::from_secs(5);
 pub(crate) const MAX_CODEX_BYTES: u64 = 536_870_912;
+#[cfg(any(unix, test))]
 pub(crate) const CODEX_HOST_PATH: &str = "/usr/libexec/superloop/codex-code-mode-host";
+#[cfg(unix)]
 const MAX_DATA_BYTES: u64 = 65_536;
 const MAX_EXEC_HELP_BYTES: usize = 16_384;
 pub(crate) const CODEX_EXEC_OPTIONS: [&str; 6] = [
@@ -65,6 +93,7 @@ fn checked_exec_help(help: &str) -> Result<(), LaneError> {
 }
 
 /// Bind planned options to the selected program's captured image help.
+#[cfg(any(unix, test))]
 pub(crate) fn check_backend_exec_probe(
     backend: crate::settings::BoxBackend,
     report: &Value,
@@ -76,6 +105,7 @@ pub(crate) fn check_backend_exec_probe(
     }
 }
 
+#[cfg(any(unix, test))]
 fn check_claude_exec_probe(report: &Value, runtime_argv: &Value) -> Result<(), LaneError> {
     payload::check_claude_report(report, true)?;
     let help = report["claude_exec_probe"]["stdout"]
@@ -108,6 +138,7 @@ fn check_claude_exec_probe(report: &Value, runtime_argv: &Value) -> Result<(), L
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn check_exec_probe(report: &Value, runtime_argv: &Value) -> Result<(), LaneError> {
     let probe = &report["codex_exec_probe"];
     let help = probe["stdout"].as_str().ok_or_else(|| {
@@ -181,6 +212,11 @@ pub struct BuildRequest {
     pub dry_run: bool,
 }
 
+#[cfg(unix)]
+const BUILD_USAGE: &str = "build LOOP --base-image REF [--codex-bin FILE --codex-host-bin FILE --codex-version VERSION --codex-sha256 HEX --codex-host-sha256 HEX --codex-source URL] [--claude-bin FILE --claude-version VERSION --claude-sha256 HEX --claude-source URL] [--podman-bin FILE] [--template-dir DIR] [--dry-run]";
+#[cfg(windows)]
+const BUILD_USAGE: &str = "build LOOP [--codex-bin FILE --codex-host-bin FILE --codex-version VERSION --codex-sha256 HEX --codex-host-sha256 HEX --codex-source URL] [--claude-bin FILE --claude-version VERSION --claude-sha256 HEX --claude-source URL] [--dry-run]";
+
 pub(crate) fn default_template_dir() -> PathBuf {
     option_env!("SUPERLOOP_LANE_DATA_DIR").map_or_else(
         || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/data")),
@@ -196,10 +232,7 @@ impl BuildRequest {
     /// Refuses an absent, repeated, or unrecognised option.
     pub fn parse(args: &[String]) -> Result<Self, LaneError> {
         let Some(loop_name) = args.first() else {
-            return Err(LaneError::input(
-                "usage",
-                "build LOOP --base-image REF [--codex-bin FILE --codex-host-bin FILE --codex-version VERSION --codex-sha256 HEX --codex-host-sha256 HEX --codex-source URL] [--claude-bin FILE --claude-version VERSION --claude-sha256 HEX --claude-source URL] [--podman-bin FILE] [--template-dir DIR] [--dry-run]",
-            ));
+            return Err(LaneError::input("usage", BUILD_USAGE));
         };
         let mut values = BTreeMap::new();
         let mut dry_run = false;
@@ -244,6 +277,8 @@ impl BuildRequest {
             }
             index += 2;
         }
+        #[cfg(windows)]
+        tool_folder::refuse_image_options(&values)?;
         let required = |key| {
             values
                 .get(key)
@@ -271,7 +306,10 @@ impl BuildRequest {
         Ok(Self {
             loop_name: loop_name.clone(),
             claude,
+            #[cfg(unix)]
             base_image: required("--base-image")?,
+            #[cfg(windows)]
+            base_image: String::new(),
             codex_bin: PathBuf::from(codex_value("--codex-bin")?),
             codex_host_bin: PathBuf::from(codex_value("--codex-host-bin")?),
             codex_version: codex_value("--codex-version")?,
@@ -296,6 +334,7 @@ fn digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[cfg(unix)]
 pub(crate) fn executable(path: &Path, name: &str) -> Result<(), LaneError> {
     if !path.is_absolute() {
         return Err(LaneError::input(
@@ -318,6 +357,7 @@ pub(crate) fn executable(path: &Path, name: &str) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn opened_source(
     path: &Path,
     name: &str,
@@ -371,21 +411,47 @@ pub(crate) fn source_bytes(
     Ok(bytes)
 }
 
+const VENDOR_AUTH_NAMES: [&str; 3] = ["auth.json", ".credentials.json", "credentials.json"];
+const AGY_AUTH_NAMES: [&str; 4] = [
+    "jetski_state.pbtxt",
+    "antigravity-oauth-token",
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token-unified-session",
+];
+
+/// The form in which file names are compared: as spelled, because another spelling
+/// names another file.
+#[cfg(unix)]
+const fn name_form(name: &str) -> Cow<'_, str> {
+    Cow::Borrowed(name)
+}
+
+/// The form in which file names are compared: in lower case, because the host opens the
+/// same file by every spelling of its letters.
+#[cfg(windows)]
+fn name_form(name: &str) -> Cow<'_, str> {
+    Cow::Owned(name.to_ascii_lowercase())
+}
+
+fn credential_input(path: &Path) -> LaneError {
+    LaneError::input(
+        "credential-image-input",
+        format!(
+            "{} is named or shaped as vendor credential material",
+            path.display()
+        ),
+    )
+}
+
 /// Refuse declared image inputs that are named or shaped as vendor credentials.
 /// Opaque executables and prose with unrecognized embedded values are not proved secret-free.
 pub(crate) fn refuse_credential_image_input(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
-    const AGY_AUTH_NAMES: [&str; 4] = [
-        "jetski_state.pbtxt",
-        "antigravity-oauth-token",
-        "antigravity-oauth-token-unified",
-        "antigravity-oauth-token-unified-session",
-    ];
     let reserved_name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
+        .map(name_form)
         .is_some_and(|name| {
-            ["auth.json", ".credentials.json", "credentials.json"].contains(&name)
-                || AGY_AUTH_NAMES.contains(&name)
+            VENDOR_AUTH_NAMES.contains(&name.as_ref()) || AGY_AUTH_NAMES.contains(&name.as_ref())
         });
     let document = serde_json::from_slice::<Value>(bytes).ok();
     let shaped = document
@@ -407,31 +473,27 @@ pub(crate) fn refuse_credential_image_input(path: &Path, bytes: &[u8]) -> Result
                 || object.get("OPENAI_API_KEY").is_some_and(Value::is_string)
         });
     let text_input = path.file_name().is_some_and(|name| {
-        name == "Containerfile"
-            || name == "box-init"
-            || name.to_string_lossy().ends_with(".service.in")
+        let name = name.to_string_lossy();
+        let name = name_form(&name);
+        name == name_form("Containerfile") || name == "box-init" || name.ends_with(".service.in")
     });
     let named_in_template = text_input
         && std::str::from_utf8(bytes).is_ok_and(|text| {
-            text.contains("auth.json")
-                || text.contains(".credentials.json")
-                || AGY_AUTH_NAMES.iter().any(|name| text.contains(name))
-                || crate::plan::VENDOR_CREDENTIAL_VARIABLES
+            let names = name_form(text);
+            names.contains("auth.json")
+                || names.contains(".credentials.json")
+                || AGY_AUTH_NAMES.iter().any(|name| names.contains(name))
+                || crate::shared_names::VENDOR_CREDENTIAL_VARIABLES
                     .iter()
                     .any(|name| text.contains(&format!("{name}=")))
         });
     if reserved_name || shaped || named_in_template {
-        return Err(LaneError::input(
-            "credential-image-input",
-            format!(
-                "{} is named or shaped as vendor credential material",
-                path.display()
-            ),
-        ));
+        return Err(credential_input(path));
     }
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn executable_snapshot(bytes: &[u8]) -> Result<fs::File, LaneError> {
     let fd = memfd_create("superloop-codex-snapshot", MFdFlags::MFD_ALLOW_SEALING)
         .map_err(|error| LaneError::operation("build-snapshot", error.to_string()))?;
@@ -447,20 +509,25 @@ pub(crate) fn executable_snapshot(bytes: &[u8]) -> Result<fs::File, LaneError> {
     Ok(file)
 }
 
+/// One bounded child start with its complete arguments and environment.
 #[derive(Clone)]
-pub(crate) struct ChildSpec {
+pub struct ChildSpec {
     program: PathBuf,
     argv: Vec<String>,
     environment: BTreeMap<String, String>,
     cwd: PathBuf,
     timeout_seconds: u64,
     name: &'static str,
+    #[cfg(unix)]
     inherited_fd: Option<i32>,
+    #[cfg(unix)]
     private_directory_stdin: Option<Arc<OwnedFd>>,
     capabilities: Option<loop_home::CommandDescriptors>,
+    #[cfg(unix)]
     private_extra_fds: Vec<Arc<OwnedFd>>,
 }
 
+#[cfg(unix)]
 impl ChildSpec {
     pub(crate) fn preview(&self) -> Value {
         let transferred = if self.private_extra_fds.is_empty() {
@@ -605,6 +672,7 @@ impl ChildSpec {
 }
 
 /// Duplicate a private directory with close-on-exec until its child is launched.
+#[cfg(unix)]
 pub(crate) fn duplicate_private_fd(directory: &impl AsFd) -> Result<OwnedFd, LaneError> {
     use std::os::fd::FromRawFd as _;
     // The child clears close-on-exec only after fork, so concurrent children do not inherit it.
@@ -688,6 +756,7 @@ fn finish_child_worker<T: Send + 'static>(
         .map_err(|error| LaneError::operation(spec.name, error.to_string()))
 }
 
+#[cfg(unix)]
 fn kill_group(child: &mut std::process::Child) {
     // The child starts a new process group; killing it closes pipes held by its descendants.
     if let Ok(pid) = i32::try_from(child.id()) {
@@ -730,11 +799,13 @@ fn run_child_with_start(
 }
 
 /// A live launch receipt: absence is checked again after the runner has waited.
+#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct LiveChild {
     pid: Option<u32>,
     untracked: bool,
 }
+#[cfg(unix)]
 impl LiveChild {
     pub(crate) const fn untracked() -> Self {
         Self {
@@ -763,12 +834,19 @@ impl LiveChild {
     }
 }
 
+/// What a runner observed besides the child's own result.
 #[derive(Default)]
-pub(crate) struct ChildEnd {
-    pub(crate) wall: Option<lane_lifecycle::AttemptWall>,
+pub struct ChildEnd {
+    /// The deadline that ended a running child.
+    pub wall: Option<lane_lifecycle::AttemptWall>,
+    /// Whether the child's unit was seen to be empty, whatever the child's result.
+    #[cfg(windows)]
+    pub emptied: bool,
+    #[cfg(unix)]
     live: LiveChild,
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run_child_with_end(
     spec: &ChildSpec,
@@ -927,10 +1005,36 @@ fn run_child_with_end(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    settle_child(
+        spec,
+        (input_writer, out_reader, err_reader),
+        &overflow,
+        exceeded,
+        failure_log,
+        status,
+    )
+}
+
+/// The thread that serves one standard stream of a child, if the stream is a pipe.
+type ChildWorker<T> = Option<std::thread::JoinHandle<std::io::Result<T>>>;
+
+/// Collect the streams of an ended child and turn an exceeded limit into its refusal.
+fn settle_child(
+    spec: &ChildSpec,
+    (input_writer, out_reader, err_reader): (
+        ChildWorker<()>,
+        ChildWorker<Vec<u8>>,
+        ChildWorker<Vec<u8>>,
+    ),
+    overflow: &AtomicBool,
+    exceeded: Option<&str>,
+    failure_log: Option<(&Path, &str)>,
+    status: Option<ExitStatus>,
+) -> Result<ChildResult, LaneError> {
     let deadline = Instant::now() + CHILD_READER_GRACE;
-    let input_result = finish_child_worker(spec, "stdin", input_writer.take(), deadline);
-    let out_result = finish_child_worker(spec, "stdout", out_reader.take(), deadline);
-    let err_result = finish_child_worker(spec, "stderr", err_reader.take(), deadline);
+    let input_result = finish_child_worker(spec, "stdin", input_writer, deadline);
+    let out_result = finish_child_worker(spec, "stdout", out_reader, deadline);
+    let err_result = finish_child_worker(spec, "stderr", err_reader, deadline);
     if let Some(reason) =
         exceeded.or_else(|| overflow.load(Ordering::Acquire).then_some("output limit"))
     {
@@ -961,6 +1065,7 @@ fn run_child_with_end(
     })
 }
 
+#[cfg(unix)]
 fn standalone_codex(bytes: &[u8], path: &Path) -> Result<(), LaneError> {
     if !bytes.starts_with(b"\x7fELF") {
         return Err(LaneError::input(
@@ -1043,7 +1148,12 @@ fn standalone_codex(bytes: &[u8], path: &Path) -> Result<(), LaneError> {
     Ok(())
 }
 
-pub(crate) fn checked_output(spec: &ChildSpec, input: Option<&[u8]>) -> Result<String, LaneError> {
+/// Run a child and return the text of its standard output.
+///
+/// # Errors
+///
+/// Refuses an unsafe program, an exceeded limit, a failing status, or non-UTF-8 output.
+pub fn checked_output(spec: &ChildSpec, input: Option<&[u8]>) -> Result<String, LaneError> {
     let output = run_child(spec, input)?;
     if !output.status.success() {
         return Err(LaneError::operation(
@@ -1060,7 +1170,12 @@ pub(crate) fn checked_output(spec: &ChildSpec, input: Option<&[u8]>) -> Result<S
         .map_err(|_| LaneError::operation(spec.name, "output is not UTF-8"))
 }
 
-pub(crate) fn run_checked(
+/// Run a program without standard input and return the text of its standard output.
+///
+/// # Errors
+///
+/// Refuses what [`checked_output`] refuses.
+pub fn run_checked(
     program: &Path,
     argv: Vec<String>,
     environment: &BTreeMap<String, String>,
@@ -1075,7 +1190,11 @@ pub(crate) fn run_checked(
 }
 
 /// Keep the bounded lane runner while passing the composer's owned capabilities.
-pub(crate) fn run_checked_command(
+///
+/// # Errors
+///
+/// Refuses an empty command and what [`checked_output`] refuses.
+pub fn run_checked_command(
     request: &loop_home::CommandSpec,
     environment: &BTreeMap<String, String>,
     cwd: &Path,
@@ -1098,6 +1217,7 @@ pub(crate) fn run_checked_command(
     checked_output(&spec, None)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_with_receipt(
     program: &Path,
@@ -1143,6 +1263,7 @@ pub(crate) fn inspect_with_receipt(
         .map_err(|_| LaneError::operation("round-evidence", "output is not UTF-8"))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_checked_with_private_launch(
     program: &Path,
@@ -1209,6 +1330,7 @@ pub(crate) fn run_checked_with_private_launch(
     checked_output(&spec, None)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_checked_with_private_rotation(
     program: &Path,
@@ -1240,6 +1362,7 @@ pub(crate) fn run_checked_with_private_rotation(
     checked_output(&spec, None)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn private_launch_preview(
     program: &Path,
@@ -1271,8 +1394,14 @@ pub(crate) fn private_launch_preview(
     Ok(spec.preview())
 }
 
+/// Run a program, name its process to the caller once it has started, and report a
+/// deadline that ended it.
+///
+/// # Errors
+///
+/// Refuses what [`checked_output`] refuses, and returns an error of `on_start`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_checked_with_pid(
+pub fn run_checked_with_pid(
     program: &Path,
     argv: Vec<String>,
     environment: &BTreeMap<String, String>,
@@ -1317,6 +1446,7 @@ pub(crate) fn bounded_diagnostic_lines(bytes: &[u8]) -> String {
     }
 }
 
+#[cfg(unix)]
 fn hash_spec(cwd: &Path) -> ChildSpec {
     ChildSpec {
         program: PathBuf::from("/usr/bin/sha256sum"),
@@ -1332,10 +1462,12 @@ fn hash_spec(cwd: &Path) -> ChildSpec {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn hash_preview(cwd: &Path) -> Value {
     hash_spec(cwd).preview()
 }
 
+#[cfg(unix)]
 fn hash_bytes(bytes: &[u8], spec: &ChildSpec) -> Result<String, LaneError> {
     crate::pinned::owner_executable(&spec.program, nix::unistd::Uid::effective().as_raw())
         .map_err(|error| {
@@ -1374,6 +1506,7 @@ fn hash_bytes(bytes: &[u8], spec: &ChildSpec) -> Result<String, LaneError> {
     Ok(hash.to_owned())
 }
 
+#[cfg(unix)]
 pub(crate) fn sha256_bytes(bytes: &[u8], cwd: &Path) -> Result<String, LaneError> {
     hash_bytes(bytes, &hash_spec(cwd))
 }
@@ -1385,12 +1518,10 @@ pub(crate) fn sha256_bytes(bytes: &[u8], cwd: &Path) -> Result<String, LaneError
 /// Refuses an unsafe source, an oversize file, or a failed hash command.
 pub fn sha256(path: &Path) -> Result<String, LaneError> {
     let bytes = source_bytes(path, "hash input", MAX_CODEX_BYTES, false)?;
-    hash_bytes(
-        &bytes,
-        &hash_spec(path.parent().unwrap_or_else(|| Path::new("/"))),
-    )
+    sha256_bytes(&bytes, path.parent().unwrap_or_else(|| Path::new("/")))
 }
 
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -1407,7 +1538,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
         })
 }
 
-fn attempt_id() -> Result<String, LaneError> {
+pub(crate) fn attempt_id() -> Result<String, LaneError> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| LaneError::operation("build-clock", error.to_string()))?
@@ -1415,6 +1546,7 @@ fn attempt_id() -> Result<String, LaneError> {
     Ok(format!("{}-{nanos}", std::process::id()))
 }
 
+#[cfg(unix)]
 fn publish_attempt(path: &Path, bytes: &[u8], attempt: &str) -> Result<(), LaneError> {
     let temp = path.with_extension(format!("tmp-{attempt}"));
     write_private(&temp, bytes)?;
@@ -1423,10 +1555,16 @@ fn publish_attempt(path: &Path, bytes: &[u8], attempt: &str) -> Result<(), LaneE
     })
 }
 
-pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
+/// Replace a private file as a whole.
+///
+/// # Errors
+///
+/// Reports a failed write or replacement; the earlier file then stays.
+pub fn publish(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
     publish_attempt(path, bytes, &attempt_id()?)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parsed_image_id(text: &str) -> Result<String, LaneError> {
     let bare = text
         .strip_suffix('\n')
@@ -1440,11 +1578,13 @@ pub(crate) fn parsed_image_id(text: &str) -> Result<String, LaneError> {
     Ok(format!("sha256:{bare}"))
 }
 
+#[cfg(unix)]
 pub(crate) fn inspect_image(program: &Path, image: &str, home: &Path) -> Result<String, LaneError> {
     let spec = image_inspect_spec(program, image, home)?;
     parsed_image_id(&checked_output(&spec, None)?)
 }
 
+#[cfg(unix)]
 pub(crate) fn inspect_image_with_environment(
     program: &Path,
     image: &str,
@@ -1456,6 +1596,7 @@ pub(crate) fn inspect_image_with_environment(
     parsed_image_id(&checked_output(&spec, None)?)
 }
 
+#[cfg(unix)]
 pub(crate) fn image_inspect_preview(
     program: &Path,
     image: &str,
@@ -1464,6 +1605,7 @@ pub(crate) fn image_inspect_preview(
     Ok(image_inspect_spec(program, image, home)?.preview())
 }
 
+#[cfg(unix)]
 fn image_inspect_spec(program: &Path, image: &str, home: &Path) -> Result<ChildSpec, LaneError> {
     Ok(child(
         program,
@@ -1481,6 +1623,7 @@ fn image_inspect_spec(program: &Path, image: &str, home: &Path) -> Result<ChildS
     ))
 }
 
+#[cfg(unix)]
 fn validate_input(request: &BuildRequest) -> Result<(), LaneError> {
     let Some((repository, hash)) = request.base_image.rsplit_once("@sha256:") else {
         return Err(LaneError::input(
@@ -1539,7 +1682,9 @@ fn validate_input(request: &BuildRequest) -> Result<(), LaneError> {
     Ok(())
 }
 
-pub(crate) fn child(
+/// Describe one child start with its complete arguments and environment.
+#[must_use]
+pub fn child(
     program: &Path,
     argv: Vec<String>,
     environment: &BTreeMap<String, String>,
@@ -1554,13 +1699,17 @@ pub(crate) fn child(
         cwd: cwd.to_path_buf(),
         timeout_seconds,
         name,
+        #[cfg(unix)]
         inherited_fd: None,
+        #[cfg(unix)]
         private_directory_stdin: None,
         capabilities: None,
+        #[cfg(unix)]
         private_extra_fds: Vec::new(),
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn podman_environment(home: &Path) -> Result<BTreeMap<String, String>, LaneError> {
     let home_text = home
         .to_str()
@@ -1585,6 +1734,7 @@ pub(crate) fn podman_environment(home: &Path) -> Result<BTreeMap<String, String>
     Ok(environment)
 }
 
+#[cfg(unix)]
 fn image_exists(spec: &ChildSpec) -> Result<bool, LaneError> {
     let result = run_child(spec, None)?;
     match result.status.code() {
@@ -1602,6 +1752,7 @@ fn image_exists(spec: &ChildSpec) -> Result<bool, LaneError> {
     }
 }
 
+#[cfg(unix)]
 fn stale_paths(parent: &Path, loop_name: &str) -> Result<Vec<PathBuf>, LaneError> {
     let prefix = format!("superloop-lane-build-{loop_name}");
     let mut stale = Vec::new();
@@ -1619,6 +1770,7 @@ fn stale_paths(parent: &Path, loop_name: &str) -> Result<Vec<PathBuf>, LaneError
     Ok(stale)
 }
 
+#[cfg(unix)]
 fn stale_publications(settings_path: &Path) -> Result<Vec<PathBuf>, LaneError> {
     let parent = settings_path
         .parent()
@@ -1641,6 +1793,7 @@ fn stale_publications(settings_path: &Path) -> Result<Vec<PathBuf>, LaneError> {
     Ok(stale)
 }
 
+#[cfg(unix)]
 fn retire_stale(stale: &[PathBuf], attempt: &str) -> Result<Vec<PathBuf>, LaneError> {
     let mut retired = Vec::new();
     for (index, source) in stale.iter().enumerate() {
@@ -1656,6 +1809,7 @@ fn retire_stale(stale: &[PathBuf], attempt: &str) -> Result<Vec<PathBuf>, LaneEr
     Ok(retired)
 }
 
+#[cfg(any(unix, test))]
 fn codex_image_program(template: &str) -> Result<String, LaneError> {
     let placements = template
         .lines()
@@ -1714,6 +1868,7 @@ pub fn image_program_from_report(report: &Value) -> Result<String, LaneError> {
 /// # Errors
 ///
 /// Refuses missing inputs or a widened grant before mutation, and leaves settings unchanged on build failure.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn run(home: &Path, request: &BuildRequest) -> Result<Value, LaneError> {
     run_inner(home, request, None)
@@ -1724,6 +1879,7 @@ pub fn run(home: &Path, request: &BuildRequest) -> Result<Value, LaneError> {
 /// # Errors
 ///
 /// Refuses changed inputs or a rebuilt ID that differs from the recorded image.
+#[cfg(unix)]
 pub(crate) fn run_repair(
     home: &Path,
     request: &BuildRequest,
@@ -1733,6 +1889,7 @@ pub(crate) fn run_repair(
     run_inner(home, request, Some((pinned_report, pinned_generation)))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run_inner(
     home: &Path,
@@ -2398,7 +2555,7 @@ fn run_inner(
 
 // Only explicitly registered in-crate recovery fixtures may keep a stand-in mail half.
 // The production binary and integration-test library do not compile this module.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod mail_standin {
     const SENTINEL: &str = "SUPERLOOP_MAIL_STANDIN_V1_ONLY_UNIT_TESTS";
     use std::cell::RefCell;
@@ -2452,7 +2609,9 @@ pub(crate) mod mail_standin {
 }
 
 #[cfg(test)]
-mod tests {
+mod shared_tests {
+    use super::{codex_image_program, parsed_image_id};
+
     /// ´test:unit:backend-exec-probe-refuses-the-selected-missing-report´
     #[test]
     fn backend_exec_probe_refuses_the_selected_missing_report() {
@@ -2472,11 +2631,46 @@ mod tests {
         );
     }
 
+    /// ´test:unit:codex-image-program-follows-the-measured-copy-destination´
+    #[test]
+    fn codex_image_program_follows_the_measured_copy_destination() {
+        assert_eq!(
+            codex_image_program("FROM base\nCOPY codex /usr/libexec/superloop/codex\n")
+                .expect("one absolute destination"),
+            "/usr/libexec/superloop/codex"
+        );
+        for source in [
+            "COPY codex codex\n",
+            "COPY codex /usr/../tmp/codex\n",
+            "COPY codex /one\nCOPY codex /two\n",
+        ] {
+            assert_eq!(
+                codex_image_program(source)
+                    .expect_err("invalid destination")
+                    .kind,
+                "build-input"
+            );
+        }
+    }
+
+    /// ´test:unit:build-inspect-accepts-documented-bare-id´
+    #[test]
+    fn build_inspect_accepts_documented_bare_id() {
+        assert_eq!(
+            parsed_image_id(&format!("{}\n", "b".repeat(64))).expect("bare ID"),
+            format!("sha256:{}", "b".repeat(64))
+        );
+        assert!(parsed_image_id(&format!("sha256:{}\n", "b".repeat(64))).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
     use super::{
         BuildRequest, CODEX_EXEC_OPTIONS, ChildSpec, check_exec_probe, checked_output, child,
-        codex_image_program, executable_snapshot, hash_bytes, hash_spec, parsed_image_id, run,
-        run_checked_with_private_launch, run_child, run_child_with_log, run_child_with_start,
-        run_repair, sha256, source_bytes, standalone_codex,
+        executable_snapshot, hash_bytes, hash_spec, run, run_checked_with_private_launch,
+        run_child, run_child_with_log, run_child_with_start, run_repair, sha256, source_bytes,
+        standalone_codex,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2725,28 +2919,6 @@ done
         }
     }
 
-    /// ´test:unit:codex-image-program-follows-the-measured-copy-destination´
-    #[test]
-    fn codex_image_program_follows_the_measured_copy_destination() {
-        assert_eq!(
-            codex_image_program("FROM base\nCOPY codex /usr/libexec/superloop/codex\n")
-                .expect("one absolute destination"),
-            "/usr/libexec/superloop/codex"
-        );
-        for source in [
-            "COPY codex codex\n",
-            "COPY codex /usr/../tmp/codex\n",
-            "COPY codex /one\nCOPY codex /two\n",
-        ] {
-            assert_eq!(
-                codex_image_program(source)
-                    .expect_err("invalid destination")
-                    .kind,
-                "build-input"
-            );
-        }
-    }
-
     /// ´test:unit:private-launch-child-inherits-external-anchors-across-exec´
     #[test]
     fn private_launch_child_inherits_external_anchors_across_exec() {
@@ -2834,16 +3006,6 @@ done
             dry_run: true,
         };
         (temp, request)
-    }
-
-    /// ´test:unit:build-inspect-accepts-documented-bare-id´
-    #[test]
-    fn build_inspect_accepts_documented_bare_id() {
-        assert_eq!(
-            parsed_image_id(&format!("{}\n", "b".repeat(64))).expect("bare ID"),
-            format!("sha256:{}", "b".repeat(64))
-        );
-        assert!(parsed_image_id(&format!("sha256:{}\n", "b".repeat(64))).is_err());
     }
 
     /// ´test:unit:build-dry-run-exposes-branch-inputs-environment-and-exact-argv´

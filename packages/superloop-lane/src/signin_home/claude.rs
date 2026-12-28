@@ -1,9 +1,16 @@
 //! Prepare the owner's registered Claude home without opening its credential.
 
+#[cfg(windows)]
+#[path = "claude_windows.rs"]
+mod windows;
+
 use super::{Result, claude_fs::Directory};
 use crate::routes::{self, Row};
+#[cfg(unix)]
 use nix::fcntl::{RenameFlags, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, mkdirat};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -11,6 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use windows::launch_settings;
+#[cfg(windows)]
+pub(super) use windows::run;
 
 pub(super) struct Options {
     pub owner: PathBuf,
@@ -21,9 +32,13 @@ pub(super) struct Options {
     pub digest: Option<String>,
     pub reconcile: bool,
     pub nodes: Option<Vec<String>>,
+    #[cfg(unix)]
     pub move_from: Option<PathBuf>,
+    #[cfg(unix)]
     pub pool_inventory: Option<PathBuf>,
+    #[cfg(unix)]
     pub pool_rollback_bound: Option<PathBuf>,
+    #[cfg(unix)]
     pub reopen: bool,
 }
 
@@ -88,10 +103,13 @@ fn options(args: &[String], check: bool) -> Result<Options> {
     }) {
         return Err("registry-node: expected distinct node names".into());
     }
+    #[cfg(unix)]
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or("claude-home-arguments: absolute HOME required")?;
+    #[cfg(windows)]
+    let owner = super::owner_home()?;
     let move_from = values.remove("--move-from").map(PathBuf::from);
     let pool_inventory = values.remove("--pool-inventory").map(PathBuf::from);
     let pool_rollback_bound = values.remove("--pool-rollback-bound").map(PathBuf::from);
@@ -115,6 +133,20 @@ fn options(args: &[String], check: bool) -> Result<Options> {
     if move_from.is_some() && (nodes.is_some() || flags.contains("--reconcile")) {
         return Err("claude-home-arguments: move excludes reconcile and nodes".into());
     }
+    // The refusals precede every input, so no input has to exist for them.
+    #[cfg(windows)]
+    if move_from.is_some() {
+        return Err(windows::move_refusal());
+    }
+    #[cfg(windows)]
+    for (form, operand) in [
+        ("--pool-inventory", &pool_inventory),
+        ("--pool-rollback-bound", &pool_rollback_bound),
+    ] {
+        if operand.is_some() {
+            return Err(windows::pool_refusal(form));
+        }
+    }
     let charter = super::charter(&owner, None)?;
     super::validate_claude_charter(&charter).map_err(|_| format!(
         "claude-charter-source: instance publication unavailable at {}; install the instance publication",
@@ -129,9 +161,13 @@ fn options(args: &[String], check: bool) -> Result<Options> {
         digest,
         reconcile: flags.contains("--reconcile"),
         nodes,
+        #[cfg(unix)]
         move_from,
+        #[cfg(unix)]
         pool_inventory,
+        #[cfg(unix)]
         pool_rollback_bound,
+        #[cfg(unix)]
         reopen: flags.contains("--reopen"),
     })
 }
@@ -152,7 +188,7 @@ fn selected(options: &Options) -> Result<(Vec<Row>, Vec<Row>)> {
     )
     .map_err(|_| "registry-read: inspection failed")?;
     let active = routes::registry(&source, &options.name)?;
-    let retired = routes::registry_rows(&source, &options.name, true)?
+    let retired = routes::registry_history(&source, &options.name)?
         .into_iter()
         .filter(|row| row["status"] == "retired")
         .collect();
@@ -173,13 +209,13 @@ pub(super) fn rewrite_block(block: &[String], desired: &str) -> Result<String> {
         .collect::<Vec<_>>();
     let mut options = BTreeMap::new();
     for line in desired_lines.iter().skip(1) {
-        let words = super::reconcile::words(line)?;
+        let words = super::ssh_text::words(line)?;
         options.insert(words[0].to_ascii_lowercase(), *line);
     }
     let mut result = block[0].clone();
     let mut seen = BTreeSet::new();
     for line in &block[1..] {
-        let words = super::reconcile::words(line)?;
+        let words = super::ssh_text::words(line)?;
         let key = words
             .first()
             .map(|word| word.to_ascii_lowercase())
@@ -215,12 +251,12 @@ fn ssh(before: Option<&[u8]>, rendered: &str, active: &[Row], retired: &[Row]) -
         return Ok(rendered.to_owned());
     };
     let before = std::str::from_utf8(before).map_err(|_| "claude-home-ssh: not UTF-8")?;
-    let blocks = super::reconcile::blocks(before)?;
-    let desired = super::reconcile::blocks(rendered)?;
+    let blocks = super::ssh_text::blocks(before)?;
+    let desired = super::ssh_text::blocks(rendered)?;
     let mut result = blocks[0].concat();
     let mut seen = BTreeSet::new();
     for block in blocks.iter().skip(1) {
-        let names = super::reconcile::words(&block[0])?;
+        let names = super::ssh_text::words(&block[0])?;
         let selected = active.iter().chain(retired).find(|row| {
             names
                 .iter()
@@ -255,14 +291,8 @@ fn ssh(before: Option<&[u8]>, rendered: &str, active: &[Row], retired: &[Row]) -
     Ok(result)
 }
 
-fn findings(
-    home: Option<&Directory>,
-    settings: Option<&[u8]>,
-    expected: &str,
-    rows: &[Row],
-    charter: &Path,
-    home_path: &Path,
-) -> Result<Value> {
+/// Compare the owner's settings with the rendered ones.
+fn settings_findings(settings: Option<&[u8]>, expected: &str, rows: &[Row]) -> Result<Vec<Value>> {
     let mut findings = Vec::new();
     let current = settings
         .map(serde_json::from_slice::<Value>)
@@ -320,6 +350,19 @@ fn findings(
             }
         }
     }
+    Ok(findings)
+}
+
+#[cfg(unix)]
+fn findings(
+    home: Option<&Directory>,
+    settings: Option<&[u8]>,
+    expected: &str,
+    rows: &[Row],
+    charter: &Path,
+    home_path: &Path,
+) -> Result<Value> {
+    let mut findings = settings_findings(settings, expected, rows)?;
     let metadata = |name| {
         home.map(|home| home.metadata(name))
             .transpose()
@@ -345,6 +388,7 @@ fn findings(
     )
 }
 
+#[cfg(unix)]
 fn create(
     options: &Options,
     files: &BTreeMap<&str, Vec<u8>>,
@@ -401,6 +445,26 @@ fn existing_parent(options: &Options) -> Result<Option<Directory>> {
     }
 }
 
+/// The access of a managed file as a preview names it: its mode.
+#[cfg(unix)]
+fn file_access() -> (&'static str, Value) {
+    ("mode", json!(0o600))
+}
+
+/// The access of a managed file as a preview names it: a rule that lists the owner alone.
+#[cfg(windows)]
+fn file_access() -> (&'static str, Value) {
+    ("access", json!("owner-only"))
+}
+
+/// Name each file that changes by the digests of its old and new content.
+fn change_digests(
+    files: &BTreeMap<&str, Vec<u8>>,
+    before: &BTreeMap<&str, Option<Vec<u8>>>,
+) -> Vec<Value> {
+    files.iter().filter(|(name, bytes)| before[*name].as_ref() != Some(*bytes)).map(|(name, bytes)| json!({"path":name,"before":before[name].as_ref().map(|bytes| digest(bytes)),"after":digest(bytes)})).collect()
+}
+
 fn file_previews(
     home: &Path,
     files: &BTreeMap<&str, Vec<u8>>,
@@ -416,8 +480,9 @@ fn file_previews(
                 .transpose()
                 .map_err(|error| error.to_string())?;
             let after = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            let (key, access) = file_access();
             Ok(json!({
-                "path":home.join(name), "mode":0o600,
+                "path":home.join(name), key:access,
                 "before":old, "after":after,
                 "action":if old.is_none() { "write" } else { "replace" }
             }))
@@ -657,11 +722,17 @@ fn rule_changes(before: Option<&[u8]>, after: Option<&[u8]>) -> Result<Value> {
     Ok(json!({"added":added,"removed":removed,"lists":lists}))
 }
 
+/// Read the launch settings of a home that its owner alone can reach.
+#[cfg(unix)]
+fn launch_settings(owner: &Path, home: &Path) -> Result<Option<Vec<u8>>> {
+    let directory = Directory::open(owner, home, false)?;
+    directory.check_home()?;
+    directory.read("settings.json")
+}
+
 pub fn require_exclusions(home: &Path, name: &str) -> Result<()> {
     let owner = crate::caller_home().map_err(|error| error.to_string())?;
-    let directory = Directory::open(&owner, home, false)?;
-    directory.check_home()?;
-    let source = directory.read("settings.json")?;
+    let source = launch_settings(&owner, home)?;
     let expected = routes::render(&[], &owner, name);
     let rendered = expected
         .get("claude.owner-settings.json")
@@ -772,6 +843,7 @@ pub(super) fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result
     Ok((bytes != before).then_some(bytes))
 }
 
+#[cfg(unix)]
 fn apply_plan(
     options: &Options,
     home: Option<&Directory>,
@@ -809,6 +881,7 @@ fn apply_plan(
     Ok(())
 }
 
+#[cfg(unix)]
 fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()> {
     if home
         .map(|home| home.charter_copy_safe(charter))
@@ -825,6 +898,7 @@ fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()
     }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     let options = options(args, check)?;
@@ -899,7 +973,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         files.insert("settings.json", after);
         before.insert("settings.json", settings.clone());
     }
-    let changes = files.iter().filter(|(name, bytes)| before[*name].as_ref() != Some(*bytes)).map(|(name, bytes)| json!({"path":name,"before":before[name].as_ref().map(|bytes| digest(bytes)),"after":digest(bytes)})).collect::<Vec<_>>();
+    let changes = change_digests(&files, &before);
     let charter_link_change = !home
         .as_ref()
         .map(|home| home.charter_link_matches(&options.charter))

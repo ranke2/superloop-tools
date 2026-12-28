@@ -1,10 +1,12 @@
 #![doc = include_str!("README.md")]
 
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,12 +14,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::monitor_lock;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(all(test, windows))]
+use windows::read_driver_pid;
+#[cfg(windows)]
+use windows::{boot_seconds, producer_liveness, recorded_age};
 
 /// Default freshness threshold, matching the shell reference.
 pub const DEFAULT_STALL_SECONDS: u64 = 300;
 
 const IO_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
 const MONITOR_FILE_PREFIX: &str = ".monitor-";
+#[cfg(unix)]
 const BOOT_CLOCK_FILE: &str = "/proc/uptime";
 
 /// Fixed usage diagnostic required by the command brief.
@@ -110,6 +120,13 @@ pub enum WatchError {
     EventRead,
     /// Agent-text evidence or the terminal report could not be published.
     Publication,
+    /// A live driver is silent and this host has no reading that tells a waiting
+    /// producer from a stalled one.
+    #[cfg(windows)]
+    Unmeasured,
+    /// A driver lock exists that could not be read as one, so its driver may live.
+    #[cfg(windows)]
+    UnreadLock,
 }
 
 impl WatchError {
@@ -131,6 +148,14 @@ impl WatchError {
                 b"superloop-lane: event_read_failure: event source could not be read\n"
             }
             Self::Publication => PUBLICATION_DIAGNOSTIC,
+            #[cfg(windows)]
+            Self::Unmeasured => {
+                b"superloop-lane: liveness_unmeasured: the silent producer could not be measured\n"
+            }
+            #[cfg(windows)]
+            Self::UnreadLock => {
+                b"superloop-lane: driver_lock_unread: a driver lock could not be read\n"
+            }
         }
     }
 }
@@ -214,12 +239,12 @@ pub fn observe(config: &Config, now: SystemTime) -> Result<Observation, WatchErr
     let events = fs::read(event_path).map_err(|_error| WatchError::EventRead)?;
     let elapsed = age_seconds(now, modified);
     let age = if elapsed >= i128::from(config.stall_seconds) {
-        monitor_age(&config.run_dir, &LinuxProc).unwrap_or(elapsed)
+        recorded_age(&config.run_dir).unwrap_or(elapsed)
     } else {
         elapsed
     };
     let liveness = if age >= i128::from(config.stall_seconds) {
-        producer_liveness(&config.run_dir)
+        producer_liveness(&config.run_dir)?
     } else {
         LivenessEvidence::default()
     };
@@ -428,7 +453,7 @@ fn observe_events_with_liveness(
             evidence.extend_from_slice(b"none");
         }
         evidence.extend_from_slice(b" established=");
-        evidence.extend_from_slice(liveness.established.to_string().as_bytes());
+        evidence.extend_from_slice(established_text(liveness).as_bytes());
         evidence.extend_from_slice(b" io_delta=");
         evidence.extend_from_slice(liveness.io_delta.to_string().as_bytes());
     }
@@ -447,6 +472,26 @@ fn observe_events_with_liveness(
     }
 }
 
+/// The connection count of the evidence line.
+#[cfg(unix)]
+fn established_text(liveness: &LivenessEvidence) -> String {
+    liveness.established.to_string()
+}
+
+/// The connection count of the evidence line.
+///
+/// No operation here counts the connections of a recorded process. A producer that
+/// was found by its moved bytes therefore reads `unmeasured`; without a live driver
+/// there is no producer to count for, and the count is zero as on Unix.
+#[cfg(windows)]
+fn established_text(liveness: &LivenessEvidence) -> String {
+    if liveness.established == 0 && liveness.producer_pid.is_some() {
+        "unmeasured".to_owned()
+    } else {
+        liveness.established.to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LivenessEvidence {
     driver_pid: Option<u32>,
@@ -461,6 +506,7 @@ impl LivenessEvidence {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessStat {
     pid: u32,
@@ -468,6 +514,7 @@ struct ProcessStat {
     parent: u32,
 }
 
+#[cfg(unix)]
 trait ProcReader {
     fn stat_records(&self) -> Option<Vec<Vec<u8>>>;
     fn fd_targets(&self, pid: u32) -> Vec<OsString>;
@@ -476,8 +523,10 @@ trait ProcReader {
     fn wait(&self, duration: Duration);
 }
 
+#[cfg(unix)]
 struct LinuxProc;
 
+#[cfg(unix)]
 impl ProcReader for LinuxProc {
     fn stat_records(&self) -> Option<Vec<Vec<u8>>> {
         Some(
@@ -517,19 +566,23 @@ impl ProcReader for LinuxProc {
     }
 }
 
-fn producer_liveness(run_dir: &std::path::Path) -> LivenessEvidence {
+/// Measure the driver's descendants through procfs, which always gives an answer.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the Windows sibling can lack a reading
+fn producer_liveness(run_dir: &std::path::Path) -> Result<LivenessEvidence, WatchError> {
     let Some((_, pid, _, live, _)) = monitor_lock::select_driver_lock(run_dir) else {
-        return LivenessEvidence::default();
+        return Ok(LivenessEvidence::default());
     };
     if !live {
-        return LivenessEvidence {
+        return Ok(LivenessEvidence {
             driver_pid: Some(pid),
             ..LivenessEvidence::default()
-        };
+        });
     }
-    producer_liveness_with(pid, &LinuxProc)
+    Ok(producer_liveness_with(pid, &LinuxProc))
 }
 
+#[cfg(unix)]
 fn producer_liveness_with(reader_driver_pid: u32, reader: &impl ProcReader) -> LivenessEvidence {
     let mut evidence = LivenessEvidence {
         driver_pid: Some(reader_driver_pid),
@@ -603,7 +656,7 @@ fn producer_liveness_with(reader_driver_pid: u32, reader: &impl ProcReader) -> L
 /// back to the modification-time age and to no liveness evidence — the
 /// suspend-blind reading of a monitor capture exists to avoid. The first line
 /// is the driver in every lock shape a driver has ever written.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_driver_pid(run_dir: &std::path::Path) -> Option<u32> {
     monitor_lock::select_driver_lock(run_dir).map(|(_, pid, _, _, _)| pid)
 }
@@ -615,12 +668,19 @@ struct MonitorSample {
     boot: u64,
 }
 
+/// The awake age by the locks and the processes that procfs shows.
+#[cfg(unix)]
+fn recorded_age(run_dir: &std::path::Path) -> Option<i128> {
+    monitor_age(run_dir, &LinuxProc)
+}
+
 /// The awake age of the event source, when the step's own monitor can supply one.
 ///
 /// A record left by a dead driver says nothing about now, and one written
 /// before a reboot belongs to a host that no longer exists, so both fall back
 /// to real elapsed time and the watcher observes exactly as it did without any
 /// record at all.
+#[cfg(unix)]
 fn monitor_age(run_dir: &std::path::Path, reader: &impl ProcReader) -> Option<i128> {
     let records = reader.stat_records()?;
     let (_, driver_pid, _, live, _) = monitor_lock::select_observed_lock(run_dir, |holder| {
@@ -640,6 +700,11 @@ fn monitor_age(run_dir: &std::path::Path, reader: &impl ProcReader) -> Option<i1
     if !live {
         return None;
     }
+    published_age(run_dir, driver_pid)
+}
+
+/// The awake age from the latest record that the monitor of this driver published.
+fn published_age(run_dir: &std::path::Path, driver_pid: u32) -> Option<i128> {
     let prefix = format!("{MONITOR_FILE_PREFIX}{driver_pid}-");
     let sample = fs::read_dir(run_dir)
         .ok()?
@@ -698,10 +763,13 @@ fn parse_seconds(field: &[u8]) -> Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
+/// Whole seconds since boot including host sleep, from procfs.
+#[cfg(unix)]
 fn boot_seconds() -> Option<u64> {
     parse_boot_seconds(&fs::read_to_string(BOOT_CLOCK_FILE).ok()?)
 }
 
+#[cfg(unix)]
 fn parse_boot_seconds(uptime: &str) -> Option<u64> {
     let field = uptime.split_ascii_whitespace().next()?;
     let whole = field
@@ -713,12 +781,14 @@ fn parse_boot_seconds(uptime: &str) -> Option<u64> {
     whole.parse().ok()
 }
 
+#[cfg(unix)]
 fn live_process(pid: u32, stats: &[ProcessStat]) -> bool {
     stats
         .iter()
         .any(|stat| stat.pid == pid && stat.state != b'Z' && stat.state != b'X')
 }
 
+#[cfg(unix)]
 fn parse_process_stat(record: &[u8]) -> Option<ProcessStat> {
     let pid_end = record.iter().position(|byte| *byte == b' ')?;
     let pid = std::str::from_utf8(record.get(..pid_end)?)
@@ -741,6 +811,7 @@ fn parse_process_stat(record: &[u8]) -> Option<ProcessStat> {
     })
 }
 
+#[cfg(unix)]
 fn descendant_pids(driver_pid: u32, stats: &[ProcessStat]) -> BTreeSet<u32> {
     let mut descendants = BTreeSet::new();
     loop {
@@ -758,12 +829,14 @@ fn descendant_pids(driver_pid: u32, stats: &[ProcessStat]) -> BTreeSet<u32> {
     }
 }
 
+#[cfg(unix)]
 fn socket_inode(target: &OsStr) -> Option<u64> {
     let bytes = target.as_bytes();
     let digits = bytes.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
+#[cfg(unix)]
 fn established_tcp_inodes(tables: &[Vec<u8>]) -> BTreeSet<u64> {
     tables
         .iter()
@@ -782,6 +855,7 @@ fn established_tcp_inodes(tables: &[Vec<u8>]) -> BTreeSet<u64> {
         .collect()
 }
 
+#[cfg(unix)]
 fn parse_io_total(record: &[u8]) -> Option<u64> {
     let mut rchar = None;
     let mut wchar = None;
@@ -863,7 +937,9 @@ fn write_report<W: Write>(
 }
 
 mod entry;
-pub use entry::{codex_pool_state, pool_state};
+pub use entry::codex_pool_state;
+#[cfg(unix)]
+pub use entry::pool_state;
 
 pub(super) use entry::main as command;
 

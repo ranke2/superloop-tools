@@ -1,30 +1,64 @@
 //! Account a launch to a transient user service and measure its cgroup after exit.
+//! On Windows a named kill unit takes the place of the service and its cgroup.
 
 use super::{lock_mailbox, publish_reservation, read_reservation, reservation_path};
 use crate::error::LaneError;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, SFlag, fstat};
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::cell::RefCell;
+#[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::{CStr, OsString};
+#[cfg(unix)]
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, IntoRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::{Component, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[path = "reaping_windows.rs"]
+mod host;
+#[cfg(all(test, windows))]
+pub(super) use host::tests;
+#[cfg(windows)]
+use host::{HostEffects, scope_fields};
+#[cfg(windows)]
+pub(super) use host::{OBJECT_PREFIX, PAYLOAD_PROOF, plain_unit};
+#[cfg(windows)]
+pub use host::{current_scope, reap_interrupted_scope, run_in_scope};
+#[cfg(windows)]
+pub(super) use host::{own_units_report, run_unit_absent};
+
 const SCOPE_PREFIX: &str = "superloop-lane-run-";
+#[cfg(unix)]
 const START_LINE_PREFIX: &str = "superloop-run-start:";
+#[cfg(unix)]
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 static INTERRUPTED_ONLY: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 thread_local! {
     static CHILD_CGROUP: RefCell<Option<Arc<OwnedFd>>> = const { RefCell::new(None) };
 }
@@ -41,6 +75,7 @@ fn service_unit(loop_name: &str) -> Result<String, LaneError> {
 /// # Errors
 ///
 /// Refuses an unavailable or malformed service-state response.
+#[cfg(unix)]
 pub fn systemctl_show(unit: &str) -> Result<(String, String), LaneError> {
     crate::pinned::owner_executable(Path::new("/usr/bin/systemctl"), Uid::effective().as_raw())?;
     let output = Command::new("/usr/bin/systemctl")
@@ -77,6 +112,7 @@ pub fn systemctl_show(unit: &str) -> Result<(String, String), LaneError> {
     ))
 }
 
+#[cfg(unix)]
 pub(super) fn require_proxy_invocation_with(
     loop_name: &str,
     mut show: impl FnMut(&str) -> Result<(String, String), LaneError>,
@@ -119,6 +155,7 @@ fn observing_scope(owner_home: &Path, args: &[String]) -> Result<bool, LaneError
 /// # Errors
 ///
 /// Refuses a dead enforcing proxy before the runs root is changed.
+#[cfg(unix)]
 pub fn scope_preflight_with(
     owner_home: &Path,
     args: &[String],
@@ -146,6 +183,7 @@ pub fn scope_preflight_with(
     Ok(recovering)
 }
 
+#[cfg(unix)]
 fn cgroup_path() -> Result<String, LaneError> {
     let proc_root = open_root(Path::new("/proc"))?;
     let pid = PathBuf::from(std::process::id().to_string());
@@ -173,6 +211,7 @@ fn cgroup_path() -> Result<String, LaneError> {
 /// # Errors
 ///
 /// Refuses an unscoped process or an inactive proxy service.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn current_scope(loop_name: &str) -> Result<Value, LaneError> {
     let unit = std::env::var("SUPERLOOP_RUN_SCOPE_UNIT")
@@ -231,6 +270,7 @@ pub fn current_scope(loop_name: &str) -> Result<Value, LaneError> {
     )
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn prepare_work_cgroup(
     root: &OwnedFd,
@@ -277,6 +317,7 @@ fn prepare_work_cgroup(
     Ok(work)
 }
 
+#[cfg(unix)]
 fn work_owner_matches(stat: &libc::stat, owner_uid: u32) -> bool {
     SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR
         && stat.st_uid == owner_uid
@@ -287,6 +328,7 @@ fn work_owner_matches(stat: &libc::stat, owner_uid: u32) -> bool {
 /// # Errors
 ///
 /// Refuses an inaccessible process controller.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn attach_command(command: &mut Command) -> Result<(), LaneError> {
     let directory = CHILD_CGROUP.with(|slot| slot.borrow().clone());
@@ -322,6 +364,7 @@ pub fn attach_command(command: &mut Command) -> Result<(), LaneError> {
 /// # Errors
 ///
 /// Refuses an invalid loop name, unavailable service manager, or failed service start.
+#[cfg(unix)]
 pub fn run_in_scope(args: &[String]) -> Result<i32, LaneError> {
     let loop_name = args
         .get(1)
@@ -369,6 +412,7 @@ pub fn run_in_scope(args: &[String]) -> Result<i32, LaneError> {
     scope_status(status, started?)
 }
 
+#[cfg(unix)]
 fn scope_arguments(
     unit: &str,
     proxy: Option<(&str, &str)>,
@@ -430,6 +474,7 @@ fn scope_arguments(
 /// # Errors
 ///
 /// Refuses a broken output stream before the inner command starts.
+#[cfg(unix)]
 pub fn announce_scope_start() -> Result<(), LaneError> {
     if let (Some(unit), Some(marker)) = (
         std::env::var_os("SUPERLOOP_RUN_SCOPE_UNIT"),
@@ -444,6 +489,7 @@ pub fn announce_scope_start() -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn relay_scope_output(
     source: &mut impl io::Read,
     unit: &str,
@@ -474,6 +520,7 @@ fn relay_scope_output(
     Ok(started)
 }
 
+#[cfg(unix)]
 fn scope_status(status: std::process::ExitStatus, started: bool) -> Result<i32, LaneError> {
     if !started {
         return Err(LaneError::operation(
@@ -484,6 +531,7 @@ fn scope_status(status: std::process::ExitStatus, started: bool) -> Result<i32, 
     Ok(status.code().unwrap_or(1))
 }
 
+#[cfg(unix)]
 fn relative_cgroup(path: &str) -> Result<&Path, LaneError> {
     let relative = Path::new(path)
         .strip_prefix("/")
@@ -501,6 +549,7 @@ fn relative_cgroup(path: &str) -> Result<&Path, LaneError> {
     Ok(relative)
 }
 
+#[cfg(unix)]
 fn open_root(path: &Path) -> Result<OwnedFd, LaneError> {
     let held = open(
         path,
@@ -516,6 +565,7 @@ fn open_root(path: &Path) -> Result<OwnedFd, LaneError> {
     Ok(held)
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn require_cgroup2(root: &OwnedFd) -> Result<(), LaneError> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -534,6 +584,7 @@ fn require_cgroup2(root: &OwnedFd) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn directory_identity(directory: &OwnedFd) -> Result<(u64, u64), LaneError> {
     let stat =
         fstat(directory).map_err(|error| LaneError::operation("run-cgroup", error.to_string()))?;
@@ -543,6 +594,7 @@ fn directory_identity(directory: &OwnedFd) -> Result<(u64, u64), LaneError> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
+#[cfg(unix)]
 fn open_cgroup(root: &OwnedFd, relative: &Path) -> Result<Option<OwnedFd>, LaneError> {
     let mut held = nix::unistd::dup(root)
         .map_err(|error| LaneError::operation("run-cgroup", error.to_string()))?;
@@ -576,6 +628,7 @@ fn open_cgroup(root: &OwnedFd, relative: &Path) -> Result<Option<OwnedFd>, LaneE
     Ok(Some(held))
 }
 
+#[cfg(unix)]
 fn read_control(directory: &OwnedFd, name: &str) -> Result<String, LaneError> {
     let descriptor = openat2(
         directory,
@@ -600,6 +653,7 @@ fn read_control(directory: &OwnedFd, name: &str) -> Result<String, LaneError> {
     Ok(text)
 }
 
+#[cfg(unix)]
 fn check_regular(descriptor: &OwnedFd, name: &str) -> Result<(), LaneError> {
     let stat =
         fstat(descriptor).map_err(|error| LaneError::operation("run-cgroup", error.to_string()))?;
@@ -612,6 +666,7 @@ fn check_regular(descriptor: &OwnedFd, name: &str) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn child_names(directory: &OwnedFd) -> Result<Vec<OsString>, LaneError> {
     let fresh = openat2(
@@ -664,6 +719,7 @@ fn child_names(directory: &OwnedFd) -> Result<Vec<OsString>, LaneError> {
     Ok(names)
 }
 
+#[cfg(unix)]
 fn collect_pids(
     directory: &OwnedFd,
     depth: usize,
@@ -706,6 +762,7 @@ fn collect_pids(
     Ok(())
 }
 
+#[cfg(unix)]
 fn process_command(pid: u32) -> String {
     let Ok(root) = open_root(Path::new("/proc")) else {
         return "unreadable".to_owned();
@@ -721,6 +778,7 @@ fn process_command(pid: u32) -> String {
         )
 }
 
+#[cfg(unix)]
 fn measure_directory(directory: &OwnedFd) -> Result<Value, LaneError> {
     let events = read_control(directory, "cgroup.events")?;
     let populated = events
@@ -738,6 +796,7 @@ fn measure_directory(directory: &OwnedFd) -> Result<Value, LaneError> {
     Ok(json!({"state":"present","populated":populated == "1","pids":pids}))
 }
 
+#[cfg(unix)]
 fn measure_at(root: &OwnedFd, scope: &ScopeFields<'_>) -> Result<Value, LaneError> {
     let relative = relative_cgroup(scope.cgroup)?;
     let Some(directory) = open_cgroup(root, relative)? else {
@@ -751,6 +810,7 @@ fn measure_at(root: &OwnedFd, scope: &ScopeFields<'_>) -> Result<Value, LaneErro
 ///
 /// # Errors
 /// Refuses an absent identity, changed scope, unreadable controller or populated subtree.
+#[cfg(unix)]
 pub(super) fn retirement_scope(record: &Value) -> Result<Value, LaneError> {
     let scope = scope_fields(record)?;
     #[cfg(test)]
@@ -775,18 +835,18 @@ pub(super) fn retirement_scope(record: &Value) -> Result<Value, LaneError> {
     Ok(measured)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static RETIREMENT_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct RetirementScopeFixture {
     _root: tempfile::TempDir,
     pub path: PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl RetirementScopeFixture {
     pub fn new(record: &mut Value) -> Self {
         use std::os::unix::fs::MetadataExt as _;
@@ -806,13 +866,14 @@ impl RetirementScopeFixture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for RetirementScopeFixture {
     fn drop(&mut self) {
         RETIREMENT_ROOT.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
+#[cfg(unix)]
 fn verify_scope_identity(directory: &OwnedFd, scope: &ScopeFields<'_>) -> Result<(), LaneError> {
     if directory_identity(directory)? != (scope.device, scope.inode) {
         return Err(LaneError::input(
@@ -823,6 +884,7 @@ fn verify_scope_identity(directory: &OwnedFd, scope: &ScopeFields<'_>) -> Result
     Ok(())
 }
 
+#[cfg(unix)]
 fn kill_directory(directory: &OwnedFd) -> Result<(), LaneError> {
     let descriptor = openat2(
         directory,
@@ -838,6 +900,7 @@ fn kill_directory(directory: &OwnedFd) -> Result<(), LaneError> {
         .map_err(|error| LaneError::operation("run-reaping", error.to_string()))
 }
 
+#[cfg(unix)]
 fn reap_directory_with(
     directory: &OwnedFd,
     cgroup: &str,
@@ -883,6 +946,7 @@ fn reap_directory_with(
     }
 }
 
+#[cfg(unix)]
 fn reap_named(scope: &ScopeFields<'_>, allow_collected: bool) -> Result<Value, LaneError> {
     let root = open_root(Path::new(CGROUP_ROOT))?;
     require_cgroup2(&root)?;
@@ -895,6 +959,7 @@ fn reap_named(scope: &ScopeFields<'_>, allow_collected: bool) -> Result<Value, L
     )
 }
 
+#[cfg(unix)]
 fn reap_named_at(
     root: &OwnedFd,
     scope: &ScopeFields<'_>,
@@ -920,6 +985,7 @@ fn reap_named_at(
 /// # Errors
 ///
 /// Refuses a missing work cgroup or an unproved empty subtree.
+#[cfg(unix)]
 pub fn reap_scope(record: &Value, owner_home: &Path) -> Result<Value, LaneError> {
     let directory = CHILD_CGROUP
         .with(|slot| slot.borrow().clone())
@@ -933,6 +999,7 @@ pub fn reap_scope(record: &Value, owner_home: &Path) -> Result<Value, LaneError>
     )
 }
 
+#[cfg(unix)]
 fn reap_scope_at(
     directory: &OwnedFd,
     record: &Value,
@@ -953,6 +1020,7 @@ fn reap_scope_at(
 /// # Errors
 ///
 /// Refuses an invalid scope identity or unreadable survivor evidence.
+#[cfg(unix)]
 pub fn reap_interrupted_scope(record: &Value, owner_home: &Path) -> Result<Value, LaneError> {
     let root = open_root(Path::new(CGROUP_ROOT))?;
     require_cgroup2(&root)?;
@@ -965,6 +1033,7 @@ pub fn reap_interrupted_scope(record: &Value, owner_home: &Path) -> Result<Value
     )
 }
 
+#[cfg(unix)]
 fn reap_interrupted_at(
     root: &OwnedFd,
     record: &Value,
@@ -979,6 +1048,7 @@ fn reap_interrupted_at(
     Ok(report)
 }
 
+#[cfg(unix)]
 fn payload_measure(record: &Value, owner_home: &Path) -> Result<Value, LaneError> {
     let program = record["plan"]["runtime_argv"][0]
         .as_str()
@@ -1026,13 +1096,14 @@ pub fn reaping_verdict(report: &Value) -> Result<(), LaneError> {
 /// Refuses missing or mismatched scope, payload, or process absence measurements.
 pub(super) fn recovery_verdict(record: &Value) -> Result<(), LaneError> {
     let scope = scope_fields(record)?;
+    let (place, name) = scope.place();
     let proof = &record["reaping_recovery"];
     if proof["state"] != "collected"
-        || proof["cgroup"] != scope.cgroup
+        || proof[place] != name
         || proof["scope"] != record["run_scope"]
         || proof["presence"] != "all-absent"
         || proof["container_payload"]["state"] != "absent"
-        || proof["container_payload"]["by"] != "loop-and-run-label"
+        || proof["container_payload"]["by"] != PAYLOAD_PROOF
     {
         return Err(LaneError::input(
             "run-reaping",
@@ -1058,6 +1129,7 @@ pub(super) fn recovery_verdict(record: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn stop_unit(unit: &str) -> Result<(), LaneError> {
     crate::pinned::owner_executable(Path::new("/usr/bin/systemctl"), Uid::effective().as_raw())?;
     let output = Command::new("/usr/bin/systemctl")
@@ -1074,6 +1146,11 @@ fn stop_unit(unit: &str) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// What a recorded absence of the payload was measured by.
+#[cfg(unix)]
+const PAYLOAD_PROOF: &str = "loop-and-run-label";
+
+#[cfg(unix)]
 struct ScopeFields<'a> {
     unit: &'a str,
     cgroup: &'a str,
@@ -1083,6 +1160,15 @@ struct ScopeFields<'a> {
     inode: u64,
 }
 
+#[cfg(unix)]
+impl<'a> ScopeFields<'a> {
+    /// The member of a recovery proof that names the measured scope, and its value.
+    const fn place(&self) -> (&'static str, &'a str) {
+        ("cgroup", self.cgroup)
+    }
+}
+
+#[cfg(unix)]
 fn scope_fields(record: &Value) -> Result<ScopeFields<'_>, LaneError> {
     let scope = &record["run_scope"];
     let unit = scope["unit"]
@@ -1155,7 +1241,7 @@ fn reconciliation_cause(
     Ok(None)
 }
 
-fn record_reconciliation(record: &mut Value, cause: &str, unit: &str, reaping: &Value) {
+pub(super) fn record_reconciliation(record: &mut Value, cause: &str, unit: &str, reaping: &Value) {
     let never_started = super::retire::never_started_preparation(record)
         && matches!(
             reaping["state"].as_str(),
@@ -1211,6 +1297,7 @@ pub fn reconciles_before_command(command: &str) -> bool {
 /// # Errors
 ///
 /// Refuses an uncertain launcher identity or unsafe reservation input.
+#[cfg(unix)]
 pub fn started_recovery_record(
     owner_home: &Path,
     loop_name: &str,
@@ -1219,6 +1306,7 @@ pub fn started_recovery_record(
     recovery_record(owner_home, loop_name, run, None)
 }
 
+#[cfg(unix)]
 fn recovery_record(
     owner_home: &Path,
     loop_name: &str,
@@ -1267,6 +1355,7 @@ fn recovery_record(
 }
 
 /// Probe an existing mailbox lock without creating residue for a fresh run.
+#[cfg(unix)]
 fn lock_existing_mailbox(
     root: &Path,
     run: &str,
@@ -1386,10 +1475,12 @@ trait ReconcileEffects {
     fn payload(&mut self, record: &Value) -> Result<Value, LaneError>;
 }
 
+#[cfg(unix)]
 struct HostEffects<'a> {
     owner_home: &'a Path,
 }
 
+#[cfg(unix)]
 impl ReconcileEffects for HostEffects<'_> {
     fn show(&mut self, unit: &str) -> Result<(String, String), LaneError> {
         systemctl_show(unit)
@@ -1534,6 +1625,7 @@ pub fn reconcile_public(owner_home: &Path, loop_name: &str, run: &str) -> Result
 ///
 /// # Errors
 /// Refuses an unproved scope stop or an invalid live reservation.
+#[cfg(unix)]
 pub fn reconcile_before_retirement(
     owner_home: &Path,
     loop_name: &str,
@@ -1553,6 +1645,19 @@ pub(super) fn require_unsettled_driver(record: &Value) -> Result<(), LaneError> 
 pub(super) enum UnsettledDriverCheck {
     Absent,
     Unreadable(LaneError),
+}
+
+/// Hold the runs root that keeps the launch reports.
+#[cfg(unix)]
+fn open_reports(root: &Path) -> io::Result<crate::held::HeldDir> {
+    File::open(root).map(OwnedFd::from)
+}
+
+/// Hold the runs root that keeps the launch reports, through ancestors that only the
+/// owner and the host can replace.
+#[cfg(windows)]
+fn open_reports(root: &Path) -> Result<crate::held::HeldDir, LaneError> {
+    crate::home::pin_parent(root, crate::account::caller())
 }
 
 /// Keep settlement guards immediate while allowing report read failures to rank with presence.
@@ -1594,10 +1699,8 @@ pub(super) fn check_unsettled_driver(record: &Value) -> Result<UnsettledDriverCh
         Some(step)
     };
     let present = (|| {
-        let held_reports: OwnedFd = File::open(root)
-            .map_err(|error| uncertain(error.to_string()))?
-            .into();
-        super::report::present(&held_reports, run, step, Uid::effective().as_raw())
+        let held_reports = open_reports(root).map_err(|error| uncertain(error.to_string()))?;
+        super::report::present(&held_reports, run, step, crate::account::caller())
             .map_err(|error| uncertain(error.to_string()))
     })();
     match present {
@@ -1608,6 +1711,7 @@ pub(super) fn check_unsettled_driver(record: &Value) -> Result<UnsettledDriverCh
 }
 
 /// Compute the named transition without publishing any reservation or lock file.
+#[cfg(unix)]
 pub(super) fn retirement_reconciliation(
     record: &Value,
     owner_home: &Path,
@@ -1744,7 +1848,7 @@ fn reconcile_public_with(
     {
         return Ok(());
     }
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, crate::account::caller())?;
     let Some(mut record) = read(&reservation)? else {
         return Ok(());
     };
@@ -1755,7 +1859,11 @@ fn reconcile_public_with(
     {
         return Ok(());
     }
-    let mut effects = HostEffects { owner_home };
+    let mut effects = HostEffects {
+        owner_home,
+        #[cfg(windows)]
+        reaped: None,
+    };
     reconcile_loaded_with(&mut record, loop_name, &mut effects, |saved| {
         publish_reservation(&reservation, saved)
     })
@@ -1766,6 +1874,7 @@ fn reconcile_public_with(
 /// # Errors
 ///
 /// Refuses a missing scope identity or unreadable controller.
+#[cfg(unix)]
 pub fn measure_case(
     record: &Value,
     owner_home: &Path,
@@ -1784,6 +1893,7 @@ pub fn measure_case(
     Ok(with_probe_survivors(report, &probes))
 }
 
+#[cfg(unix)]
 fn with_probe_survivors(mut report: Value, probes: &super::probe::ProbeSurvivors) -> Value {
     if probes.total != 0 {
         report["verdict"] = json!("fail");
@@ -1793,6 +1903,7 @@ fn with_probe_survivors(mut report: Value, probes: &super::probe::ProbeSurvivors
     report
 }
 
+#[cfg(unix)]
 fn measure_case_at(
     root: &OwnedFd,
     record: &Value,
@@ -1849,6 +1960,46 @@ fn measure_case_at(
 }
 
 #[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    /// ´test:unit:reconciliation-retains-contradictory-never-started-ends´
+    #[test]
+    fn reconciliation_retains_contradictory_never_started_ends() {
+        for state in [
+            "verified-empty",
+            "survivors-reaped",
+            "collected",
+            "unmeasured",
+        ] {
+            let mut record = json!({"phase":"preparing","helper_spawn_state":"not-started"});
+            record_reconciliation(
+                &mut record,
+                "driver-death",
+                "fixture",
+                &json!({"state":state}),
+            );
+            assert_eq!(
+                record["reconciliation"]["retirement"] == "never-started-preparation",
+                state != "unmeasured"
+            );
+        }
+        for end in [Value::Null, json!({"state":"waited","status":9})] {
+            let mut record = json!({"phase":"preparing","helper_spawn_state":"not-started",
+                "driver_end":end,"helper_end":end});
+            record_reconciliation(&mut record, "driver-death", "fixture", &json!({}));
+            let expected = if end.is_null() {
+                json!({"state":"not-started"})
+            } else {
+                end
+            };
+            assert_eq!(record["driver_end"], expected);
+            assert_eq!(record["helper_end"], expected);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2030,41 +2181,6 @@ mod tests {
         .expect("relay start failure");
         assert!(!started);
         assert_eq!(relayed, b"unit start failed\n");
-    }
-
-    /// ´test:unit:reconciliation-retains-contradictory-never-started-ends´
-    #[test]
-    fn reconciliation_retains_contradictory_never_started_ends() {
-        for state in [
-            "verified-empty",
-            "survivors-reaped",
-            "collected",
-            "unmeasured",
-        ] {
-            let mut record = json!({"phase":"preparing","helper_spawn_state":"not-started"});
-            record_reconciliation(
-                &mut record,
-                "driver-death",
-                "fixture",
-                &json!({"state":state}),
-            );
-            assert_eq!(
-                record["reconciliation"]["retirement"] == "never-started-preparation",
-                state != "unmeasured"
-            );
-        }
-        for end in [Value::Null, json!({"state":"waited","status":9})] {
-            let mut record = json!({"phase":"preparing","helper_spawn_state":"not-started",
-                "driver_end":end,"helper_end":end});
-            record_reconciliation(&mut record, "driver-death", "fixture", &json!({}));
-            let expected = if end.is_null() {
-                json!({"state":"not-started"})
-            } else {
-                end
-            };
-            assert_eq!(record["driver_end"], expected);
-            assert_eq!(record["helper_end"], expected);
-        }
     }
 
     /// ´test:unit:dead-service-and-driver-reconcile-fixture-reservations´

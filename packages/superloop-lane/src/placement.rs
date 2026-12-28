@@ -1,8 +1,11 @@
 //! Own-path placement facts, descriptor identity and explicit owner commands.
 
 use std::fs::File;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
 use execute_command::workspace::GrantSnapshot;
@@ -16,8 +19,7 @@ mod reader;
 #[cfg(test)]
 mod tests;
 
-pub use reader::plan_bytes;
-pub(crate) use reader::{conversion_reservation_bytes, journal_bytes, reservation_bytes};
+pub use reader::{conversion_reservation_bytes, journal_bytes, plan_bytes, reservation_bytes};
 
 fn refusal(detail: impl Into<String>) -> LaneError {
     LaneError::input("door-workspace-context-differs", detail)
@@ -95,7 +97,8 @@ impl Placement {
             || record.node != grant.grant.node
             || record.grant_digest != grant.digest
             || record.root != grant.grant.workspace
-            || !std::path::Path::new(&record.root).is_absolute()
+            // The root names a directory of a Linux node on every host.
+            || !record.root.starts_with('/')
         {
             return Err(refusal("placement and workspace grant differ"));
         }
@@ -142,6 +145,7 @@ pub(crate) fn snapshot(
         .transpose()
 }
 
+#[cfg(unix)]
 fn encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -153,19 +157,26 @@ fn encode(bytes: &[u8]) -> String {
 
 // The generic Linux ioctl encoding is shared by these supported targets.
 // Refuse other ABIs rather than issuing an architecture-dependent request.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
+#[cfg(all(
+    unix,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 ))]
 const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1500;
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))
+))]
 const FS_IOC_GETFSUUID: libc::c_ulong = 0;
 
+#[cfg(unix)]
 #[repr(C)]
 struct KernelHandle {
     length: u32,
@@ -173,6 +184,7 @@ struct KernelHandle {
     bytes: [u8; 128],
 }
 
+#[cfg(unix)]
 fn uuid_from_links(device: u64) -> io::Result<String> {
     let directory = std::fs::metadata("/dev/disk/by-uuid")?;
     if !directory.is_dir() || directory.uid() != 0 || directory.mode() & 0o022 != 0 {
@@ -205,6 +217,7 @@ fn uuid_from_links(device: u64) -> io::Result<String> {
 /// Read a root identity from the caller's held directory, never from its path.
 /// # Errors
 /// Refuses a non-directory, unsupported handle, unavailable UUID or syscall failure.
+#[cfg(unix)]
 pub fn read_identity(root: &File) -> Result<RootIdentity, LaneError> {
     let metadata = root.metadata().map_err(|e| refusal(e.to_string()))?;
     if !metadata.is_dir() {
@@ -271,4 +284,19 @@ pub fn read_identity(root: &File) -> Result<RootIdentity, LaneError> {
         handle_type: handle.kind,
         handle: encode(&handle.bytes[..length]),
     })
+}
+
+/// Refuse to measure a root: a placement identity is a Linux file handle and a file
+/// system UUID, and a Windows file identifier is neither.
+/// # Errors
+/// Refuses every handle by name.
+#[cfg(windows)]
+pub fn read_identity(_root: &File) -> Result<RootIdentity, LaneError> {
+    Err(unmeasurable())
+}
+
+/// The refusal of every placement operation that measures a root.
+#[cfg(windows)]
+fn unmeasurable() -> LaneError {
+    crate::host_refusal::refused("placement", "file handles of a Linux file system")
 }

@@ -8,6 +8,13 @@ use super::{
     publish_failure, publish_observation,
 };
 
+/// The reading that a silent, live producer would need.
+#[cfg(windows)]
+const CONNECTIONS: &str = "connection evidence of the recorded producer";
+/// The reading that decides whether a silent run has a live driver.
+#[cfg(windows)]
+const DRIVER_LOCK: &str = "a readable driver lock";
+
 pub fn main(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     install_panic_hook();
     let started = Instant::now();
@@ -32,6 +39,14 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
 
     let observation = match observe(&config, SystemTime::now()) {
         Ok(observation) => observation,
+        #[cfg(windows)]
+        Err(super::WatchError::Unmeasured) => {
+            return crate::host_refusal::exit("driver status", CONNECTIONS);
+        }
+        #[cfg(windows)]
+        Err(super::WatchError::UnreadLock) => {
+            return crate::host_refusal::exit("driver status", DRIVER_LOCK);
+        }
         Err(error) => {
             let stdout = io::stdout();
             let mut output = stdout.lock();
@@ -42,6 +57,9 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
     };
     match loop_for_run(&config.run_dir) {
+        #[cfg(windows)]
+        Ok(Some((home, name))) => report_custody(&config.run_dir, &home, &name),
+        #[cfg(unix)]
         Ok(Some((home, name))) => {
             match crate::driver::claude::workspace::stale_grants_for_run(
                 &home.join(".cache/loops").join(&name).join("tmp/lanes"),
@@ -80,11 +98,47 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::from(status)
 }
 
+/// The registered loop of a run beneath the home that `HOME` names.
+#[cfg(unix)]
 fn loop_for_run(run_dir: &Path) -> Result<Option<(std::path::PathBuf, String)>, String> {
     let owner_home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("HOME is absent")?;
     loop_for_run_at(&owner_home, run_dir)
+}
+
+/// The registered loop of a run beneath the caller's profile directory.
+///
+/// The registry compares held directories, so a relative run directory is
+/// completed first.
+#[cfg(windows)]
+fn loop_for_run(run_dir: &Path) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
+    let run_dir = std::path::absolute(run_dir).map_err(|error| error.to_string())?;
+    loop_for_run_at(&owner_home, &run_dir)
+}
+
+/// The custody lines of a registered run.
+///
+/// Workspace grants of ended drivers are read from their markers. A private provider
+/// lease has no reader here, and its line says so, because a missing line means that
+/// nothing is open.
+#[cfg(windows)]
+fn report_custody(run_dir: &Path, home: &Path, name: &str) {
+    use crate::driver::claude::workspace::{lane_root, stale_grants_for_run};
+
+    match stale_grants_for_run(&lane_root(home, name)) {
+        Ok(grants) => {
+            for (path, loop_name) in grants {
+                let grant = serde_json::json!({"path": path, "loop": loop_name});
+                emit_stderr(format!("claude-workspace-grant: stale {grant}\n").as_bytes());
+            }
+        }
+        Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
+    }
+    if names_claude(run_dir) {
+        emit_stderr(b"claude-provider-lease: unmeasured\n");
+    }
 }
 
 fn loop_for_run_at(
@@ -112,6 +166,7 @@ fn loop_for_run_at(
     Ok(Some((owner_home.to_path_buf(), loop_name)))
 }
 
+#[cfg(unix)]
 fn private_claude_request(
     owner_home: &Path,
     loop_name: &str,
@@ -142,6 +197,7 @@ fn private_claude_request(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(unix)]
 fn private_claude_lease(
     owner_home: &Path,
     loop_name: &str,
@@ -152,6 +208,7 @@ fn private_claude_lease(
 /// Compose the entered Claude roster with host-owned usage observations.
 /// # Errors
 /// Refuses an unregistered loop or an unavailable private entry.
+#[cfg(unix)]
 pub fn pool_state(owner_home: &Path, loop_name: &str) -> Result<serde_json::Value, String> {
     validate_loop(owner_home, loop_name)?;
     let lease = private_claude_request(owner_home, loop_name, "lease-state")
@@ -175,6 +232,7 @@ pub fn pool_state(owner_home: &Path, loop_name: &str) -> Result<serde_json::Valu
     Ok(snapshot)
 }
 
+#[cfg(unix)]
 fn join_pool_readings(snapshot: &mut serde_json::Value, host: &Path) -> Result<(), String> {
     if snapshot["state"] == "busy" {
         snapshot["observation"] = serde_json::json!("private-busy");
@@ -207,19 +265,23 @@ fn join_pool_readings(snapshot: &mut serde_json::Value, host: &Path) -> Result<(
     Ok(())
 }
 
+/// Whether the run's own settings evidence names the Claude backend.
+fn names_claude(run_dir: &Path) -> bool {
+    std::fs::read(run_dir.join("backend-settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .as_ref()
+        .and_then(|value| value["backend"].as_str())
+        == Some("claude")
+}
+
+#[cfg(unix)]
 fn reported_private_lease(
     run_dir: &Path,
     owner_home: &Path,
     loop_name: &str,
 ) -> Result<Option<serde_json::Value>, String> {
-    let evidence = std::fs::read(run_dir.join("backend-settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    if evidence
-        .as_ref()
-        .and_then(|value| value["backend"].as_str())
-        != Some("claude")
-    {
+    if !names_claude(run_dir) {
         return Ok(None);
     }
     let registry_file = loop_home::registry_path(
@@ -280,7 +342,7 @@ pub fn codex_pool_state(owner_home: &Path, loop_name: &str) -> Result<String, St
     Ok(crate::driver::codex::allowance_table(&home, loop_name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

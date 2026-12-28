@@ -1,5 +1,7 @@
 //! The installed program's fixed identity and standard stream wiring.
 
+#![cfg(unix)]
+
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 

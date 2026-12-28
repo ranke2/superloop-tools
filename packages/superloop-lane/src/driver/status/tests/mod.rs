@@ -11,7 +11,9 @@
 //! | Publication | 8 | Report order, status agreement, exact bytes, flush, and partial writes |
 //! | Read-only and diagnostics | 7 | No state creation or mutation and stable path-free classes |
 
+#[cfg(unix)]
 use std::cell::Cell;
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -19,19 +21,23 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::{
     Config, DEFAULT_STALL_SECONDS, INTERNAL_DIAGNOSTIC, LivenessEvidence, MonitorSample,
-    Observation, PUBLICATION_DIAGNOSTIC, ProcReader, ProcessStat, USAGE_DIAGNOSTIC, Verdict,
-    WatchError, age_seconds, awake_age, boot_seconds, classify_report, descendant_pids,
-    extract_last_type, last_event, observe, observe_events, observe_events_with_liveness,
-    parse_args, parse_boot_seconds, parse_monitor_sample, parse_process_stat, parse_stall_seconds,
-    producer_liveness_with, publish_failure, publish_observation, read_driver_pid, unix_seconds,
+    Observation, PUBLICATION_DIAGNOSTIC, USAGE_DIAGNOSTIC, Verdict, WatchError, age_seconds,
+    awake_age, boot_seconds, classify_report, extract_last_type, last_event, observe,
+    observe_events, observe_events_with_liveness, parse_args, parse_monitor_sample,
+    parse_stall_seconds, publish_failure, publish_observation, read_driver_pid, unix_seconds,
+};
+#[cfg(unix)]
+use super::{
+    ProcReader, ProcessStat, descendant_pids, parse_boot_seconds, parse_process_stat,
+    producer_liveness_with,
 };
 
 #[path = "../../../../tests/driver_status/support/mod.rs"]
 mod support;
 
-use support::TestDir;
+pub(super) use support::TestDir;
 
-fn config(directory: &TestDir, stall_seconds: u64) -> Config {
+pub(super) fn config(directory: &TestDir, stall_seconds: u64) -> Config {
     Config {
         run_dir: directory.path().to_path_buf(),
         stall_seconds,
@@ -323,6 +329,7 @@ fn trailing_blank_line_is_the_last_event() {
     );
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct FakeProc {
     stats: Option<Vec<Vec<u8>>>,
@@ -333,6 +340,7 @@ struct FakeProc {
     waits: Cell<usize>,
 }
 
+#[cfg(unix)]
 impl FakeProc {
     fn with_stats(stats: &[&[u8]]) -> Self {
         Self {
@@ -342,6 +350,7 @@ impl FakeProc {
     }
 }
 
+#[cfg(unix)]
 impl ProcReader for FakeProc {
     fn stat_records(&self) -> Option<Vec<Vec<u8>>> {
         self.stats.clone()
@@ -373,7 +382,7 @@ fn step_lock_discovery_accepts_either_driver_lock_name() {
     let directory = TestDir::new("reused-driver");
     let pid = std::process::id();
     directory.write(".codex-lane.lock", format!("{pid}:0\n").as_bytes());
-    let evidence = super::producer_liveness(directory.path());
+    let evidence = super::producer_liveness(directory.path()).expect("reused driver");
     assert_eq!(evidence.driver_pid, Some(pid));
     assert!(!evidence.is_generating());
     assert!(matches!(
@@ -389,6 +398,7 @@ fn step_lock_discovery_accepts_either_driver_lock_name() {
 }
 
 /// ´test:unit:process-stat-parser-finds-parent-after-complex-command-name´
+#[cfg(unix)]
 #[test]
 fn process_stat_parser_finds_parent_after_complex_command_name() {
     assert_eq!(
@@ -403,6 +413,7 @@ fn process_stat_parser_finds_parent_after_complex_command_name() {
 }
 
 /// ´test:unit:producer-tree-includes-transitive-children-only´
+#[cfg(unix)]
 #[test]
 fn producer_tree_includes_transitive_children_only() {
     let stats = [
@@ -432,6 +443,7 @@ fn producer_tree_includes_transitive_children_only() {
 }
 
 /// ´test:unit:synthetic-proc-matches-established-socket-in-producer-tree´
+#[cfg(unix)]
 #[test]
 fn synthetic_proc_matches_established_socket_in_producer_tree() {
     let mut proc = FakeProc::with_stats(&[
@@ -464,6 +476,7 @@ fn synthetic_proc_matches_established_socket_in_producer_tree() {
 }
 
 /// ´test:unit:synthetic-proc-aggregates-rchar-and-wchar-movement´
+#[cfg(unix)]
 #[test]
 fn synthetic_proc_aggregates_rchar_and_wchar_movement() {
     let mut proc = FakeProc::with_stats(&[b"10 (driver) S 1", b"20 (producer) S 10"]);
@@ -484,6 +497,7 @@ fn synthetic_proc_aggregates_rchar_and_wchar_movement() {
 }
 
 /// ´test:unit:unreadable-proc-provides-no-liveness-evidence´
+#[cfg(unix)]
 #[test]
 fn unreadable_proc_provides_no_liveness_evidence() {
     let proc = FakeProc::default();
@@ -498,6 +512,7 @@ fn unreadable_proc_provides_no_liveness_evidence() {
 }
 
 /// ´test:unit:driver-liveness-refuses-a-zombie-and-an-unreadable-proc´
+#[cfg(unix)]
 #[test]
 fn driver_liveness_refuses_a_zombie_and_an_unreadable_proc() {
     let directory = TestDir::new("observed-lock");
@@ -633,10 +648,12 @@ fn future_filesystem_mtime_remains_running() {
     );
 }
 
-struct SleepingDriver(std::process::Child);
+pub(super) struct SleepingDriver(std::process::Child);
 
 impl SleepingDriver {
-    fn spawn() -> Self {
+    /// A process that outlives the test's observations.
+    #[cfg(unix)]
+    pub(super) fn spawn() -> Self {
         Self(
             std::process::Command::new("sleep")
                 .arg("30")
@@ -645,7 +662,26 @@ impl SleepingDriver {
         )
     }
 
-    fn pid(&self) -> u32 {
+    /// A process that outlives the test's observations.
+    #[cfg(windows)]
+    pub(super) fn spawn() -> Self {
+        Self(stand_in("sleep"))
+    }
+
+    /// A process that writes until it is ended.
+    #[cfg(windows)]
+    pub(super) fn writing() -> Self {
+        Self(stand_in("write"))
+    }
+
+    /// End the process and keep its handle, so that its identifier stays its own.
+    #[cfg(windows)]
+    pub(super) fn end(&mut self) {
+        self.0.kill().expect("end the stand-in");
+        self.0.wait().expect("ended stand-in");
+    }
+
+    pub(super) fn pid(&self) -> u32 {
         self.0.id()
     }
 }
@@ -657,6 +693,62 @@ impl Drop for SleepingDriver {
     }
 }
 
+#[cfg(windows)]
+const STAND_IN_ROLE: &str = "SUPERLOOP_LANE_STATUS_STAND_IN";
+
+/// Start this test program in one role of [`stand_in_role`].
+#[cfg(windows)]
+fn stand_in(role: &str) -> std::process::Child {
+    use std::process::Stdio;
+
+    std::process::Command::new(std::env::current_exe().expect("test program"))
+        .args([
+            "--exact",
+            "--ignored",
+            "driver::status::tests::stand_in_role",
+        ])
+        .env(STAND_IN_ROLE, role)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("stand-in process")
+}
+
+/// # Panics
+/// Panics if the writing role cannot write its scratch file.
+/// ´test:unit:stand-in-role´
+#[cfg(windows)]
+#[test]
+#[ignore = "runs only as the stand-in process of another test"]
+fn stand_in_role() {
+    let Some(role) = std::env::var_os(STAND_IN_ROLE) else {
+        return;
+    };
+    let mut scratch = tempfile::tempfile().expect("scratch file");
+    let started = std::time::Instant::now();
+    while role != "end" && started.elapsed() < Duration::from_secs(30) {
+        if role == "write" {
+            io::Seek::rewind(&mut scratch).expect("rewind scratch file");
+            scratch.write_all(&[7; 4096]).expect("write scratch file");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The identifier of a process that has ended.
+#[cfg(windows)]
+fn reaped_driver_pid() -> u32 {
+    let mut child = stand_in("end");
+    let pid = child.id();
+    child.wait().expect("ended driver");
+    // The open handle keeps the host from giving the identifier to another process.
+    std::mem::forget(child);
+    pid
+}
+
+/// The identifier of a process that has ended.
+#[cfg(unix)]
 fn reaped_driver_pid() -> u32 {
     let mut child = std::process::Command::new("sleep")
         .arg("0")
@@ -667,7 +759,7 @@ fn reaped_driver_pid() -> u32 {
     pid
 }
 
-fn evidence_age(evidence: &[u8]) -> i128 {
+pub(super) fn evidence_age(evidence: &[u8]) -> i128 {
     let field = evidence
         .split(|byte| *byte == b' ')
         .find_map(|field| field.strip_prefix(b"age="))
@@ -750,6 +842,7 @@ fn new_form_captures_select_the_latest_live_driver_sample() {
 }
 
 /// ´test:unit:two-lock-readers-prefer-the-live-driver-over-a-newer-stale-lock´
+#[cfg(unix)]
 #[test]
 fn two_lock_readers_prefer_the_live_driver_over_a_newer_stale_lock() {
     let directory = TestDir::new("monitor-dual-lock-selection");
@@ -903,6 +996,7 @@ fn the_awake_age_adds_boot_seconds_since_the_record() {
 }
 
 /// ´test:unit:the-boot-clock-reading-is-truncated-to-whole-seconds´
+#[cfg(unix)]
 #[test]
 fn the_boot_clock_reading_is_truncated_to_whole_seconds() {
     assert_eq!(parse_boot_seconds("4000.87 39500.02\n"), Some(4_000));

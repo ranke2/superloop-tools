@@ -1,5 +1,7 @@
 //! Failed dispatch recovery through the production command entry.
 
+#![cfg(unix)]
+
 #[path = "support/entry.rs"]
 mod entry;
 

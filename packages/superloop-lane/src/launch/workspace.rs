@@ -4,13 +4,17 @@ use execute_command::workspace::{Grant, GrantSnapshot};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 const MAX_DECLARATION: usize = 65_536;
 
+#[cfg(unix)]
 pub(super) fn context_name(worker_uid: u32) -> String {
     format!("workspace-{worker_uid}.json")
 }
@@ -18,6 +22,7 @@ pub(super) fn context_name(worker_uid: u32) -> String {
 /// Publish one run's context in the existing read-only directory bind. The
 /// directory bind, rather than a file bind, makes later rename replacement
 /// visible to a running box. Undeclared runs clear a reused UID's old name.
+#[cfg(unix)]
 pub(super) fn publish_context(
     plan: &Plan,
     settings: &Settings,
@@ -93,6 +98,26 @@ pub(super) fn publish_context(
         .and_then(|directory| directory.sync_all())
         .map_err(|error| LaneError::operation("workspace-context", error.to_string()))?;
     Ok(Some(path))
+}
+
+/// Refuse the context of a declared workspace, whose reader is the door service.
+///
+/// An undeclared run has none. Its worker is named by its own run and not by a number
+/// that a later run reuses, and every declared context is refused, so no old one remains.
+#[cfg(windows)]
+pub(super) fn publish_context(
+    plan: &Plan,
+    _settings: &Settings,
+    _owner_home: &Path,
+    _owner: crate::account::Account,
+) -> Result<Option<PathBuf>, LaneError> {
+    if plan.document["compute_workspace"].is_null() {
+        return Ok(None);
+    }
+    Err(crate::host_refusal::refused(
+        "workspace context",
+        "a verified door installation",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +301,7 @@ pub(super) fn reserve_before_publish<T>(
     publish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::{LaunchRequest, initial_reservation, publish_reservation, read_reservation};
     use super::*;
@@ -748,5 +773,161 @@ mod tests {
             declaration(&duplicate).unwrap_err().kind,
             "workspace-declaration"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn input() -> serde_json::Value {
+        json!({"grant":crate::plan::fixture_workspace_snapshot()["grant"],"baseline_environment_is_public":true})
+    }
+
+    /// Settings that publish the policy digests of the fixture grant.
+    fn settings() -> Settings {
+        Settings {
+            runs_root: None,
+            backend_argv: std::collections::BTreeMap::new(),
+            driver_argv: Vec::new(),
+            entry_bin: None,
+            driver_bin: None,
+            image_digest: None,
+            template_dir: None,
+            resources: None,
+            socket_dir: None,
+            vendor_hosts: std::collections::BTreeMap::new(),
+            sandbox_mode: "danger-full-access".into(),
+            context_threshold: None,
+            retention: "keep".into(),
+            source: format!(
+                "workspace_policy = {{ quick_policy_digest = {:?}, blacklist_digest = {:?} }}\n",
+                "a".repeat(64),
+                "b".repeat(64)
+            ),
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            home: r"C:\fixture\home".into(),
+            driver_dir: r"C:\fixture\run".into(),
+            letter: r"C:\fixture\letter".into(),
+            document: json!({"loop":"alpha","run":"R"}),
+        }
+    }
+
+    /// # Panics
+    /// Panics if an unreviewed or changed declaration reaches the plan, or the paths of
+    /// the Linux node change on this host.
+    /// ´test:unit:windows-workspace-declaration-binds-its-preview´
+    #[test]
+    fn windows_workspace_declaration_binds_its_preview() {
+        let text = input().to_string();
+        let mut preview = plan();
+        bind(&mut preview, &settings(), Some(&text), None, true).expect("preview");
+        assert_eq!(
+            preview.document["compute_workspace"],
+            crate::plan::fixture_workspace_snapshot()
+        );
+        assert_eq!(
+            preview.document["compute_workspace"]["grant"]["workspace"],
+            "/work/R"
+        );
+        let digest = declaration_digest(&text).expect("digest");
+        let mut apply = plan();
+        let changed = text.replace("/work/R", "/work/other");
+        for (text, expected) in [(&text, None), (&changed, Some(digest.as_str()))] {
+            let error = bind(&mut apply, &settings(), Some(text), expected, false)
+                .expect_err("unreviewed declaration");
+            assert_eq!((error.status, error.kind), (2, "workspace-digest"));
+            assert!(apply.document.get("compute_workspace").is_none());
+        }
+        bind(&mut apply, &settings(), Some(&text), Some(&digest), false).expect("reviewed");
+        assert_eq!(apply.document, preview.document);
+        let mut unpublished = settings();
+        unpublished.source.clear();
+        assert!(bind(&mut plan(), &unpublished, Some(&text), None, true).is_err());
+    }
+
+    /// ´test:unit:windows-workspace-declaration-refuses-secrets-without-echo´
+    #[test]
+    fn windows_workspace_declaration_refuses_secrets_without_echo() {
+        for (name, value) in [
+            ("PATH", "/other"),
+            ("API_KEY", "fixture-public-marker"),
+            ("BUILD", "Bearer fixture-public-marker"),
+        ] {
+            let mut bad = input();
+            bad["grant"]["baseline_env"]
+                .as_array_mut()
+                .expect("environment")
+                .push(json!([name, value]));
+            let error = declaration(&bad.to_string()).expect_err("suspect value");
+            assert_eq!(error.kind, "workspace-declaration");
+            assert!(!error.detail.contains(value), "{error}");
+        }
+    }
+
+    /// ´test:unit:windows-workspace-retry-keeps-the-recorded-grant´
+    #[test]
+    fn windows_workspace_retry_keeps_the_recorded_grant() {
+        let snapshot = crate::plan::fixture_workspace_snapshot();
+        let prior = json!({"plan":{"loop":"alpha","run":"R","compute_workspace":snapshot}});
+        let mut rebuilt = plan();
+        retain_or_declare(&mut rebuilt, &settings(), None, None, false, Some(&prior))
+            .expect("retained grant");
+        assert_eq!(rebuilt.document["compute_workspace"], snapshot);
+        let text = input().to_string();
+        let error = retain_or_declare(
+            &mut rebuilt,
+            &settings(),
+            Some(&text),
+            None,
+            true,
+            Some(&prior),
+        )
+        .expect_err("second declaration");
+        assert_eq!(error.kind, "workspace-declaration");
+        let mut other = plan();
+        other.document["run"] = json!("S");
+        assert!(
+            retain_or_declare(&mut other, &settings(), None, None, false, Some(&prior)).is_err()
+        );
+        let bare = json!({"plan":{"loop":"alpha","run":"R"}});
+        retain_or_declare(&mut rebuilt, &settings(), None, None, false, Some(&bare))
+            .expect("undeclared run");
+        assert!(rebuilt.document.get("compute_workspace").is_none());
+    }
+
+    /// ´test:unit:windows-workspace-context-refuses-a-declared-run´
+    #[test]
+    fn windows_workspace_context_refuses_a_declared_run() {
+        let home = tempfile::tempdir().expect("owner home");
+        let publish =
+            |plan: &Plan| publish_context(plan, &settings(), home.path(), crate::account::caller());
+        let mut plan = plan();
+        assert_eq!(publish(&plan).expect("undeclared run"), None);
+        for declared in [crate::plan::fixture_workspace_snapshot(), json!("damaged")] {
+            plan.document["compute_workspace"] = declared;
+            let error = publish(&plan).expect_err("declared run");
+            assert_eq!((error.status, error.kind), (2, "host-unsupported"));
+        }
+        assert_eq!(std::fs::read_dir(home.path()).expect("home").count(), 0);
+    }
+
+    /// ´test:unit:windows-workspace-reservation-precedes-publication´
+    #[test]
+    fn windows_workspace_reservation_precedes_publication() {
+        let published = std::cell::Cell::new(false);
+        let publish = || {
+            published.set(true);
+            Ok(())
+        };
+        let refused = || Err(LaneError::input("fixture", "no birth"));
+        assert!(reserve_before_publish(refused, publish).is_err());
+        assert!(!published.get());
+        reserve_before_publish(|| Ok(()), publish).expect("reserved");
+        assert!(published.get());
     }
 }

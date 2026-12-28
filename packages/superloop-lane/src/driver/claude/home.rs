@@ -9,6 +9,20 @@ fn previous(selected: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b".claude-"))
 }
 
+/// The owner's home that `HOME` names.
+#[cfg(unix)]
+pub(super) fn owner_home() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is absent".into())
+}
+
+/// The owner's profile directory; `HOME` is not read.
+#[cfg(windows)]
+pub(super) fn owner_home() -> Result<PathBuf, String> {
+    crate::caller_home().map_err(|error| error.line())
+}
+
 pub(super) fn resolve(
     arguments: &[OsString],
 ) -> Result<(PathBuf, Option<String>, Option<PathBuf>), String> {
@@ -49,9 +63,7 @@ fn registered_home(
     runs: Option<&Path>,
     arguments: &[OsString],
 ) -> Result<(PathBuf, String, PathBuf), String> {
-    let owner = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("claude-home-unregistered-loop")?;
+    let owner = owner_home().map_err(|_| "claude-home-unregistered-loop")?;
     let resume_root = superloop_cli_common::driver_arguments::resume_runs_root(arguments);
     let selected = superloop_cli_common::driver_arguments::selected_runs_root(runs, arguments)
         .ok_or("claude-home-unregistered-loop")?;

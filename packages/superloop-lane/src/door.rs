@@ -1,10 +1,19 @@
 //! The registered socket boundary for outward worker calls.
+//!
+//! The service accepts requests on a Unix socket or on a Windows channel. Both forms share
+//! the handling of a request and differ in how a peer proves its worker.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,18 +21,33 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
 use serde_json::{Value, json};
 
 use crate::error::LaneError;
 use crate::requests::{DoorRecord, modes::Rubric, store::Store};
 
+/// The connection between a worker's stub and the door.
+#[cfg(unix)]
+type Socket = UnixStream;
+/// The connection between a worker's stub and the door.
+#[cfg(windows)]
+type Socket = crate::door_peer::PeerStream;
+
 pub mod agent;
+#[cfg(unix)]
 mod agent_exercise;
+#[cfg(unix)]
 mod agent_probes;
 pub mod config;
 mod lifetime;
 pub mod metadata;
+#[cfg(windows)]
+#[path = "door/service_windows.rs"]
+mod service;
+#[cfg(windows)]
+pub use service::run_service;
 #[allow(dead_code)] // The serving caller is the next W3 cut.
 pub(crate) mod workspace_adapter;
 mod workspace_tables;
@@ -38,10 +62,11 @@ pub use workspace::{
 pub fn workspace_digests(owner_home: &Path, loop_name: &str) -> Result<String, LaneError> {
     loop_home::validate_name(loop_name)
         .map_err(|error| LaneError::input("door-workspace-context-differs", error.message()))?;
-    let owner = nix::unistd::Uid::effective().as_raw();
     let config = owner_home.join(".config/loops").join(loop_name);
-    let directory = crate::pinned::open_protected(owner_home, &config, owner)?;
-    let (quick, blacklist) = workspace_tables::digests(&directory, owner)?;
+    let directory = crate::pinned::open_protected(owner_home, &config, crate::account::caller())?;
+    let owner = crate::held::current_owner()
+        .map_err(|error| LaneError::input("door-workspace-context-differs", error.to_string()))?;
+    let (quick, blacklist) = workspace_tables::digests(&directory, crate::held::owner_ref(&owner))?;
     Ok(format!(
         "[workspace_policy]\nquick_policy_digest = \"{quick}\"\nblacklist_digest = \"{blacklist}\""
     ))
@@ -163,6 +188,7 @@ pub fn final_line(args: &[std::ffi::OsString], reply: &serde_json::Value) -> Opt
 /// Exercise the agent tier through the ordinary request handler.
 ///
 /// Reports unavailable fixture custody, mode grants and changed registration as evidence.
+#[cfg(unix)]
 pub(crate) fn exercise_agent(owner_home: &Path, registration: &Registration) -> Value {
     agent_exercise::measure(owner_home, registration)
 }
@@ -215,7 +241,7 @@ impl RequestWait {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effect);
     }
 
-    pub(crate) fn new(stream: &UnixStream) -> io::Result<Self> {
+    pub(crate) fn new(stream: &Socket) -> io::Result<Self> {
         let cap_ms = MAX_LOCK_WAIT_CREDIT_MS;
         #[cfg(test)]
         let cap_ms = WAIT_CREDIT_CAP
@@ -283,7 +309,7 @@ impl RequestWait {
         mut self,
         start: lifetime::Start,
         full_close: bool,
-        stream: &UnixStream,
+        stream: &Socket,
     ) -> io::Result<Self> {
         self.lifetime = Some(lifetime::Lifetime::new(start, stream, full_close)?);
         Ok(self)
@@ -551,6 +577,7 @@ impl RequestWait {
 }
 
 /// Observe admission locks without waiting or claiming that later arrivals are excluded.
+#[cfg(unix)]
 pub(crate) fn restart_probe(home: &Path, loop_name: &str) -> Result<Value, LaneError> {
     use nix::fcntl::{Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2};
     let owner = nix::unistd::Uid::effective().as_raw();
@@ -599,6 +626,50 @@ pub(crate) fn restart_probe(home: &Path, loop_name: &str) -> Result<Value, LaneE
             Err((_, error)) => {
                 return Err(LaneError::input("door-restart-refusal", error.to_string()));
             }
+        }
+    }
+    busy.sort();
+    let checked_locks = held.len() + busy.len();
+    drop(held);
+    Ok(
+        json!({"status":if busy.is_empty() { "admission-idle" } else { "request-in-flight" },
+        "busy_locks":busy,"checked_locks":checked_locks,"reservation":false}),
+    )
+}
+
+/// Observe admission locks without waiting or claiming that later arrivals are excluded.
+///
+/// # Errors
+/// Refuses an unreadable configuration folder and a lock file that others can use.
+#[cfg(windows)]
+pub(crate) fn restart_probe(home: &Path, loop_name: &str) -> Result<Value, LaneError> {
+    use crate::held::{LockError, LockFile, LockMode};
+    let refusal = |detail: String| LaneError::input("door-restart-refusal", detail);
+    let directory = crate::home::pin_parent_beneath(
+        &home.join(".config/loops").join(loop_name),
+        home,
+        crate::account::caller(),
+    )?;
+    let owner = crate::held::current_owner().map_err(|error| refusal(error.to_string()))?;
+    let mut busy = Vec::new();
+    let mut held = Vec::new();
+    for entry in directory
+        .read_dir()
+        .map_err(|error| refusal(crate::host_refusal::detail(&error)))?
+    {
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("door-admission-") || name.strip_suffix(".lock").is_none() {
+            continue;
+        }
+        let probed = LockFile::open(&directory, name, &owner)
+            .map_err(LockError::from)
+            .and_then(|file| file.try_lock(LockMode::Exclusive));
+        match probed {
+            Ok(lock) => held.push(lock),
+            Err(LockError::Busy) => busy.push(name.to_owned()),
+            Err(LockError::Failed(error)) => return Err(refusal(format!("{name}: {error}"))),
         }
     }
     busy.sort();
@@ -675,9 +746,16 @@ impl AdmissionClock for RealAdmissionClock {
     }
 }
 
+/// One held admission lock.
+#[cfg(unix)]
+type AdmissionLock = nix::fcntl::Flock<File>;
+/// One held admission lock.
+#[cfg(windows)]
+type AdmissionLock = crate::held::HeldLock;
+
 // The service and host exercises share this inode; never unlink a lock on release.
 struct RequestGuard {
-    _held: Vec<nix::fcntl::Flock<File>>,
+    _held: Vec<AdmissionLock>,
     holder_key: (PathBuf, String, u32, &'static str),
     held_since: Instant,
 }
@@ -707,7 +785,7 @@ impl Drop for RequestGuard {
 // These locks count waiting workspace calls without retaining either admission
 // guard. Their names are separate from admission locks, which restart probes.
 struct WorkspaceWaitSlot {
-    _held: nix::fcntl::Flock<File>,
+    _held: AdmissionLock,
 }
 
 impl WorkspaceWaitSlot {
@@ -862,12 +940,13 @@ impl RequestGuard {
         }))
     }
 
+    #[cfg(unix)]
     fn acquire_lock(
         home: &Path,
         registration: &Registration,
         class: &str,
         shared: bool,
-    ) -> io::Result<Option<nix::fcntl::Flock<File>>> {
+    ) -> io::Result<Option<AdmissionLock>> {
         use nix::fcntl::{Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2};
         loop_home::validate_name(&registration.loop_name).map_err(io::Error::other)?;
         let owner = nix::unistd::Uid::effective().as_raw();
@@ -879,13 +958,7 @@ impl RequestGuard {
             owner,
         )
         .map_err(io::Error::other)?;
-        let name = if class.starts_with("workspace-wait-") {
-            format!("door-{}-{}.lock", class, registration.worker_uid)
-        } else if class.is_empty() {
-            format!("door-admission-{}.lock", registration.worker_uid)
-        } else {
-            format!("door-admission-{}-{class}.lock", registration.worker_uid)
-        };
+        let name = admission_lock_name(registration, class);
         let fd = openat2(
             &directory,
             Path::new(&name),
@@ -915,6 +988,51 @@ impl RequestGuard {
             Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(None),
             Err((_, error)) => Err(io::Error::from(error)),
         }
+    }
+
+    /// Take one admission lock without waiting. The lock file is created for the owner
+    /// alone, and one that others can use is refused.
+    #[cfg(windows)]
+    fn acquire_lock(
+        home: &Path,
+        registration: &Registration,
+        class: &str,
+        shared: bool,
+    ) -> io::Result<Option<AdmissionLock>> {
+        use crate::held::{LockError, LockFile, LockMode};
+        loop_home::validate_name(&registration.loop_name).map_err(io::Error::other)?;
+        let directory = crate::home::pin_parent_beneath(
+            &home.join(".config/loops").join(&registration.loop_name),
+            home,
+            crate::account::caller(),
+        )
+        .map_err(io::Error::other)?;
+        let owner = crate::held::current_owner()?;
+        let name = admission_lock_name(registration, class);
+        let mode = if shared {
+            LockMode::Shared
+        } else {
+            LockMode::Exclusive
+        };
+        let taken = LockFile::open_or_create(&directory, &name, &owner)
+            .map_err(LockError::from)
+            .and_then(|file| file.try_lock(mode));
+        match taken {
+            Ok(held) => Ok(Some(held)),
+            Err(LockError::Busy) => Ok(None),
+            Err(LockError::Failed(error)) => Err(error),
+        }
+    }
+}
+
+/// The file whose lock admits one class of a worker's requests.
+fn admission_lock_name(registration: &Registration, class: &str) -> String {
+    if class.starts_with("workspace-wait-") {
+        format!("door-{class}-{}.lock", registration.worker_uid)
+    } else if class.is_empty() {
+        format!("door-admission-{}.lock", registration.worker_uid)
+    } else {
+        format!("door-admission-{}-{class}.lock", registration.worker_uid)
     }
 }
 
@@ -1162,7 +1280,7 @@ impl Drop for PeerGuard {
     }
 }
 
-fn admit_peer(active: &Arc<AtomicUsize>, stream: &mut UnixStream) -> Option<PeerGuard> {
+fn admit_peer(active: &Arc<AtomicUsize>, stream: &mut Socket) -> Option<PeerGuard> {
     if active.fetch_add(1, Ordering::Relaxed) >= MAX_PEERS {
         active.fetch_sub(1, Ordering::Relaxed);
         if let Err(error) = frame_write_no_drain(
@@ -1181,15 +1299,19 @@ fn admit_peer(active: &Arc<AtomicUsize>, stream: &mut UnixStream) -> Option<Peer
 }
 
 pub(crate) mod compute;
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "door/compute_tests.rs"]
 mod compute_tests;
 pub(crate) mod retirement;
 mod transport;
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) use transport::Operation as RetirementOperation;
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) use transport::fixture_workspace_context_run;
+#[cfg(unix)]
 pub(crate) use transport::read_owner_leaf_optional;
 pub use transport::stub_call_stream;
 
@@ -1198,6 +1320,7 @@ pub use transport::stub_call_stream;
 /// # Errors
 ///
 /// Refuses a changed owner-private route without opening the named key.
+#[cfg(unix)]
 pub(crate) fn registered_route(
     directory: &impl AsFd,
     config: &Path,
@@ -1213,6 +1336,7 @@ pub(crate) fn registered_route(
 /// # Errors
 ///
 /// Refuses an unprotected registration or an absent or non-absolute node root.
+#[cfg(unix)]
 pub(crate) fn registered_node_root(
     directory: &impl AsFd,
     config: &Path,
@@ -1258,6 +1382,7 @@ pub enum Scope {
 
 mod workspace {
     use std::io::{self, Write as _};
+    #[cfg(unix)]
     use std::os::fd::OwnedFd;
 
     use execute_command::policy::DoorMode;
@@ -1269,7 +1394,9 @@ mod workspace {
     use crate::error::LaneError;
     use crate::requests::store::Store;
 
-    use super::{Registration, Scope};
+    use super::Registration;
+    #[cfg(unix)]
+    use super::Scope;
 
     /// A schema-three request bound to the owner-held reservation, before judgement.
     pub struct WorkspaceRequest {
@@ -1304,6 +1431,7 @@ mod workspace {
     /// never accepts the request's digest as a substitute for the protected grant.
     /// # Errors
     /// Refuses malformed wire, a missing grant or a changed run, worker or node.
+    #[cfg(unix)]
     pub fn workspace_request(
         runs: &OwnedFd,
         registration: &Registration,
@@ -1366,6 +1494,25 @@ mod workspace {
             grant,
             placement,
         })
+    }
+
+    /// Refuse to bind a request. A run record of this host names no worker number, so
+    /// nothing shows that the reservation belongs to the registered worker.
+    ///
+    /// # Errors
+    /// Always refuses, before the record or the wire is read.
+    #[cfg(windows)]
+    pub fn workspace_request(
+        _runs: &crate::held::HeldDir,
+        _registration: &Registration,
+        _owner: crate::account::Account,
+        _node: &str,
+        _wire: &[u8],
+    ) -> Result<WorkspaceRequest, LaneError> {
+        Err(crate::host_refusal::refused(
+            "door-service",
+            "a run record that names its worker",
+        ))
     }
 
     /// An allow bound to one exact request and to the custody that answered it.
@@ -1730,10 +1877,11 @@ impl Scope {
     }
 }
 
-fn frame_write(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
+fn frame_write(stream: &mut Socket, value: &Value) -> io::Result<()> {
     frame_write_until(stream, value, Instant::now() + PEER_DEADLINE)
 }
 
+#[cfg(unix)]
 fn write_all_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
         if Instant::now() >= deadline {
@@ -1760,12 +1908,28 @@ fn write_all_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant)
     Ok(())
 }
 
-fn frame_write_until(stream: &mut UnixStream, value: &Value, deadline: Instant) -> io::Result<()> {
+/// Write all bytes before the deadline. After a failed write the number of delivered
+/// bytes is unknown and the connection serves no further message.
+#[cfg(windows)]
+#[allow(clippy::needless_pass_by_ref_mut)] // the Unix sibling needs the exclusive borrow
+fn write_all_until(stream: &mut Socket, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() && !bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "door command deadline",
+        ));
+    }
+    stream.write_all(bytes, left)
+}
+
+fn frame_write_until(stream: &mut Socket, value: &Value, deadline: Instant) -> io::Result<()> {
     frame_write_checked(stream, value, deadline, true)
 }
 
 // A terminal frame gets the remaining request lifetime. Even at expiry one
 // nonblocking attempt can deliver the stop; waiting never renews the budget.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn frame_write_final(
     stream: &mut UnixStream,
@@ -1847,20 +2011,53 @@ fn frame_write_final(
     result
 }
 
+/// Write a terminal frame within the remaining request lifetime. One write carries the
+/// frame and its limit is the lifetime at its start: credit that other threads earn
+/// meanwhile does not extend it. An expired or unreadable lifetime leaves one attempt
+/// that does not wait.
+#[cfg(windows)]
+fn frame_write_final(
+    stream: &mut Socket,
+    value: &Value,
+    remaining: &dyn Fn() -> io::Result<Duration>,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(value)?;
+    if body.len() > FRAME_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "door frame is too long",
+        ));
+    }
+    let mut bytes = u32::try_from(body.len())
+        .map_err(io::Error::other)?
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(&body);
+    let result = stream.write_all(&bytes, remaining().unwrap_or_default());
+    if result.is_err() {
+        let _closed = lifetime::end_output(stream);
+    } else if value["status"] == 125 {
+        drain_refusal(stream);
+    }
+    result
+}
+
+#[cfg(unix)]
 #[cfg(test)]
 type FinalBlocked = std::cell::RefCell<Option<Box<dyn FnOnce(Duration)>>>;
 
+#[cfg(unix)]
 #[cfg(test)]
 thread_local! {
     static FINAL_BLOCKED: FinalBlocked = const { std::cell::RefCell::new(None) };
 }
 
-fn frame_write_no_drain(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
+fn frame_write_no_drain(stream: &mut Socket, value: &Value) -> io::Result<()> {
     frame_write_checked(stream, value, Instant::now() + PEER_DEADLINE, false)
 }
 
 fn frame_write_checked(
-    stream: &mut UnixStream,
+    stream: &mut Socket,
     value: &Value,
     deadline: Instant,
     drain_refusal: bool,
@@ -1884,6 +2081,26 @@ fn frame_write_checked(
     Ok(())
 }
 
+/// End the output and take what the peer still sends, so that it can read the refusal
+/// before its own write fails.
+#[cfg(windows)]
+#[allow(clippy::needless_pass_by_ref_mut)] // the Unix sibling needs the exclusive borrow
+fn drain_refusal(stream: &mut Socket) {
+    let _closed = lifetime::end_output(stream);
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let mut remaining = INPUT_LIMIT;
+    let mut buffer = [0_u8; 16 * 1024];
+    while remaining > 0 && Instant::now() < drain_deadline {
+        let left = drain_deadline.saturating_duration_since(Instant::now());
+        let amount = remaining.min(buffer.len());
+        match stream.read(&mut buffer[..amount], left) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => remaining -= read,
+        }
+    }
+}
+
+#[cfg(unix)]
 fn drain_refusal(stream: &mut UnixStream) {
     let _closed = stream.shutdown(Shutdown::Write);
     let drain_deadline = Instant::now() + Duration::from_millis(500);
@@ -1915,10 +2132,39 @@ fn drain_refusal(stream: &mut UnixStream) {
     }
 }
 
-fn frame_read(stream: &mut UnixStream) -> io::Result<Value> {
+fn frame_read(stream: &mut Socket) -> io::Result<Value> {
     frame_read_until(stream, Instant::now() + PEER_DEADLINE)
 }
 
+/// Fill the buffer before the deadline.
+#[cfg(windows)]
+#[allow(clippy::needless_pass_by_ref_mut)] // the Unix sibling needs the exclusive borrow
+fn read_exact_until(
+    stream: &mut Socket,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "door command deadline",
+            ));
+        }
+        let read = stream.read(bytes, left)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "door peer closed",
+            ));
+        }
+        bytes = &mut bytes[read..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn read_exact_until(
     stream: &mut UnixStream,
     mut bytes: &mut [u8],
@@ -1960,7 +2206,7 @@ fn read_exact_until(
     Ok(())
 }
 
-fn frame_read_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<Value> {
+fn frame_read_until(stream: &mut Socket, deadline: Instant) -> io::Result<Value> {
     let mut length = [0_u8; 4];
     read_exact_until(stream, &mut length, deadline)?;
     let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
@@ -1980,7 +2226,7 @@ fn frame_read_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<Va
 // limit is selected only after parsing the frame; schema two retains its old
 // limit even when the peer supplies a longer length prefix.
 fn request_frame_read_until(
-    stream: &mut UnixStream,
+    stream: &mut Socket,
     deadline: Instant,
 ) -> io::Result<(Value, Vec<u8>)> {
     let mut length = [0_u8; 4];
@@ -2005,8 +2251,9 @@ fn request_frame_read_until(
     Ok((value, bytes))
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -2029,9 +2276,11 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(cred.uid)
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 struct PeerUidMap(Vec<(u64, u64, u64)>);
 
+#[cfg(unix)]
 impl PeerUidMap {
     fn parse(source: &str, owner: u32, block: (u32, u32)) -> Result<Self, LaneError> {
         let mut ranges = Vec::new();
@@ -2101,6 +2350,7 @@ impl PeerUidMap {
     }
 }
 
+#[cfg(unix)]
 fn mapped_peer_uid(stream: &UnixStream, map: &PeerUidMap) -> io::Result<u32> {
     map.namespace_uid(peer_uid(stream)?).ok_or_else(|| {
         io::Error::new(
@@ -2116,6 +2366,7 @@ fn mapped_peer_uid(stream: &UnixStream, map: &PeerUidMap) -> io::Result<u32> {
 /// # Errors
 ///
 /// Refuses an unreadable peer, malformed frame, or a broken response channel.
+#[cfg(unix)]
 fn serve_one_captured(
     stream: &mut UnixStream,
     registration: &Registration,
@@ -2126,6 +2377,7 @@ fn serve_one_captured(
     serve_one_for_peer(stream, registration, peer)
 }
 
+#[cfg(unix)]
 fn serve_one_for_peer(
     stream: &mut UnixStream,
     registration: &Registration,
@@ -2135,6 +2387,7 @@ fn serve_one_for_peer(
     serve_one_for_peer_request(stream, registration, peer, &request)
 }
 
+#[cfg(unix)]
 fn serve_one_for_peer_request(
     stream: &mut UnixStream,
     registration: &Registration,
@@ -2355,8 +2608,9 @@ fn queue_reply(
     reply
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
-fn peer_disconnected(stream: &UnixStream) -> io::Result<bool> {
+pub(crate) fn peer_disconnected(stream: &UnixStream) -> io::Result<bool> {
     let mut descriptor = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLHUP | libc::POLLERR,
@@ -2368,6 +2622,13 @@ fn peer_disconnected(stream: &UnixStream) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0)
+}
+
+/// Whether the peer closed the connection entirely. The end of its input is no departure,
+/// and an end that cannot see the peer answers with an error, never "still there".
+#[cfg(windows)]
+fn peer_disconnected(stream: &Socket) -> io::Result<bool> {
+    stream.disconnected()
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -2402,6 +2663,7 @@ thread_local! {
     static REQUEST_READY: std::cell::RefCell<Option<RequestReadiness>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn wait_answer(store: &Store, id: &str, stream: &UnixStream, base_deadline: Instant) -> Answer {
     wait_answer_controlled(store, id, stream, base_deadline, None)
@@ -2410,7 +2672,7 @@ fn wait_answer(store: &Store, id: &str, stream: &UnixStream, base_deadline: Inst
 fn wait_answer_controlled(
     store: &Store,
     id: &str,
-    stream: &UnixStream,
+    stream: &Socket,
     base_deadline: Instant,
     control: Option<&RequestWait>,
 ) -> Answer {
@@ -2508,6 +2770,7 @@ fn wait_answer_controlled(
     }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn serve_request(
     stream: &mut UnixStream,
@@ -2657,6 +2920,7 @@ fn admission_failed_refusal(
     reply
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn root_refusal(
@@ -2680,7 +2944,7 @@ fn root_refusal(
 }
 
 fn root_refusal_at(
-    stream: &mut UnixStream,
+    stream: &mut Socket,
     registration: &Registration,
     peer: u32,
     request: &Value,
@@ -2831,7 +3095,7 @@ fn write_preflight_final(
 }
 
 fn announce_compute_deadline(
-    stream: &mut UnixStream,
+    stream: &mut Socket,
     registration: &Registration,
     peer: u32,
     request: &Value,
@@ -2917,6 +3181,7 @@ fn finish_stopped(
     Ok((reply, Vec::new()))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn serve_request_with_agent(
     stream: &mut UnixStream,
@@ -2949,6 +3214,7 @@ fn serve_request_with_agent(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn serve_request_with_agent_at(
     stream: &mut UnixStream,
@@ -2984,12 +3250,48 @@ fn serve_request_with_agent_at(
 }
 
 struct WorkspaceSocketContext<'a> {
-    runs: &'a OwnedFd,
-    config_directory: &'a OwnedFd,
-    owner: u32,
+    runs: &'a crate::held::HeldDir,
+    config_directory: &'a crate::held::HeldDir,
+    owner: crate::account::Account,
     wire: &'a [u8],
     judgement_wait_ms: u64,
     deadline_ms: u64,
+}
+
+impl WorkspaceSocketContext<'_> {
+    /// Read the protected policy tables that the request's grant names.
+    #[cfg(unix)]
+    fn tables(
+        &self,
+        request: &WorkspaceRequest,
+    ) -> Result<
+        (
+            execute_command::workspace::QuickPolicy,
+            execute_command::workspace::Blacklist,
+        ),
+        LaneError,
+    > {
+        workspace_tables::read(self.config_directory, self.owner, request)
+    }
+
+    /// Read the protected policy tables that the request's grant names. The owner is the
+    /// account of this process, which no context records.
+    #[cfg(windows)]
+    fn tables(
+        &self,
+        request: &WorkspaceRequest,
+    ) -> Result<
+        (
+            execute_command::workspace::QuickPolicy,
+            execute_command::workspace::Blacklist,
+        ),
+        LaneError,
+    > {
+        let owner = crate::held::current_owner().map_err(|error| {
+            LaneError::input("door-workspace-context-differs", error.to_string())
+        })?;
+        workspace_tables::read(self.config_directory, &owner, request)
+    }
 }
 
 fn workspace_deadline_announcement(
@@ -3088,7 +3390,7 @@ impl workspace_adapter::WorkspaceOutputSink for WorkspaceWorkerSink<'_> {
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_claimed_workspace(
-    _stream: &mut UnixStream,
+    _stream: &mut Socket,
     registration: &Registration,
     peer: u32,
     request: &WorkspaceRequest,
@@ -3373,7 +3675,7 @@ fn finish_waiting_without_run(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn serve_request_with_agent_at_context(
-    stream: &mut UnixStream,
+    stream: &mut Socket,
     registration: &Registration,
     peer: u32,
     request: &Value,
@@ -3543,8 +3845,7 @@ fn serve_request_with_agent_at_context(
                 route.authenticated_node().name(),
                 context.wire,
             )?;
-            let (quick, blacklist) =
-                workspace_tables::read(context.config_directory, context.owner, &request)?;
+            let (quick, blacklist) = context.tables(&request)?;
             let classification = execute_command::workspace::classify(
                 request.envelope(),
                 request.grant(),
@@ -3822,8 +4123,7 @@ fn serve_request_with_agent_at_context(
                     route.authenticated_node().name(),
                     context.wire,
                 )?;
-                let _tables =
-                    workspace_tables::read(context.config_directory, context.owner, &fresh)?;
+                let _tables = context.tables(&fresh)?;
                 if let Some(stop) = wait.stop(admission_deadline) {
                     completed_reply = Some(finish_waiting_without_run(
                         registration,
@@ -4925,6 +5225,7 @@ fn serve_request_with_agent_at_context(
 /// # Errors
 ///
 /// Refuses malformed frames, overlong input or a broken connection.
+#[cfg(unix)]
 pub fn serve_one(stream: &mut UnixStream, registration: &Registration) -> io::Result<Value> {
     serve_one_captured(stream, registration).map(|(reply, _input)| reply)
 }
@@ -4934,14 +5235,17 @@ pub fn serve_one(stream: &mut UnixStream, registration: &Registration) -> io::Re
 /// # Errors
 ///
 /// Refuses a failed bind or connection.
+#[cfg(unix)]
 pub fn serve_socket(socket: &Path, registration: &Registration) -> io::Result<(Value, Vec<u8>)> {
     let listener = UnixListener::bind(socket)?;
     let (mut stream, _) = listener.accept()?;
     serve_one_captured(&mut stream, registration)
 }
 
+#[cfg(unix)]
 struct BoundSocket<'a>(&'a crate::SocketSlot);
 
+#[cfg(unix)]
 impl Drop for BoundSocket<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.0.remove() {
@@ -4950,6 +5254,7 @@ impl Drop for BoundSocket<'_> {
     }
 }
 
+#[cfg(unix)]
 fn clear_stale_socket(slot: &crate::SocketSlot) -> Result<(), LaneError> {
     let Some(stat) = slot
         .metadata()
@@ -4970,6 +5275,7 @@ fn clear_stale_socket(slot: &crate::SocketSlot) -> Result<(), LaneError> {
         .map_err(|error| LaneError::operation("door-socket", error.to_string()))
 }
 
+#[cfg(unix)]
 fn bind_socket_slot(
     slot: &crate::SocketSlot,
     finalize: impl FnOnce(&UnixListener, &nix::sys::stat::FileStat) -> Result<(), LaneError>,
@@ -5000,6 +5306,7 @@ fn bind_socket_slot(
     Ok((listener, cleanup))
 }
 
+#[cfg(unix)]
 fn socket_group_child(
     owner_home: &Path,
     service: &Path,
@@ -5051,6 +5358,7 @@ fn socket_group_child(
     decode_socket_group_report(&output, owner, block)
 }
 
+#[cfg(unix)]
 fn decode_socket_group_report(
     output: &str,
     owner: u32,
@@ -5087,6 +5395,7 @@ fn decode_socket_group_report(
 /// # Errors
 ///
 /// Refuses malformed arguments, mismatched descriptors or a changed socket.
+#[cfg(unix)]
 pub fn run_socket_group_private(args: &[String]) -> Result<String, LaneError> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(LaneError::input(
@@ -5098,6 +5407,7 @@ pub fn run_socket_group_private(args: &[String]) -> Result<String, LaneError> {
     crate::launch::exercise_resources::map_bytes("uid_map")
 }
 
+#[cfg(unix)]
 fn socket_group_entry(
     args: &[String],
     stream: &impl AsFd,
@@ -5114,6 +5424,7 @@ fn socket_group_entry(
     private_set_socket_group(directory, &listener, group, device, inode, 0, fixture_view)
 }
 
+#[cfg(unix)]
 fn parse_socket_group_args(args: &[String]) -> Result<(u32, u64, u64), LaneError> {
     let [group, device, inode] = args else {
         return Err(LaneError::input(
@@ -5132,6 +5443,7 @@ fn parse_socket_group_args(args: &[String]) -> Result<(u32, u64, u64), LaneError
     Ok((group, device, inode))
 }
 
+#[cfg(unix)]
 fn private_set_socket_group(
     directory: OwnedFd,
     listener: &OwnedFd,
@@ -5222,6 +5534,7 @@ thread_local! {
     static FIXTURE_PRODUCTION_SETTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(unix)]
 fn completed_door_group(generation: &Value, loop_name: &str) -> Result<u32, LaneError> {
     const KEYS: [&str; 10] = [
         "schema",
@@ -5267,6 +5580,7 @@ fn completed_door_group(generation: &Value, loop_name: &str) -> Result<u32, Lane
 /// # Errors
 ///
 /// Refuses an absent installation, unprotected path, changed socket or service failure.
+#[cfg(unix)]
 pub fn run_service(loop_name: &str) -> Result<(), LaneError> {
     run_service_with_snapshot(loop_name, |home, name| {
         Store::open(home, name, true)?
@@ -5289,6 +5603,7 @@ fn heal_index_for_service(home: &Path, loop_name: &str) -> Result<Value, LaneErr
     outcome
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run_service_with_snapshot(
     loop_name: &str,
@@ -5465,12 +5780,7 @@ fn run_service_with_snapshot(
                 let uid = mapped_peer_uid(&stream, &peer_map)?;
                 let (request, request_wire) =
                     request_frame_read_until(&mut stream, started + PEER_DEADLINE)?;
-                let probe_run = transport::argument_bytes(&request).and_then(|args| {
-                    (args.len() == 2 && args[0] == b"door-shape-probe")
-                        .then(|| String::from_utf8(args[1].clone()).ok())
-                        .flatten()
-                });
-                let registration = probe_run
+                let registration = probe_run(&request)
                     .map_or_else(
                         || {
                             crate::launch::door_registration(
@@ -5548,6 +5858,14 @@ fn run_service_with_snapshot(
     Ok(())
 }
 
+/// The run that a shape probe names.
+fn probe_run(request: &Value) -> Option<String> {
+    let args = transport::argument_bytes(request)?;
+    (args.len() == 2 && args[0] == b"door-shape-probe")
+        .then(|| String::from_utf8(args[1].clone()).ok())
+        .flatten()
+}
+
 fn connection_refusal(error: &io::Error, started: Instant) -> Value {
     let mut reply = json!({"schema":2,"type":"final","status":125,
         "reason":"door-request-refusal","ref_check":"not-reached","stdin_bytes":0,"stdout_bytes":0,"stderr_bytes":0,
@@ -5568,7 +5886,11 @@ fn connection_refusal(error: &io::Error, started: Instant) -> Value {
 /// # Errors
 ///
 /// Refuses a failed connection, overlong argument list, or malformed response.
-pub fn stub_call(socket: &Path, args: &[std::ffi::OsString], input: &[u8]) -> io::Result<Value> {
+pub fn stub_call(
+    socket: &transport::Address,
+    args: &[std::ffi::OsString],
+    input: &[u8],
+) -> io::Result<Value> {
     transport::stub_call(socket, args, input)
 }
 
@@ -5577,6 +5899,7 @@ pub fn stub_call(socket: &Path, args: &[std::ffi::OsString], input: &[u8]) -> io
 /// # Errors
 ///
 /// Refuses an absent route, unsafe fixture directory, failed service call or mode move.
+#[cfg(unix)]
 pub(crate) fn exercise_mode_fixture(
     owner_home: &Path,
     registration: &Registration,
@@ -5680,8 +6003,10 @@ std::thread_local! {
     };
 }
 
+#[cfg(unix)]
 struct CatRunner;
 
+#[cfg(unix)]
 impl transport::Runner for CatRunner {
     fn spawn(
         &self,
@@ -5696,6 +6021,7 @@ impl transport::Runner for CatRunner {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_fixture_cat_runner<T>(f: impl FnOnce() -> T) -> T {
     struct Reset;
@@ -5709,6 +6035,7 @@ pub(crate) fn with_fixture_cat_runner<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn with_fixture_abort_after_bind<T>(f: impl FnOnce() -> T) -> T {
     struct Reset;
@@ -5722,6 +6049,7 @@ fn with_fixture_abort_after_bind<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn with_fixture_flag<T>(
     flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
@@ -5738,31 +6066,37 @@ fn with_fixture_flag<T>(
     f()
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_fixture_floor_refusal<T>(f: impl FnOnce() -> T) -> T {
     with_fixture_flag(&FIXTURE_FORCE_FLOOR_REFUSAL, f)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_wrong_floor_probe<T>(f: impl FnOnce() -> T) -> T {
     with_fixture_flag(&FIXTURE_WRONG_FLOOR_PROBE, f)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_abort_after_relax<T>(f: impl FnOnce() -> T) -> T {
     with_fixture_flag(&FIXTURE_ABORT_AFTER_RELAX, f)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_restore_write_failure<T>(f: impl FnOnce() -> T) -> T {
     with_fixture_flag(&FIXTURE_FAIL_RESTORE_WRITE, f)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn fixture_fault_is(name: &str) -> bool {
     FIXTURE_HELPER_FAULT.with(|selected| *selected.borrow() == Some(name))
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn with_fixture_helper_fault<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     struct Reset;
@@ -5776,6 +6110,7 @@ pub(crate) fn with_fixture_helper_fault<T>(name: &'static str, f: impl FnOnce() 
     f()
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn exercise_mode_fixture_with(
     owner_home: &Path,
@@ -6141,6 +6476,7 @@ fn exercise_mode_fixture_with(
     )
 }
 
+#[cfg(unix)]
 struct FixtureSocketGuard {
     parent: std::os::fd::OwnedFd,
     name: String,
@@ -6148,6 +6484,7 @@ struct FixtureSocketGuard {
     closed: bool,
 }
 
+#[cfg(unix)]
 struct ObservedFixtureRunner {
     inner: Arc<dyn transport::Runner>,
     store: Store,
@@ -6159,6 +6496,7 @@ struct ObservedFixtureRunner {
     force_absent: bool,
 }
 
+#[cfg(unix)]
 impl transport::Runner for ObservedFixtureRunner {
     fn spawn(
         &self,
@@ -6194,6 +6532,7 @@ impl transport::Runner for ObservedFixtureRunner {
     }
 }
 
+#[cfg(unix)]
 impl FixtureSocketGuard {
     fn close(&mut self) -> Result<(), LaneError> {
         if let Some(slot) = self.slot.take() {
@@ -6212,6 +6551,7 @@ impl FixtureSocketGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FixtureSocketGuard {
     fn drop(&mut self) {
         if !self.closed {
@@ -6227,6 +6567,7 @@ impl Drop for FixtureSocketGuard {
     }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn fixture_mode_call(
     owner_home: &Path,
@@ -6247,9 +6588,11 @@ fn fixture_mode_call(
     )
 }
 
+#[cfg(unix)]
 const EXERCISE_ADMISSION_REFUSAL: &str = "exercise-door-admission-unmeasured";
 
 // The exercise retries a refused fixture admission for two seconds.
+#[cfg(unix)]
 const EXERCISE_RETRY_WINDOW: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
@@ -6263,20 +6606,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(unix)]
 #[cfg(not(test))]
 const fn exercise_retry_window() -> Duration {
     EXERCISE_RETRY_WINDOW
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn exercise_retry_window() -> Duration {
     EXERCISE_RETRY_HANG.with(|hang| hang.get().unwrap_or(EXERCISE_RETRY_WINDOW))
 }
 
+#[cfg(unix)]
 pub(crate) fn exercise_admission_unmeasured(kind: &str) -> bool {
     matches!(kind, EXERCISE_ADMISSION_REFUSAL | "door-mode-floor-refusal")
 }
 
+#[cfg(unix)]
 #[allow(clippy::needless_pass_by_value)]
 fn fixture_agent_call(
     owner_home: &Path,
@@ -6316,6 +6663,7 @@ fn fixture_agent_call(
     }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn fixture_agent_call_once(
     owner_home: &Path,
@@ -6574,9 +6922,15 @@ fn fixture_agent_call_once(
     )
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod startup_tests;
 
+#[cfg(windows)]
+#[cfg(test)]
+mod windows_tests;
+
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     include!("door/concurrent_tests.rs");

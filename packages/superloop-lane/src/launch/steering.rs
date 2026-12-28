@@ -1,14 +1,28 @@
 //! Bind a service delivery to a protected worker reservation before resume.
-use super::{lock_mailbox, publish_reservation, read_reservation, reservation_path};
+#[cfg(unix)]
+use super::{lock_mailbox, publish_reservation};
+use super::{read_reservation, reservation_path};
+use crate::account::Account;
+#[cfg(windows)]
+use crate::host_refusal::detail;
 use crate::{build, error::LaneError, home, plan::Plan};
+#[cfg(unix)]
 use loop_home::mail::steering::{BindingCustody, BindingSelection, BindingSession};
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
+use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir};
 
 pub struct Request {
     pub loop_name: String,
@@ -49,7 +63,49 @@ impl Request {
         })
     }
 }
+#[cfg(unix)]
 pub(super) const MISSING_REPLY_BINDING: &str = "reply has no verified mail binding; bind-reply LOOP RUN --step STEP --delivery UTC_INSTANT before settlement";
+/// The refusal names no command, because this host refuses `bind-reply`.
+#[cfg(windows)]
+pub(super) const MISSING_REPLY_BINDING: &str =
+    "reply has no verified mail binding, and this host keeps no mail store that gives one";
+
+/// The names in an inbox that is reached beneath the held home without a link.
+#[cfg(unix)]
+fn inbox_names(owner_home: &Path, relative: &Path) -> Result<Vec<OsString>, LaneError> {
+    let home = File::open(owner_home).map_err(failure)?;
+    let inbox = File::from(
+        nix::fcntl::openat2(
+            &home,
+            relative,
+            nix::fcntl::OpenHow::new()
+                .flags(
+                    nix::fcntl::OFlag::O_RDONLY
+                        | nix::fcntl::OFlag::O_DIRECTORY
+                        | nix::fcntl::OFlag::O_CLOEXEC,
+                )
+                .resolve(
+                    nix::fcntl::ResolveFlag::RESOLVE_BENEATH
+                        | nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS,
+                ),
+        )
+        .map_err(failure)?,
+    );
+    std::fs::read_dir(format!("/proc/self/fd/{}", inbox.as_raw_fd()))
+        .map_err(failure)?
+        .map(|entry| entry.map(|entry| entry.file_name()).map_err(failure))
+        .collect()
+}
+
+/// The names in an inbox that is reached beneath the held home without a link.
+#[cfg(windows)]
+fn inbox_names(owner_home: &Path, relative: &Path) -> Result<Vec<OsString>, LaneError> {
+    Dir::open_root_with(owner_home, Access::Traverse)
+        .and_then(|home| home.open_dir(relative, Access::Read))
+        .and_then(|inbox| inbox.read_dir())
+        .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+        .map_err(|error| failure(detail(&error)))
+}
 
 /// List inbox names within the completed round's window without binding any delivery.
 /// The public binder verifies custody for whichever instant a session later chooses.
@@ -76,31 +132,10 @@ pub(super) fn round_reply_candidates(
     if start > end {
         return Err(failure("round window end precedes start"));
     }
-    let home = File::open(owner_home).map_err(failure)?;
     let relative = Path::new(".var/loops").join(loop_name).join("mail/inbox");
-    let inbox = File::from(
-        nix::fcntl::openat2(
-            &home,
-            &relative,
-            nix::fcntl::OpenHow::new()
-                .flags(
-                    nix::fcntl::OFlag::O_RDONLY
-                        | nix::fcntl::OFlag::O_DIRECTORY
-                        | nix::fcntl::OFlag::O_CLOEXEC,
-                )
-                .resolve(
-                    nix::fcntl::ResolveFlag::RESOLVE_BENEATH
-                        | nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS,
-                ),
-        )
-        .map_err(failure)?,
-    );
     let sender = format!("{loop_name}+{}", identity.name);
     let mut candidates = Vec::new();
-    for entry in
-        std::fs::read_dir(format!("/proc/self/fd/{}", inbox.as_raw_fd())).map_err(failure)?
-    {
-        let name = entry.map_err(failure)?.file_name();
+    for name in inbox_names(owner_home, &relative)? {
         let Some((who, instant)) = name
             .to_str()
             .and_then(|name| name.strip_suffix(".letter"))
@@ -117,11 +152,11 @@ pub(super) fn round_reply_candidates(
         if who != sender {
             continue;
         }
-        let Ok(delivery) = loop_home::mail::instant::Instant::parse(instant) else {
+        let Ok(delivery) = loop_home::mail::instant::Instant::from_component(instant) else {
             continue;
         };
         if delivery >= *start && delivery <= *end {
-            candidates.push(instant.to_owned());
+            candidates.push(delivery.to_string());
         }
     }
     candidates.sort_unstable();
@@ -130,6 +165,7 @@ pub(super) fn round_reply_candidates(
     )
 }
 
+#[cfg(unix)]
 pub(super) fn late_reply_allowed(record: &Value, step: &str, reply: bool) -> bool {
     reply
         && record["phase"] == "failed"
@@ -190,16 +226,8 @@ pub(super) fn retained_letter(plan: &Plan, record: &Value) -> Result<Vec<u8>, La
         .driver_dir
         .parent()
         .ok_or_else(|| failure("runs root absent"))?;
-    let loop_uid = super::recorded_loop_uid(record)?;
-    if loop_uid != crate::plan::loop_uid(&plan.document)? {
-        return Err(failure("recorded loop identity differs"));
-    }
-    let directory = binding_directory(root, &plan.driver_dir, loop_uid)?;
-    let file = evidence_file(&directory, step, BindingSelection::InboundVerify, loop_uid)?;
-    let mut bytes = Vec::new();
-    file.take(loop_home::mail::journal::MAX_LETTER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(failure)?;
+    let account = recorded_account(plan, record)?;
+    let bytes = retained_bytes(root, plan, step, account)?;
     if bytes.len() as u64 > loop_home::mail::journal::MAX_LETTER_BYTES
         || binding["bytes"].as_u64() != Some(bytes.len() as u64)
         || binding["evidence_digest"] != build::sha256_bytes(&bytes, &plan.driver_dir)?
@@ -212,14 +240,71 @@ pub(super) fn retained_letter(plan: &Plan, record: &Value) -> Result<Vec<u8>, La
     Ok(bytes)
 }
 
+/// The account that the record and the plan name for the run's directory.
+#[cfg(unix)]
+fn recorded_account(plan: &Plan, record: &Value) -> Result<Account, LaneError> {
+    let loop_uid = super::recorded_loop_uid(record)?;
+    if loop_uid != crate::plan::loop_uid(&plan.document)? {
+        return Err(failure("recorded loop identity differs"));
+    }
+    Ok(loop_uid)
+}
+
+/// The account of the run's directory. No loop has an identity of its own here.
+#[cfg(windows)]
+const fn recorded_account(_plan: &Plan, record: &Value) -> Result<Account, LaneError> {
+    super::follow::round_account(record)
+}
+
+/// Read the letter beside the round. One byte beyond the bound shows an excess.
+#[cfg(unix)]
+fn retained_bytes(
+    root: &Path,
+    plan: &Plan,
+    step: &str,
+    account: Account,
+) -> Result<Vec<u8>, LaneError> {
+    let directory = binding_directory(root, &plan.driver_dir, account)?;
+    let file = evidence_file(&directory, step, BindingSelection::InboundVerify, account)?;
+    let mut bytes = Vec::new();
+    file.take(loop_home::mail::journal::MAX_LETTER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failure)?;
+    Ok(bytes)
+}
+
+/// Read the letter beside the round, which only the owner can access.
+#[cfg(windows)]
+fn retained_bytes(
+    root: &Path,
+    plan: &Plan,
+    step: &str,
+    account: Account,
+) -> Result<Vec<u8>, LaneError> {
+    let path = evidence(plan, step);
+    let name = path
+        .file_name()
+        .ok_or_else(|| failure("evidence name absent"))?;
+    let directory =
+        home::pin_loop_round(root, &plan.driver_dir, crate::account::caller(), account)?;
+    let file = directory
+        .open_file(Path::new(name), Access::Read)
+        .map_err(|error| failure(detail(&error)))?;
+    let limit = usize::try_from(loop_home::mail::journal::MAX_LETTER_BYTES).unwrap_or(usize::MAX);
+    let policy = crate::pinned::private_policy(account, 0o600)?;
+    crate::pinned::read_held(file, &path, &policy, limit).map_err(|error| failure(error.detail))
+}
+
 /// Verify and pin a delivered own-loop brief, then publish its reservation binding.
 ///
 /// # Errors
 /// Refuses an unavailable delivery, changed worker or conflicting step binding.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &Request, reply: bool) -> Result<Value, LaneError> {
     run_from(owner_home, request, reply, (Path::new("/"), 0, None))
 }
 
+#[cfg(unix)]
 #[doc(hidden)]
 /// Run the public binding body beneath an explicitly supplied host root.
 /// The normal command selects `/`, uid zero and its current executable.
@@ -317,6 +402,7 @@ pub fn run_from(
 ///
 /// # Errors
 /// Refuses a moved inbox entry, forged principal, changed bytes or private entry failure.
+#[cfg(unix)]
 pub(super) fn verify(
     owner_home: &Path,
     plan: &Plan,
@@ -337,6 +423,7 @@ pub(super) fn verify(
         host,
     )
 }
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn verify_kind(
     owner_home: &Path,
@@ -406,6 +493,7 @@ fn verify_kind(
     Ok(binding)
 }
 
+#[cfg(unix)]
 fn binding_argv(
     exe: String,
     record: &Value,
@@ -440,6 +528,7 @@ fn binding_argv(
     Ok(argv)
 }
 
+#[cfg(unix)]
 const fn selected_mode(reply: bool, verify_only: bool) -> BindingSelection {
     if reply {
         BindingSelection::Reply
@@ -450,6 +539,7 @@ const fn selected_mode(reply: bool, verify_only: bool) -> BindingSelection {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn private_selected(
     custody: BindingCustody,
     request: &Request,
@@ -500,6 +590,7 @@ pub(super) fn private_selected(
 }
 
 // Borrowing the session makes releasing the receipt lease before publication impossible.
+#[cfg(unix)]
 fn publish_evidence(
     session: &BindingSession,
     file: &mut File,
@@ -526,6 +617,7 @@ fn publish_evidence(
 
 // Binding admission needs the authorized destination, not rebuilt container argv.
 // Both settings and registry reads use the receiver-activated configuration snapshot.
+#[cfg(unix)]
 fn reply_driver(home: &Path, loop_name: &str, run: &str) -> Result<PathBuf, LaneError> {
     crate::read_worker_settings(home, loop_name)?.validate_grant(home, loop_name)?;
     let registry = crate::read_plan_registry(home)?;
@@ -539,6 +631,7 @@ fn reply_driver(home: &Path, loop_name: &str, run: &str) -> Result<PathBuf, Lane
     Ok(root.join(run))
 }
 
+#[cfg(unix)]
 fn binding_directory(
     root: &Path,
     driver: &Path,
@@ -547,6 +640,7 @@ fn binding_directory(
     home::pin_loop_round(root, driver, Uid::effective().as_raw(), loop_uid)
 }
 
+#[cfg(unix)]
 fn binding_record(root: &Path, loop_name: &str, run: &str) -> Result<Value, LaneError> {
     let record = read_reservation(&reservation_path(root, run))?
         .ok_or_else(|| failure("reservation absent"))?;
@@ -556,6 +650,7 @@ fn binding_record(root: &Path, loop_name: &str, run: &str) -> Result<Value, Lane
     Ok(record)
 }
 
+#[cfg(unix)]
 fn evidence_file(
     directory: &std::os::fd::OwnedFd,
     step: &str,
@@ -646,6 +741,7 @@ mod tests {
     /// # Panics
     /// Panics if reservation or evidence reads follow a replacement after activation.
     /// ´test:unit:reply-private-reads-retain-received-runs´
+    #[cfg(unix)]
     #[test]
     fn reply_private_reads_retain_received_runs() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -682,6 +778,7 @@ mod tests {
     }
 
     /// ´test:unit:mail-launcher-preview-appends-verify-only´
+    #[cfg(unix)]
     #[test]
     fn mail_launcher_preview_appends_verify_only() {
         let record = json!({"loop":"alpha", "run":"R"});
@@ -746,7 +843,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod retained_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
@@ -876,6 +973,89 @@ mod retained_tests {
             error.detail.contains("loop directory uid"),
             "{}",
             error.line()
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use serde_json::{Value, json};
+
+    use super::{evidence, inbox_names, retained_letter};
+    use crate::build;
+    use crate::pinned::fixtures::{file, folder, junction, open_to_stranger, private, shared};
+    use crate::plan::Plan;
+
+    const LETTER: &[u8] = b"Continue the synthetic work.\n";
+
+    fn fixture() -> (tempfile::TempDir, Plan, Value) {
+        let root = tempfile::tempdir().expect("runs root");
+        let run = folder(root.path(), "r", &private().for_subtree());
+        let plan = Plan {
+            home: root.path().join("worker"),
+            driver_dir: run,
+            letter: std::path::PathBuf::new(),
+            document: json!({}),
+        };
+        let record = json!({"active_round":"review","letter_source":evidence(&plan, "review"),
+            "model_selection":{"model":"gpt-6-sol","effort":"high"},
+            "mail":[{"step":"review","bytes":LETTER.len(),
+                "evidence_digest":build::sha256_bytes(LETTER, root.path()).expect("digest")}]});
+        (root, plan, record)
+    }
+
+    /// ´test:unit:windows-retained-letter-needs-the-owners-rule-and-one-name´
+    #[test]
+    fn windows_retained_letter_needs_the_owners_rule_and_one_name() {
+        let (root, plan, record) = fixture();
+        let path = evidence(&plan, "review");
+        let refusal = || {
+            let error = retained_letter(&plan, &record).expect_err("refused letter");
+            (error.status, error.kind)
+        };
+        let refused = (2, "mail-delivery");
+        let place = |policy: &_| file(&plan.driver_dir, "mail-review.txt", policy, LETTER);
+        assert_eq!(refusal(), refused);
+
+        place(&shared());
+        assert_eq!(refusal(), refused);
+        std::fs::remove_file(&path).expect("remove shared letter");
+
+        place(&private());
+        assert_eq!(retained_letter(&plan, &record).expect("letter"), LETTER);
+        let second = root.path().join("second-name");
+        std::fs::hard_link(&path, &second).expect("second name");
+        assert_eq!(refusal(), refused);
+        std::fs::remove_file(second).expect("remove second name");
+        std::fs::write(&path, b"another letter").expect("other bytes");
+        assert_eq!(refusal(), refused);
+        std::fs::write(&path, LETTER).expect("first bytes");
+        retained_letter(&plan, &record).expect("letter again");
+        open_to_stranger(&path);
+        assert_eq!(refusal(), refused);
+
+        std::fs::remove_file(&path).expect("remove letter");
+        junction(&path, root.path());
+        assert_eq!(refusal(), refused);
+    }
+
+    /// ´test:unit:windows-inbox-is-listed-beneath-the-home-without-links´
+    #[test]
+    fn windows_inbox_is_listed_beneath_the_home_without_links() {
+        let fixture = tempfile::tempdir().expect("home");
+        let relative = std::path::Path::new(".var/loops/alpha/mail/inbox");
+        let mail = fixture.path().join(".var/loops/alpha/mail");
+        std::fs::create_dir_all(&mail).expect("mail folder");
+        inbox_names(fixture.path(), relative).expect_err("no inbox");
+        std::fs::create_dir(mail.join("other")).expect("another folder");
+        std::fs::write(mail.join("other/a.letter"), b"").expect("letter");
+        junction(&mail.join("inbox"), &mail.join("other"));
+        inbox_names(fixture.path(), relative).expect_err("a linked inbox");
+        std::fs::remove_dir(mail.join("inbox")).expect("remove link");
+        std::fs::rename(mail.join("other"), mail.join("inbox")).expect("inbox");
+        assert_eq!(
+            inbox_names(fixture.path(), relative).expect("inbox"),
+            ["a.letter"]
         );
     }
 }

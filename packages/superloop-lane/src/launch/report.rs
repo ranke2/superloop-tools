@@ -3,17 +3,41 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::io::Read as _;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
+#[cfg(windows)]
+use std::{ffi::OsStr, os::windows::io::AsHandle as _};
 
+#[cfg(unix)]
 use nix::fcntl::AtFlags;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat, fstatat};
-use nix::unistd::{Uid, UnlinkatFlags, unlinkat};
+#[cfg(unix)]
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    dir::{Access, FileIdentity, Kind, identity},
+    publish::{self, Existing, PublishError},
+};
 
+use crate::account::{Account, caller};
+#[cfg(windows)]
+use crate::door_node::lock_loop_config;
+use crate::held::{HeldDir, exists_no_follow};
+#[cfg(windows)]
+use crate::host_refusal::detail;
+#[cfg(unix)]
+use crate::install::lock_loop_config;
+#[cfg(windows)]
+use crate::pinned::{private_policy, read_held};
 use crate::{error::LaneError, home, plan::Plan, valid_run_name};
 
 use super::{checkout, follow::recorded_directory, letters::valid_step};
@@ -21,30 +45,52 @@ use super::{checkout, follow::recorded_directory, letters::valid_step};
 pub(crate) const MAX_LAUNCH_REPORT_BYTES: u64 = 4_194_304;
 
 pub(crate) fn archive_preview(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
 ) -> Result<Value, LaneError> {
     archive_source(runs, run, step).map(|(_, preview, _)| preview)
 }
 
-fn archive_source(
-    runs: &OwnedFd,
-    run: &str,
-    step: Option<&str>,
-) -> Result<(File, Value, Vec<u8>), LaneError> {
-    let source = name(run, step)?;
+/// Open a failed report for its archive and name the time of its last change.
+#[cfg(unix)]
+fn open_archive_source(runs: &HeldDir, source: &str) -> Result<(File, i64, i64), LaneError> {
     let fd = openat2(
         runs,
-        source.as_str(),
+        source,
         OpenHow::new()
             .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
             .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
     )
     .map_err(|error| LaneError::input("launch-report", error.to_string()))?;
     let meta = fstat(&fd).map_err(|error| LaneError::input("launch-report", error.to_string()))?;
+    Ok((File::from(fd), meta.st_mtime, meta.st_mtime_nsec))
+}
+
+/// Open a failed report for its archive and name the time of its last change.
+#[cfg(windows)]
+fn open_archive_source(runs: &HeldDir, source: &str) -> Result<(File, u64, u32), LaneError> {
+    let refusal = |reason: String| LaneError::input("launch-report", reason);
+    let file = runs
+        .open_file(Path::new(source), Access::Read)
+        .map_err(|error| refusal(detail(&error)))?;
+    let changed = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_err(|error| refusal(error.to_string()))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| refusal(error.to_string()))?;
+    Ok((file, changed.as_secs(), changed.subsec_nanos()))
+}
+
+fn archive_source(
+    runs: &HeldDir,
+    run: &str,
+    step: Option<&str>,
+) -> Result<(File, Value, Vec<u8>), LaneError> {
+    let source = name(run, step)?;
+    let (mut file, seconds, nanoseconds) = open_archive_source(runs, &source)?;
     let mut bytes = Vec::new();
-    let mut file = File::from(fd);
     (&mut file)
         .take(MAX_LAUNCH_REPORT_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -59,10 +105,7 @@ fn archive_source(
     for byte in Sha256::digest(&bytes) {
         let _written = write!(digest, "{byte:02x}");
     }
-    let target = format!(
-        "{source}.failed-unix-{}-{}-{digest}",
-        meta.st_mtime, meta.st_mtime_nsec
-    );
+    let target = format!("{source}.failed-unix-{seconds}-{nanoseconds}-{digest}");
     Ok((
         file,
         serde_json::json!({"source":source,"target":target,"sha256":digest}),
@@ -70,13 +113,19 @@ fn archive_source(
     ))
 }
 
-fn rename_archive(runs: &OwnedFd, held: &File, archive: &Value) -> Result<(), LaneError> {
+fn rename_archive(runs: &HeldDir, held: &File, archive: &Value) -> Result<(), LaneError> {
     let source = archive["source"]
         .as_str()
         .ok_or_else(|| LaneError::input("launch-report", "archive source is absent"))?;
     let target = archive["target"]
         .as_str()
         .ok_or_else(|| LaneError::input("launch-report", "archive target is absent"))?;
+    move_archive(runs, held, source, target)
+}
+
+/// Move the report that `held` opened to its archive name, which must be free.
+#[cfg(unix)]
+fn move_archive(runs: &HeldDir, held: &File, source: &str, target: &str) -> Result<(), LaneError> {
     let opened =
         fstat(held).map_err(|error| LaneError::input("launch-report", error.to_string()))?;
     let current = fstatat(runs, source, AtFlags::AT_SYMLINK_NOFOLLOW)
@@ -89,6 +138,64 @@ fn rename_archive(runs: &OwnedFd, held: &File, archive: &Value) -> Result<(), La
     }
     renameat2(runs, source, runs, target, RenameFlags::RENAME_NOREPLACE)
         .map_err(|error| LaneError::operation("launch-report", format!("{target}: {error}")))
+}
+
+/// Move the report that `held` opened to its archive name, which must be free.
+#[cfg(windows)]
+fn move_archive(runs: &HeldDir, held: &File, source: &str, target: &str) -> Result<(), LaneError> {
+    let refusal = |reason| LaneError::input("launch-report", reason);
+    let (opened, current) = identities(runs, held, source).map_err(refusal)?;
+    if opened != current {
+        return Err(refusal("failed recovery report identity changed".into()));
+    }
+    rename_report(runs, source, target, Existing::Refuse)
+        .map_err(|reason| LaneError::operation("launch-report", format!("{target}: {reason}")))
+}
+
+/// The identities of an opened report and of the object that has its name.
+#[cfg(windows)]
+fn identities(
+    runs: &HeldDir,
+    held: &File,
+    name: &str,
+) -> Result<(FileIdentity, FileIdentity), String> {
+    let current = runs
+        .open_file(Path::new(name), Access::Traverse)
+        .map_err(|error| detail(&error))?;
+    let of = |file: &File| identity(file.as_handle()).map_err(|error| detail(&error));
+    Ok((of(held)?, of(&current)?))
+}
+
+#[cfg(windows)]
+fn rename_report(
+    runs: &HeldDir,
+    source: &str,
+    target: &str,
+    existing: Existing,
+) -> Result<(), String> {
+    crate::held::publish_waiting(runs, OsStr::new(source), OsStr::new(target), existing)
+        .map(drop)
+        .map_err(|error: PublishError| detail(&error))
+}
+
+/// Write the bytes under a temporary name with the owner's rule alone and give them their
+/// final name. A failure leaves no temporary file.
+///
+/// The rename requests write-through; that is no proof of survival.
+#[cfg(windows)]
+fn place_report(
+    runs: &HeldDir,
+    temporary: &str,
+    final_name: &str,
+    bytes: &[u8],
+    existing: Existing,
+) -> Result<(), String> {
+    let policy = private_policy(Account::Owner, 0o600).map_err(|error| error.line())?;
+    publish::stage(runs, OsStr::new(temporary), bytes, &policy).map_err(|error| detail(&error))?;
+    rename_report(runs, temporary, final_name, existing).inspect_err(|_| {
+        // The name is free already when only the last flush failed.
+        drop(runs.remove(OsStr::new(temporary), Kind::File));
+    })
 }
 
 pub(crate) fn round_dir(
@@ -133,7 +240,7 @@ pub(crate) fn name(run: &str, step: Option<&str>) -> Result<String, LaneError> {
 ///
 /// Refuses an invalid name, oversized report, or incomplete publication.
 pub(crate) fn publish(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
     report: &Value,
@@ -142,7 +249,7 @@ pub(crate) fn publish(
 }
 
 pub(crate) fn publish_replacing(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
     report: &Value,
@@ -158,7 +265,7 @@ pub(crate) fn publish_replacing(
         ));
     }
     if let Some(prior) = prior {
-        if read_bound(runs, run, step, Uid::effective().as_raw())? != *prior {
+        if read_bound(runs, run, step, caller())? != *prior {
             return Err(LaneError::input(
                 "launch-report",
                 "failed recovery report changed",
@@ -180,9 +287,34 @@ pub(crate) fn publish_replacing(
         .map_err(|error| LaneError::operation("launch-report", error.to_string()))?
         .as_nanos();
     let temporary = format!(".report-tmp={}-{nanos}.tmp", std::process::id());
+    place_new_report(runs, &temporary, &final_name, &bytes)
+}
+
+/// Write a new report under a temporary name and give it its final name, which must be
+/// free.
+#[cfg(windows)]
+fn place_new_report(
+    runs: &HeldDir,
+    temporary: &str,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), LaneError> {
+    place_report(runs, temporary, final_name, bytes, Existing::Refuse)
+        .map_err(|reason| LaneError::operation("launch-report", format!("{final_name}: {reason}")))
+}
+
+/// Write a new report under a temporary name and give it its final name, which must be
+/// free.
+#[cfg(unix)]
+fn place_new_report(
+    runs: &HeldDir,
+    temporary: &str,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), LaneError> {
     let fd = openat2(
         runs,
-        temporary.as_str(),
+        temporary,
         OpenHow::new()
             .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
             .mode(nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)
@@ -190,17 +322,17 @@ pub(crate) fn publish_replacing(
     )
     .map_err(|error| LaneError::operation("launch-report", format!("{final_name}: {error}")))?;
     let mut file = File::from(fd);
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| LaneError::operation("launch-report", format!("{final_name}: {error}")))?;
     if let Err(error) = renameat2(
         runs,
-        temporary.as_str(),
+        temporary,
         runs,
-        final_name.as_str(),
+        final_name,
         RenameFlags::RENAME_NOREPLACE,
     ) {
-        let _ignored = unlinkat(runs, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
+        let _ignored = unlinkat(runs, temporary, UnlinkatFlags::NoRemoveDir);
         return Err(LaneError::operation(
             "launch-report",
             format!("{final_name}: {error}"),
@@ -220,38 +352,27 @@ pub(crate) fn publish_replacing(
 ///
 /// Refuses an invalid or occupied name or a failed descriptor lookup.
 pub(crate) fn require_unoccupied(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
 ) -> Result<String, LaneError> {
     let final_name = name(run, step)?;
-    match openat2(
-        runs,
-        final_name.as_str(),
-        OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    ) {
-        Ok(_) => {
-            return Err(LaneError::input(
-                "launch-report",
-                format!("{final_name}: report already exists"),
-            ));
-        }
-        Err(nix::errno::Errno::ENOENT) => {}
-        Err(error) => {
-            return Err(LaneError::input(
-                "launch-report",
-                format!("{final_name}: {error}"),
-            ));
-        }
+    match exists_no_follow(runs, &final_name) {
+        Ok(true) => Err(LaneError::input(
+            "launch-report",
+            format!("{final_name}: report already exists"),
+        )),
+        Ok(false) => Ok(final_name),
+        Err(error) => Err(LaneError::input(
+            "launch-report",
+            format!("{final_name}: {error}"),
+        )),
     }
-    Ok(final_name)
 }
 
 #[cfg(test)]
 pub(crate) fn finish(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
     report: Value,
@@ -260,7 +381,7 @@ pub(crate) fn finish(
 }
 
 pub(crate) fn finish_with_fallback(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
     report: Value,
@@ -277,6 +398,7 @@ pub(crate) fn finish_with_fallback(
     Ok(report)
 }
 
+#[cfg(unix)]
 fn no_candidate_recovery(
     settlement_allowed: bool,
     loop_name: &str,
@@ -292,7 +414,62 @@ fn no_candidate_recovery(
     }
 }
 
+/// Whether the last round of a record left the files that `settle` completes it from: the
+/// report in its recorded directory and no reply, whose delivery this host cannot verify.
+#[cfg(windows)]
+fn settles_without_reply(record: &Value, round: Option<&Value>, step: &str) -> bool {
+    let (Some(run), Some(directory)) = (
+        record["plan"]["driver_dir"].as_str(),
+        round.and_then(|round| round["driver_dir"].as_str()),
+    ) else {
+        return false;
+    };
+    let reply = Path::new(run).join(format!("reply-{step}.txt"));
+    matches!(std::fs::symlink_metadata(reply), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && Path::new(directory).join("run-report.txt").is_file()
+}
+
 /// Keep a readback refusal in the existing settlement object of the launch report.
+///
+/// This host refuses `bind-reply`, so the advice never prescribes it, and no candidate
+/// reply is ever searched. It names the preview of `settle` when the record admits one and
+/// the round left no reply but its report. The preview itself judges both.
+#[cfg(windows)]
+pub(crate) fn settlement_result(
+    result: &Result<String, LaneError>,
+    loop_name: &str,
+    run: &str,
+    step: &str,
+    record: &Value,
+) -> Result<Value, LaneError> {
+    let error = match result {
+        Ok(text) => return super::settlement_document(text),
+        Err(error) => error,
+    };
+    let round = record["rounds"].as_array().and_then(|rounds| rounds.last());
+    let (next, guidance) = if super::settle::recovery_record_basis(record, step).is_ok()
+        && settles_without_reply(record, round, step)
+    {
+        (
+            serde_json::json!(format!("settle {loop_name} {run} --round {step} --dry-run")),
+            "This host binds no reply; any delivered reply remains unverified. The round left no reply; preview its settlement with next_command and apply it with --expect-digest from preview_sha256.",
+        )
+    } else {
+        (
+            Value::Null,
+            "This host binds no reply; any delivered reply remains unverified. The saved state admits no settlement preview. Inspect recorded_cause in the launch report; no recovery command is prescribed.",
+        )
+    };
+    Ok(serde_json::json!({"state":"refused", "detail":error.line(),
+        "run_phase":record["phase"], "round_phase":round.map(|round| &round["phase"]),
+        "next_command":next, "recorded_cause":round.and_then(|round| round["settlement_error"].as_str()),
+        "guidance":guidance,
+        "window":null,"candidate_count":null,"candidate_deliveries":[],"candidate_commands":[],
+        "candidate_scan_error":null}))
+}
+
+/// Keep a readback refusal in the existing settlement object of the launch report.
+#[cfg(unix)]
 pub(crate) fn settlement_result(
     result: &Result<String, LaneError>,
     loop_name: &str,
@@ -535,7 +712,28 @@ fn unmeasured_publication() -> Value {
         "source_inode":null,"published_unix_ns":null})
 }
 
+/// The publication evidence of the last round, or the statement that its start recorded
+/// none. Only an absent value is unmeasured; a malformed one is an error.
+#[cfg(windows)]
+pub(crate) fn recorded_publication(record: &Value) -> Result<Value, LaneError> {
+    let last = record["rounds"].as_array().and_then(|rounds| rounds.last());
+    if last.is_some_and(|round| round["credential_publication"].is_null()) {
+        return Ok(unrecorded_publication());
+    }
+    credential_publication(record)
+}
+
+#[cfg(windows)]
+fn unrecorded_publication() -> Value {
+    serde_json::json!({"state":"unmeasured","reason":"the start recorded no publication",
+        "source_inode":null,"published_unix_ns":null})
+}
+
 fn valid_publication(value: &Value) -> bool {
+    #[cfg(windows)]
+    if *value == unrecorded_publication() {
+        return true;
+    }
     valid_measured_publication(value) || *value == unmeasured_publication()
 }
 
@@ -638,7 +836,34 @@ fn exact_shape(report: &Value, step: Option<&str>) -> bool {
     )
 }
 
-fn read_named(runs: &OwnedFd, name: &str, owner: u32) -> Result<(File, Vec<u8>, Value), LaneError> {
+/// Read one private file of the runs root, whose access rule names the owner alone.
+#[cfg(windows)]
+fn read_named(
+    runs: &HeldDir,
+    name: &str,
+    owner: Account,
+) -> Result<(File, Vec<u8>, Value), LaneError> {
+    let refusal = |reason: String| LaneError::input("read-launch-report", reason);
+    let file = runs
+        .open_file(Path::new(name), Access::Read)
+        .map_err(|error| refusal(format!("{name}: {}", detail(&error))))?;
+    let copy = file
+        .try_clone()
+        .map_err(|error| refusal(format!("{name}: {error}")))?;
+    let limit = usize::try_from(MAX_LAUNCH_REPORT_BYTES).unwrap_or(usize::MAX);
+    let bytes = read_held(copy, Path::new(name), &private_policy(owner, 0o600)?, limit)
+        .map_err(|error| refusal(error.detail))?;
+    let report =
+        serde_json::from_slice(&bytes).map_err(|error| refusal(format!("{name}: {error}")))?;
+    Ok((file, bytes, report))
+}
+
+#[cfg(unix)]
+fn read_named(
+    runs: &HeldDir,
+    name: &str,
+    owner: Account,
+) -> Result<(File, Vec<u8>, Value), LaneError> {
     let fd = openat2(
         runs,
         name,
@@ -680,10 +905,10 @@ fn read_named(runs: &OwnedFd, name: &str, owner: u32) -> Result<(File, Vec<u8>, 
 }
 
 pub(crate) fn read_bound(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
-    owner: u32,
+    owner: Account,
 ) -> Result<Value, LaneError> {
     let name = name(run, step)?;
     let (_, _, report) = read_named(runs, &name, owner)?;
@@ -713,21 +938,15 @@ pub(crate) fn read_bound(
 }
 
 pub(crate) fn present(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
     step: Option<&str>,
-    owner: u32,
+    owner: Account,
 ) -> Result<bool, LaneError> {
     let name = name(run, step)?;
-    match openat2(
-        runs,
-        name.as_str(),
-        OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    ) {
-        Ok(_) => read_bound(runs, run, step, owner).map(|_| true),
-        Err(nix::errno::Errno::ENOENT) => Ok(false),
+    match exists_no_follow(runs, &name) {
+        Ok(true) => read_bound(runs, run, step, owner).map(|_| true),
+        Ok(false) => Ok(false),
         Err(error) => Err(LaneError::input(
             "read-launch-report",
             format!("{name}: {error}"),
@@ -746,21 +965,34 @@ pub fn read(
     run: &str,
     step: Option<&str>,
 ) -> Result<Value, LaneError> {
-    let caller = Uid::effective().as_raw();
-    let (_, settings) = crate::load_plan_for_record(owner_home, loop_name, run, (caller, 0))?;
-    let root = settings
-        .runs_root
-        .as_deref()
-        .ok_or_else(|| LaneError::input("read-launch-report", "runs root is absent"))?;
-    let runs = home::verify_host_launch_root(Path::new("/"), owner_home, root, caller, 0)?;
-    let (record, _) = checkout::read_record_bound(&runs, run, caller)?;
+    let owner = caller();
+    let runs = held_runs(owner_home, loop_name, run)?;
+    let (record, _) = checkout::read_record_bound(&runs, run, owner)?;
     if record["loop"] != loop_name || record["run"] != run {
         return Err(LaneError::input(
             "read-launch-report",
             "reservation identity differs",
         ));
     }
-    read_bound(&runs, run, step, caller)
+    read_bound(&runs, run, step, owner)
+}
+
+/// Hold the runs root of a run whose paths its settings name.
+#[cfg(unix)]
+fn held_runs(owner_home: &Path, loop_name: &str, run: &str) -> Result<HeldDir, LaneError> {
+    let caller = caller();
+    let (_, settings) = crate::load_plan_for_record(owner_home, loop_name, run, (caller, 0))?;
+    let root = settings
+        .runs_root
+        .as_deref()
+        .ok_or_else(|| LaneError::input("read-launch-report", "runs root is absent"))?;
+    home::verify_host_launch_root(Path::new("/"), owner_home, root, caller, 0)
+}
+
+/// Hold the runs root of a run whose paths its settings name.
+#[cfg(windows)]
+fn held_runs(owner_home: &Path, loop_name: &str, run: &str) -> Result<HeldDir, LaneError> {
+    checkout::open_run(owner_home, loop_name, run).map(|(_, _, runs)| runs)
 }
 
 fn rewrite_refusal(detail: impl Into<String>) -> LaneError {
@@ -870,12 +1102,9 @@ fn journal_reports(
     Ok(())
 }
 
-fn report_inventory(
-    runs: &OwnedFd,
-    root: &Path,
-    loop_name: &str,
-    owner: u32,
-) -> Result<ReportInventory, LaneError> {
+/// The names in the runs root, at most 65536.
+#[cfg(unix)]
+fn runs_names(runs: &HeldDir) -> Result<BTreeSet<String>, LaneError> {
     let mut names = BTreeSet::new();
     for entry in std::fs::read_dir(format!("/proc/self/fd/{}", runs.as_raw_fd()))
         .map_err(|error| rewrite_refusal(error.to_string()))?
@@ -890,6 +1119,36 @@ fn report_inventory(
             .map_err(|_| rewrite_refusal("runs inventory name is not UTF-8"))?;
         names.insert(filename);
     }
+    Ok(names)
+}
+
+/// The names in the runs root, at most 65536.
+#[cfg(windows)]
+fn runs_names(runs: &HeldDir) -> Result<BTreeSet<String>, LaneError> {
+    let entries = runs
+        .read_dir()
+        .map_err(|error| rewrite_refusal(detail(&error)))?;
+    if entries.len() > 65_536 {
+        return Err(rewrite_refusal("runs inventory exceeds 65536 entries"));
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            entry
+                .name
+                .into_string()
+                .map_err(|_| rewrite_refusal("runs inventory name is not Unicode"))
+        })
+        .collect()
+}
+
+fn report_inventory(
+    runs: &HeldDir,
+    root: &Path,
+    loop_name: &str,
+    owner: Account,
+) -> Result<ReportInventory, LaneError> {
+    let names = runs_names(runs)?;
     let mut reports = ReportInventory::new();
     for filename in &names {
         if filename.starts_with(".report=")
@@ -902,7 +1161,7 @@ fn report_inventory(
         let active = filename
             .strip_prefix(".reservation-")
             .and_then(|part| part.strip_suffix(".json"));
-        let retired = super::census::retired_name(filename);
+        let retired = super::retire::retired_name(filename);
         if active.is_none() && !retired {
             continue;
         }
@@ -951,8 +1210,34 @@ fn converted_report(report: &Value, step: Option<&str>) -> Result<Option<Value>,
     Ok(Some(after))
 }
 
+/// Replace a report whose name still belongs to the opened file. The comparison and the
+/// rename are two steps, as on Linux; the exclusive lock of the runs root excludes every
+/// other writer of this program.
+#[cfg(windows)]
 fn replace_report(
-    runs: &OwnedFd,
+    runs: &HeldDir,
+    filename: &str,
+    held: &File,
+    after: &Value,
+) -> Result<(), LaneError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| rewrite_refusal(error.to_string()))?
+        .as_nanos();
+    let temporary = format!(".report-rewrite-{}-{nanos}.tmp", std::process::id());
+    let bytes = serde_json::to_vec(after).map_err(|error| rewrite_refusal(error.to_string()))?;
+    let (opened, current) = identities(runs, held, filename).map_err(rewrite_refusal)?;
+    if opened != current {
+        return Err(rewrite_refusal(
+            "report identity changed before replacement",
+        ));
+    }
+    place_report(runs, &temporary, filename, &bytes, Existing::Replace).map_err(rewrite_refusal)
+}
+
+#[cfg(unix)]
+fn replace_report(
+    runs: &HeldDir,
     filename: &str,
     held: &File,
     after: &Value,
@@ -1012,7 +1297,7 @@ pub fn rewrite(owner_home: &Path, loop_name: &str, dry_run: bool) -> Result<Valu
     loop_home::validate_name(loop_name).map_err(|error| rewrite_refusal(error.message()))?;
     let config = owner_home.join(".config/loops").join(loop_name);
     // Preview must exclude launchers too: a shared preview would race publication.
-    let _configuration = crate::install::lock_loop_config(&config, false)?;
+    let _configuration = lock_loop_config(&config, false)?;
     let settings =
         crate::settings::Settings::read_beneath(&config.join("workers.toml"), owner_home)?;
     settings.validate_grant(owner_home, loop_name)?;
@@ -1020,9 +1305,16 @@ pub fn rewrite(owner_home: &Path, loop_name: &str, dry_run: bool) -> Result<Valu
         .runs_root
         .as_deref()
         .ok_or_else(|| rewrite_refusal("runs_root absent"))?;
-    let owner = Uid::effective().as_raw();
+    let owner = caller();
+    #[cfg(unix)]
     let _verified = home::verify_host_launch_root(Path::new("/"), owner_home, root, owner, 0)?;
+    #[cfg(unix)]
     let runs = super::lock_runs_root(root, true, owner)?;
+    #[cfg(windows)]
+    let runs = home::pin_parent(root, owner)?;
+    // The lock is a file of its own here, not the directory.
+    #[cfg(windows)]
+    let _lock = super::lock_runs_root(root, true, owner)?;
     let inventory = report_inventory(&runs, root, loop_name, owner)?;
     let mut candidates = Vec::new();
     // Validate every report before the first write; retain only hashes and names.

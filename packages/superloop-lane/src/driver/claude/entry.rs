@@ -9,6 +9,13 @@ use super::{
 
 pub fn main(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     if matches!(arguments.as_slice(), [arg] if arg == "--runtime-contract") {
+        // The answer promises the boxed client, which needs a container runtime.
+        #[cfg(windows)]
+        return crate::host_refusal::exit(
+            "claude-lane --runtime-contract",
+            super::windows::BOXED_RUNTIME,
+        );
+        #[cfg(unix)]
         return if io::stdout().lock().write_all(b"boxed-runtime 1\n").is_ok() {
             ExitCode::SUCCESS
         } else {

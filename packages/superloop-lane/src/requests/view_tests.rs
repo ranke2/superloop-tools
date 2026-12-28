@@ -1,23 +1,39 @@
 //! Real owner protocol evidence for the request-lock view boundary.
+//!
+//! The items for Unix alone need an owner helper that commits, inside a rootless
+//! namespace. The Windows helper answers reads and refuses every commit, because its host
+//! declares no durability. The encoding of the exchanged rows is checked on both hosts.
+#[cfg(unix)]
 use super::super::{publication_tests, tests::Fixture};
 use super::*;
+#[cfg(unix)]
 use std::cell::RefCell;
 use std::io::Write as _;
 
+#[cfg(unix)]
 type CommitHook = Box<dyn FnOnce(&Store)>;
+#[cfg(unix)]
 type CommitInputHook = Box<dyn FnOnce(&mut Value)>;
+#[cfg(unix)]
 type ReadHook = Box<dyn FnOnce(&Client)>;
+#[cfg(unix)]
 type ReplyHook = Box<dyn FnOnce(&mut Value)>;
+#[cfg(unix)]
 thread_local! { static READ: RefCell<Option<ReadHook>> = const { RefCell::new(None) }; }
+#[cfg(unix)]
 thread_local! { static REPLY: RefCell<Option<ReplyHook>> = const { RefCell::new(None) }; }
+#[cfg(unix)]
 thread_local! { static COMMIT_INPUT: RefCell<Option<CommitInputHook>> = const { RefCell::new(None) }; }
+#[cfg(unix)]
 thread_local! { static SERVICE_BOUNDARIES: RefCell<Option<[Value; 4]>> = const { RefCell::new(None) }; }
+#[cfg(unix)]
 pub(super) fn before_owner_commit(input: &mut Value) {
     let hook = COMMIT_INPUT.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook(input);
     }
 }
+#[cfg(unix)]
 pub(super) fn capture_service_before(preview: &Value, candidate: &Collection, input: &Value) {
     SERVICE_BOUNDARIES.with(|slot| {
         if slot.borrow().is_some() {
@@ -30,6 +46,7 @@ pub(super) fn capture_service_before(preview: &Value, candidate: &Collection, in
         }
     });
 }
+#[cfg(unix)]
 pub(super) fn capture_service_boundaries(
     preview: &Value,
     candidate: &Collection,
@@ -47,26 +64,32 @@ pub(super) fn capture_service_boundaries(
         }
     });
 }
+#[cfg(unix)]
 pub(super) fn after_reply(reply: &mut Value) {
     let hook = REPLY.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook(reply);
     }
 }
+#[cfg(unix)]
 pub(super) fn after_read(client: &Client) {
     let hook = READ.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook(client);
     }
 }
+#[cfg(unix)]
 thread_local! { static COMMITTED: RefCell<Option<CommitHook>> = const { RefCell::new(None) }; }
+#[cfg(unix)]
 pub(super) fn after_commit(store: &Store) {
     let hook = COMMITTED.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook(store);
     }
 }
+#[cfg(unix)]
 struct Reset;
+#[cfg(unix)]
 impl Drop for Reset {
     fn drop(&mut self) {
         COMMITTED.with(|slot| slot.replace(None));
@@ -77,6 +100,7 @@ impl Drop for Reset {
     }
 }
 
+#[cfg(unix)]
 fn seed() -> (Fixture, Store, Client) {
     let fixture = Fixture::new();
     let store = publication_tests::provision(&fixture);
@@ -101,6 +125,7 @@ fn seed() -> (Fixture, Store, Client) {
 }
 
 /// ´test:unit:bound-channel-accepts-real-waiter-refusal´
+#[cfg(unix)]
 #[test]
 fn bound_channel_accepts_real_waiter_refusal() {
     if !publication_tests::in_namespace() {
@@ -132,6 +157,7 @@ fn bound_channel_accepts_real_waiter_refusal() {
 }
 
 /// ´test:unit:held-door-rows-supply-tokens-without-a-second-named-query´
+#[cfg(unix)]
 #[test]
 fn held_door_rows_supply_tokens_without_a_second_named_query() {
     if !publication_tests::in_namespace() {
@@ -174,6 +200,7 @@ fn held_door_rows_supply_tokens_without_a_second_named_query() {
 }
 
 /// ´test:unit:scoped-owner-command-completes-departed-row-outside-named-batch´
+#[cfg(unix)]
 #[test]
 fn scoped_owner_command_completes_departed_row_outside_named_batch() {
     if !publication_tests::in_namespace() {
@@ -231,6 +258,7 @@ fn scoped_owner_command_completes_departed_row_outside_named_batch() {
 }
 
 /// ´test:unit:changing-owner-command-works-with-more-than-scoped-limit-live-doors´
+#[cfg(unix)]
 #[test]
 fn changing_owner_command_works_with_more_than_scoped_limit_live_doors() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -279,9 +307,7 @@ fn changing_owner_command_works_with_more_than_scoped_limit_live_doors() {
     assert_eq!(row["rows"][0]["record"]["state"], "marked");
 }
 
-fn seed_compute(reason: &str) -> (Fixture, Store, Client) {
-    let fixture = Fixture::new();
-    let store = publication_tests::provision(&fixture);
+fn compute_intent(reason: &str) -> DoorRecord {
     let mut value =
         crate::requests::tests::waiting("R", "aa", 3000, crate::requests::Mode::Audit).into_value();
     let words = vec![
@@ -306,8 +332,16 @@ fn seed_compute(reason: &str) -> (Fixture, Store, Client) {
         "wrapper_wall_seconds":null,"wrapper_user_cpu_seconds":null,
         "wrapper_system_cpu_seconds":null,"preparation_wall_seconds":null,
         "tree_clean":null,"tree_change_count":null,"discarded":null});
-    let record = crate::requests::DoorRecord::decode(value).expect("compute intent");
-    store.file(record).expect("seed compute custody");
+    DoorRecord::decode(value).expect("compute intent")
+}
+
+#[cfg(unix)]
+fn seed_compute(reason: &str) -> (Fixture, Store, Client) {
+    let fixture = Fixture::new();
+    let store = publication_tests::provision(&fixture);
+    store
+        .file(compute_intent(reason))
+        .expect("seed compute custody");
     store
         .file(crate::requests::tests::waiting(
             "R",
@@ -366,6 +400,7 @@ fn first_value_difference(path: &str, left: &Value, right: &Value) -> Option<Str
     }
 }
 
+#[cfg(unix)]
 fn collection_row<'a>(collection: &'a Value, id: &str) -> &'a Value {
     collection["requests"]
         .as_array()
@@ -375,10 +410,12 @@ fn collection_row<'a>(collection: &'a Value, id: &str) -> &'a Value {
         .expect("compute request")
 }
 
+#[cfg(unix)]
 fn selected_collection(collection: &Value, id: &str) -> Value {
     json!({"schema":1,"revision":collection["revision"],"requests":[collection_row(collection, id)]})
 }
 
+#[cfg(unix)]
 fn current_named_collection(client: &Client, id: &str) -> Value {
     let reply = client
         .call(
@@ -406,6 +443,7 @@ fn record_only_float_bits(row: &Value) -> u64 {
         .to_bits()
 }
 
+#[cfg(unix)]
 fn assert_record_only_publication(
     boundaries: [&Value; 4],
     id: &str,
@@ -468,6 +506,7 @@ fn finished_compute_effect(record: &crate::requests::DoorRecord, case: &ComputeC
     crate::door::effect_from_final(&reply)
 }
 
+#[cfg(unix)]
 fn measure_compute_case(case: &ComputeCase) {
     let (_fixture, store, client) = seed_compute(case.reason);
     let id = common_id("alpha", "R:aa");
@@ -537,6 +576,7 @@ fn measure_compute_case(case: &ComputeCase) {
 }
 
 /// ´test:unit:service-claim-rereads-durable-row-after-scoped-conflict´
+#[cfg(unix)]
 #[test]
 fn service_claim_rereads_durable_row_after_scoped_conflict() {
     if !publication_tests::in_namespace() {
@@ -594,6 +634,7 @@ fn service_claim_rereads_durable_row_after_scoped_conflict() {
 }
 
 /// ´test:unit:held-door-token-refuses-a-stale-claim-after-another-helper-commit´
+#[cfg(unix)]
 #[test]
 fn held_door_token_refuses_a_stale_claim_after_another_helper_commit() {
     if !publication_tests::in_namespace() {
@@ -653,6 +694,7 @@ fn held_door_token_refuses_a_stale_claim_after_another_helper_commit() {
     );
 }
 
+#[cfg(unix)]
 fn measure_record_only_float_change(mixed: bool) {
     let (fixture, store, client) = seed_compute("fixture record-only measurement");
     let id = common_id("alpha", "R:aa");
@@ -752,6 +794,7 @@ fn measure_record_only_float_change(mixed: bool) {
 }
 
 /// ´test:unit:record-only-float-shift-commits-before-reply-refusal´
+#[cfg(unix)]
 #[test]
 fn record_only_float_shift_commits_before_reply_refusal() {
     if !publication_tests::in_namespace() {
@@ -761,13 +804,8 @@ fn record_only_float_shift_commits_before_reply_refusal() {
     measure_record_only_float_change(true);
 }
 
-/// ´test:unit:compute-record-survives-owner-service-publication´
-#[test]
-fn compute_record_survives_owner_service_publication() {
-    if !publication_tests::in_namespace() {
-        return;
-    }
-    for case in [
+fn compute_cases() -> [ComputeCase; 4] {
+    [
         ComputeCase {
             wall_ns: 1,
             cpu_ns: 2,
@@ -800,17 +838,23 @@ fn compute_record_survives_owner_service_publication() {
             reason: "agent: accented café",
             path: "/work/checkout with space",
         },
-    ] {
+    ]
+}
+
+/// ´test:unit:compute-record-survives-owner-service-publication´
+#[cfg(unix)]
+#[test]
+fn compute_record_survives_owner_service_publication() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    for case in compute_cases() {
         measure_compute_case(&case);
     }
 }
 
-/// ´test:unit:compute-record-measurements-survive-owner-service-sweep´
-#[test]
-fn compute_record_measurements_survive_owner_service_sweep() {
-    if !publication_tests::in_namespace() {
-        return;
-    }
+fn swept_compute_cases() -> Vec<ComputeCase> {
+    let mut cases = Vec::new();
     let mut state = 0x243f_6a88_85a3_08d3_u64;
     for scale in [
         10,
@@ -824,16 +868,28 @@ fn compute_record_measurements_survive_owner_service_sweep() {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let case = ComputeCase {
+            cases.push(ComputeCase {
                 wall_ns: 1 + state % scale,
                 cpu_ns: 1 + state.rotate_left(19) % scale,
                 output_bytes: [0, 1, 65_536, 16_777_216][index % 4],
                 queue_ns: (index % 2 == 0).then_some(state % 1_000_000),
                 reason: "agent: command path ./tools/check @%#",
                 path: "/work/checkout with space",
-            };
-            measure_compute_case(&case);
+            });
         }
+    }
+    cases
+}
+
+/// ´test:unit:compute-record-measurements-survive-owner-service-sweep´
+#[cfg(unix)]
+#[test]
+fn compute_record_measurements_survive_owner_service_sweep() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    for case in swept_compute_cases() {
+        measure_compute_case(&case);
     }
 }
 
@@ -869,6 +925,7 @@ fn differing_bits(before: &[u64], after: &[u64]) -> Vec<(usize, u64, u64)> {
 }
 
 /// ´test:unit:owner-service-reply-preserves-duration-measurement-bits´
+#[cfg(unix)]
 #[test]
 fn owner_service_reply_preserves_duration_measurement_bits() {
     if !publication_tests::in_namespace() {
@@ -966,6 +1023,7 @@ fn owner_service_reply_preserves_duration_measurement_bits() {
 }
 
 /// ´test:unit:status-names-incomplete-attempt-after-successful-owner-commit´
+#[cfg(unix)]
 #[test]
 fn status_names_incomplete_attempt_after_successful_owner_commit() {
     if !publication_tests::in_namespace() {
@@ -1060,6 +1118,7 @@ fn status_names_incomplete_attempt_after_successful_owner_commit() {
 }
 
 /// ´test:unit:collection-view-triage-refreshes-before-claim´
+#[cfg(unix)]
 #[test]
 fn collection_view_triage_refreshes_before_claim() {
     if !publication_tests::in_namespace() {
@@ -1158,6 +1217,7 @@ fn append_permission(client: &Client, name: &str) -> Vec<u8> {
 }
 
 /// ´test:unit:collection-view-permission-append-stays-live-at-commit´
+#[cfg(unix)]
 #[test]
 fn collection_view_permission_append_stays_live_at_commit() {
     if !publication_tests::in_namespace() {
@@ -1243,6 +1303,7 @@ fn collection_view_permission_append_stays_live_at_commit() {
 }
 
 /// ´test:unit:collection-view-provisioned-paths-read-once´
+#[cfg(unix)]
 #[test]
 fn collection_view_provisioned_paths_read_once() {
     if !publication_tests::in_namespace() {
@@ -1319,6 +1380,7 @@ fn collection_view_provisioned_paths_read_once() {
 }
 
 /// ´test:unit:collection-view-next-hold-sees-owner-change´
+#[cfg(unix)]
 #[test]
 fn collection_view_next_hold_sees_owner_change() {
     if !publication_tests::in_namespace() {
@@ -1358,6 +1420,7 @@ fn collection_view_next_hold_sees_owner_change() {
     );
 }
 
+#[cfg(unix)]
 fn projection(store: &Store) -> Vec<u8> {
     serde_json::to_vec(
         &store
@@ -1371,6 +1434,7 @@ fn projection(store: &Store) -> Vec<u8> {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn assert_fresh_projection(store: &Store, client: &Client, expected: &[u8]) {
     let selected = client
         .call(
@@ -1389,6 +1453,7 @@ fn assert_fresh_projection(store: &Store, client: &Client, expected: &[u8]) {
     assert_eq!(serde_json::to_vec(&values).unwrap(), expected);
 }
 
+#[cfg(unix)]
 fn publish_with_permission_append(store: &Store, client: &Client, id: &str) {
     let _reset = Reset;
     READ.with(|slot| {
@@ -1417,6 +1482,7 @@ fn publish_with_permission_append(store: &Store, client: &Client, id: &str) {
     );
 }
 
+#[cfg(unix)]
 fn shared_views(store: &Store, client: &Client) {
     let first_guard = store.lock(false).unwrap();
     let first = store.channel_owner_read(client).unwrap();
@@ -1445,6 +1511,179 @@ fn shared_views(store: &Store, client: &Client) {
     assert!(Arc::ptr_eq(
         &first,
         &store.channel_owner_read(client).unwrap()
+    ));
+    drop(first_guard);
+}
+
+/// A completed door row as the lane submits it and as the helper returns it.
+fn completed_row(record: &DoorRecord, result: &Value) -> Value {
+    let mut row = imported(record, "alpha").expect("door row");
+    row.kind = "door-before-effect".to_owned();
+    row.decision = Some(Decision {
+        answer: json!({"outcome":"allow"}),
+        reason: "fixture".to_owned(),
+    });
+    row.decision_state = Some(State::TriageDecided);
+    row.service_claim = Some("fixture-encoding".to_owned());
+    row.service_result = Some(result.clone());
+    row.state = State::Completed;
+    json!({"schema":1,"revision":1,"requests":[row]})
+}
+
+/// Pass a collection through the bytes of both directions and the lane's own reader.
+fn exchanged(collection: &Value) -> Value {
+    let submitted = serde_json::to_vec(collection).expect("submitted bytes");
+    let received: Collection = serde_json::from_slice(&submitted).expect("received collection");
+    let returned = serde_json::to_vec(&received).expect("returned bytes");
+    let reply = serde_json::from_slice(&returned).expect("reply");
+    serde_json::to_value(decode(reply).expect("accepted reply")).expect("reply value")
+}
+
+/// ´test:unit:compute-record-measurements-survive-the-publication-encoding´
+#[test]
+fn compute_record_measurements_survive_the_publication_encoding() {
+    for case in compute_cases().into_iter().chain(swept_compute_cases()) {
+        let mut record = compute_intent(case.reason);
+        let effect = finished_compute_effect(&record, &case);
+        record
+            .record_effect(effect.clone())
+            .expect("door effect record");
+        let submitted = completed_row(&record, &effect);
+        let reply = exchanged(&submitted);
+        same_value("submitted -> reply", &submitted, &reply);
+        same_value(
+            "record.effect -> reply.service_result",
+            &effect,
+            &reply["requests"][0]["service_result"],
+        );
+    }
+}
+
+/// ´test:unit:duration-measurement-bits-survive-the-publication-encoding´
+#[test]
+fn duration_measurement_bits_survive_the_publication_encoding() {
+    let measurements = duration_measurements();
+    let result = json!({"effect":{"compute_wall_seconds":measurements}});
+    let reply = exchanged(&completed_row(&compute_intent("fixture"), &result));
+    let bits = |values: &[f64]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let received: Vec<f64> = serde_json::from_value(
+        reply["requests"][0]["service_result"]["effect"]["compute_wall_seconds"].clone(),
+    )
+    .expect("received measurements");
+    assert_eq!(received.len(), measurements.len());
+    assert_eq!(differing_bits(&bits(&measurements), &bits(&received)), []);
+}
+
+/// The lane refuses a reply that differs from its submission, so one changed bit of a
+/// measurement must survive the encoding and make the rows unequal.
+///
+/// ´test:unit:one-bit-measurement-shift-stays-visible-after-the-encoding´
+#[test]
+fn one_bit_measurement_shift_stays_visible_after_the_encoding() {
+    let mut record = compute_intent("fixture record-only measurement");
+    let mut effect = finished_compute_effect(&record, &compute_cases()[0]);
+    let original = 0x3de3_a256_c02c_62f3_u64;
+    effect["compute"]["preparation_wall_seconds"] = json!(f64::from_bits(original));
+    record
+        .record_effect(effect.clone())
+        .expect("door effect record");
+    let submitted = completed_row(&record, &effect);
+    let mut changed = submitted.clone();
+    changed["requests"][0]["body"]["record"]["effect"]["compute"]["preparation_wall_seconds"] =
+        json!(f64::from_bits(original - 1));
+    let reply = exchanged(&changed);
+    assert_eq!(record_only_float_bits(&reply["requests"][0]), original - 1);
+    assert_ne!(submitted["requests"][0], reply["requests"][0]);
+    let difference = first_value_difference("row", &submitted, &reply).expect("difference");
+    assert!(
+        difference.ends_with("preparation_wall_seconds: 3de3a256c02c62f3 -> 3de3a256c02c62f2"),
+        "{difference}"
+    );
+}
+
+/// The registered helper reads a stored collection. The view of one hold answers for its
+/// rows and their tokens, each shared hold has a view of its own, and a permission line
+/// that another process appends stays outside of it.
+///
+/// ´test:unit:windows-held-door-view-answers-from-the-real-helper´
+#[cfg(windows)]
+#[test]
+fn windows_held_door_view_answers_from_the_real_helper() {
+    use crate::pinned::fixtures::{file, folder, private};
+
+    let fixture = super::super::rewrite::windows_tests::Fixture::new();
+    let store = &fixture.store;
+    folder(&fixture.runs, ".launch-R", &private());
+    let root = fixture.runs.parent().expect("fixture root");
+    let registry = folder(root, "permission-registry", &private());
+    let state = folder(root, "permission-state", &private());
+    let row = format!(
+        "LOOP_NAME=alpha\nLOOP_SID=fixture\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\nLOOP_BOUNDARY=owner\n",
+        root.display(),
+        state.display()
+    );
+    file(&registry, "alpha.env", &private(), row.as_bytes());
+    let mut record = compute_intent("fixture");
+    let effect = finished_compute_effect(&record, &compute_cases()[2]);
+    record
+        .record_effect(effect.clone())
+        .expect("door effect record");
+    let stored = completed_row(&record, &effect);
+    let line = json!({"schema":"superloop-requests-v1","collection":stored});
+    file(
+        &state,
+        "escalations.jsonl",
+        &private(),
+        format!("{line}\n").as_bytes(),
+    );
+    let helper = std::env::var_os("SUPERLOOP_TEST_REQUESTS_HELPER")
+        .expect("SUPERLOOP_TEST_REQUESTS_HELPER names the built requests-helper");
+    let client = Client {
+        helper: helper.into(),
+        registry,
+    };
+    drop(store.write_lock("fixture_view").expect("lock file"));
+
+    let known = common_id("alpha", "R:aa");
+    let first_guard = store.lock(false).expect("first shared hold");
+    client::start_call_count();
+    let first = store.channel_owner_read(&client).expect("door rows");
+    same_value(
+        "stored -> read",
+        &stored["requests"],
+        &serde_json::to_value(&first.requests).expect("rows"),
+    );
+    assert!(
+        store
+            .channel_named(&client, &known)
+            .expect("cached row")
+            .is_some()
+    );
+    assert!(
+        store
+            .channel_named(&client, &"c".repeat(64))
+            .expect("missing row")
+            .is_none()
+    );
+    assert_eq!(
+        client::take_call_phases(),
+        ["--owner-door-rows", "--owner-rows"]
+    );
+
+    append_permission(&client, "permission-between-shared-holds");
+    let second_guard = store.lock(false).expect("second shared hold");
+    let second = store.channel_owner_read(&client).expect("door rows again");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(first.requests, second.requests);
+    drop(second_guard);
+    assert!(Arc::ptr_eq(
+        &first,
+        &store.channel_owner_read(&client).expect("first view")
     ));
     drop(first_guard);
 }

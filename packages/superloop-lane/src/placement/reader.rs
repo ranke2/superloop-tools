@@ -214,6 +214,16 @@ fn decode(
     Ok(value)
 }
 
+/// Decode reservation bytes without losing placement-path duplicate keys.
+///
+/// This checks only the path to the placement and the reply designations. The file rules,
+/// `schema`, `phase`, `worker_uid` and the agreement of the outer `loop` and `run` with the
+/// workspace grant belong to the reservation file reader in `launch`, which exists only on
+/// Unix. A caller without that reader holds an unverified reservation.
+///
+/// # Errors
+/// Preserves the supplied syntax refusal; refuses invalid placement facts and a round
+/// without a valid reply designation.
 pub fn reservation_bytes(
     bytes: &[u8],
     syntax: impl FnOnce(serde_json::Error) -> LaneError,
@@ -221,6 +231,13 @@ pub fn reservation_bytes(
     decode(bytes, Scope::Reservation, syntax)
 }
 
+/// Decode reservation bytes that predate the reply designation.
+///
+/// This checks only the path to the placement. Every other check that `reservation_bytes`
+/// leaves to the reservation file reader is left to it here too.
+///
+/// # Errors
+/// Preserves the supplied syntax refusal and otherwise refuses invalid placement facts.
 pub fn conversion_reservation_bytes(
     bytes: &[u8],
     syntax: impl FnOnce(serde_json::Error) -> LaneError,
@@ -237,6 +254,9 @@ pub fn plan_bytes(
     decode(bytes, Scope::Plan, syntax)
 }
 
+/// Decode rewrite journal bytes and check each embedded reservation.
+/// # Errors
+/// Preserves the supplied syntax refusal and otherwise refuses invalid placement facts.
 pub fn journal_bytes(
     bytes: &[u8],
     syntax: impl FnOnce(serde_json::Error) -> LaneError,

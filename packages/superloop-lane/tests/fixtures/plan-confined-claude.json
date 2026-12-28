@@ -1,0 +1,141 @@
+{
+ "backend": "claude",
+ "confined_gate": {
+  "network": "none",
+  "starter": "owner",
+  "verdict": "passed"
+ },
+ "confinement": {
+  "arguments": [
+   "-p",
+   "--output-format",
+   "stream-json",
+   "--verbose",
+   "--permission-mode",
+   "bypassPermissions",
+   "--dangerously-skip-permissions"
+  ],
+  "backend": "claude",
+  "directory": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache\\work",
+  "environment": {
+   "HOME": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1",
+   "SystemRoot": "C:\\Windows",
+   "TEMP": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache\\tmp",
+   "TMP": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache\\tmp",
+   "USERPROFILE": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1",
+   "CLAUDE_CONFIG_DIR": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.claude"
+  },
+  "grants": [
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\brief.txt",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.gitconfig",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.local",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.claude\\settings.json",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.claude\\CLAUDE.md",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.claude",
+    "reach": "subtree",
+    "rights": "modify"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache\\work",
+    "reach": "subtree",
+    "rights": "modify"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.cache\\tmp",
+    "reach": "subtree",
+    "rights": "modify"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.local\\outbox",
+    "reach": "subtree",
+    "rights": "modify"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\.local\\sources",
+    "reach": "subtree",
+    "rights": "modify"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.var\\loops\\alpha\\runner-templates\\claude\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\bin",
+    "reach": "object",
+    "rights": "read"
+   },
+   {
+    "path": "C:\\profiles\\owner\\.var\\loops\\alpha\\runner-templates\\claude\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\bin\\claude.exe",
+    "reach": "object",
+    "rights": "read"
+   }
+  ],
+  "home": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1",
+  "job": "superloop-lane-alpha-r1-attempt-1",
+  "limits": {
+   "cpu_weight_step": 5,
+   "memory_bytes": 2147483648,
+   "processes": 128
+  },
+  "network": "none",
+  "program": {
+   "path": "C:\\profiles\\owner\\.var\\loops\\alpha\\runner-templates\\claude\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\bin\\claude.exe",
+   "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "role": {
+   "run": {
+    "loop": "alpha",
+    "run": "r1"
+   }
+  },
+  "tools": "C:\\profiles\\owner\\.var\\loops\\alpha\\runner-templates\\claude\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "driver_argv": [
+  "C:\\programs\\superloop-lane.exe"
+ ],
+ "driver_bin": "C:\\programs\\superloop-lane.exe",
+ "driver_dir": "C:\\profiles\\owner\\.var\\loops\\alpha\\runs\\r1",
+ "engine": "confined",
+ "entry_bin": "C:\\programs\\superloop.exe",
+ "home": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1",
+ "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "letter": "C:\\profiles\\owner\\.cache\\tmp\\lane-alpha-r1\\brief.txt",
+ "loop": "alpha",
+ "resources": {
+  "cpu_shares": 512,
+  "cpu_weight_requested": 59,
+  "cpu_weight_step": 5,
+  "memory_bytes": 2147483648,
+  "pids_max": 128
+ },
+ "run": "r1",
+ "sandbox_mode": "danger-full-access",
+ "vendor_hosts": []
+}

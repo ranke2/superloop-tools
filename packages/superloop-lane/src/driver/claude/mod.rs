@@ -1,10 +1,18 @@
 #![doc = include_str!("README.md")]
 
 mod home;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+pub(crate) mod workspace;
+#[cfg(windows)]
+#[path = "workspace_windows.rs"]
 pub(crate) mod workspace;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,8 +46,10 @@ pub struct ClaudeBackend {
 }
 
 pub(crate) const SESSION_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}\n";
+#[cfg(unix)]
 pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
 
+#[cfg(unix)]
 pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
     let mut settings: Value = serde_json::from_str(PRIVATE_SETTINGS)
         .map_err(|error| format!("invalid private settings template: {error}"))?;
@@ -70,6 +80,15 @@ pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
 }
 
 impl ClaudeBackend {
+    /// Refuse the entered form: the entry service starts no program from a handle that
+    /// was held and compared with its pin, and the loop's marker proves no such start.
+    #[cfg(windows)]
+    fn private_execution_home(&self, _config: &Config, _run_dir: &Path) -> Result<PathBuf, String> {
+        Err(windows::entered_refusal(self.loop_name.as_deref()))
+    }
+
+    /// Publish the execution home of this run through the loop's entry.
+    #[cfg(unix)]
     fn private_execution_home(&self, config: &Config, run_dir: &Path) -> Result<PathBuf, String> {
         let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
             .map(PathBuf::from)
@@ -153,6 +172,7 @@ impl ClaudeBackend {
     }
 }
 
+#[cfg(unix)]
 fn entered_vendor_command(
     vendor: &Command,
     entry: &Path,
@@ -186,6 +206,20 @@ fn entered_vendor_command(
     wrapped.arg(vendor.get_program()).args(vendor.get_args());
     wrapped.current_dir("/");
     wrapped
+}
+
+/// Whether a variable marks the harness that called the driver.
+#[cfg(unix)]
+fn harness_marker(name: &OsStr) -> bool {
+    name == "CLAUDECODE" || name.as_encoded_bytes().starts_with(b"CLAUDE_CODE_")
+}
+
+/// Whether a variable marks the harness that called the driver; the host compares
+/// names without case.
+#[cfg(windows)]
+fn harness_marker(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes().to_ascii_uppercase();
+    name == b"CLAUDECODE" || name.starts_with(b"CLAUDE_CODE_")
 }
 
 /// A shared argument refusal or a Claude home-selection refusal.
@@ -259,6 +293,10 @@ impl Backend for ClaudeBackend {
 
     fn refusal_token(&self, reason: &str) -> Option<String> {
         let (code, _) = reason.split_once(':')?;
+        #[cfg(windows)]
+        if windows::REFUSAL_TOKENS.contains(&code) {
+            return Some(code.to_owned());
+        }
         matches!(
             code,
             "claude-charter-source"
@@ -284,6 +322,10 @@ impl Backend for ClaudeBackend {
 
     #[allow(clippy::too_many_lines)]
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
+        #[cfg(windows)]
+        if let Some(refusal) = windows::host_refusal(config) {
+            return Err(refusal);
+        }
         if !self.private_custody && !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
             let home = self.home.as_deref().ok_or("claude-home-absent")?;
             let name = self
@@ -385,16 +427,15 @@ impl Backend for ClaudeBackend {
             command.arg("--resume").arg(session);
         }
         for (name, _value) in std::env::vars_os() {
-            if name == "CLAUDECODE" || name.as_encoded_bytes().starts_with(b"CLAUDE_CODE_") {
+            if harness_marker(&name) {
                 command.env_remove(name);
             }
         }
         if config.pure() && !self.private_custody {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is absent")?;
+            let home = home::owner_home()?;
             command.env("CLAUDE_CONFIG_DIR", home.join(".claude-pure"));
         }
+        #[cfg(unix)]
         if self.private_custody {
             let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
                 .map(PathBuf::from)
@@ -403,7 +444,7 @@ impl Backend for ClaudeBackend {
                 .loop_name
                 .as_deref()
                 .ok_or("claude-custody-loop-absent")?;
-            Ok(entered_vendor_command(
+            return Ok(entered_vendor_command(
                 &command,
                 &entry,
                 loop_name,
@@ -411,10 +452,9 @@ impl Backend for ClaudeBackend {
                 self.private_home
                     .as_deref()
                     .ok_or("claude-custody-home-absent")?,
-            ))
-        } else {
-            Ok(command)
+            ));
         }
+        Ok(command)
     }
 
     fn model_source(&self) -> lane_lifecycle::ModelSource {
@@ -574,6 +614,22 @@ impl Backend for ClaudeBackend {
         crate::driver::monitor_lock::CLAUDE_LOCK_FILE
     }
 
+    /// Prepare the pure home with a projection of the loop's sign-in. A link would hand
+    /// the renewing secret to the pure step, and it needs a privilege here.
+    #[cfg(windows)]
+    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
+        if let Some(refusal) = windows::host_refusal(config) {
+            return Err(Some(refusal));
+        }
+        let source = self.home.as_ref().ok_or(None)?;
+        let cwd = home::owner_home()
+            .and_then(|owner| windows::prepare_pure(&owner, source, run_dir, config.budget()))
+            .map_err(|reason| Some(format!("claude-pure-home: {reason}")))?;
+        config.force_pure_workdir(cwd);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
         if self.private_custody {
             let run = run_dir.file_name().ok_or(None)?;
@@ -699,6 +755,18 @@ where
     let budget = superloop_cli_common::driver_arguments::option_value(&arguments, b't')
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
+    // The boxed form is refused even where its run selection is malformed.
+    #[cfg(windows)]
+    if let Some(refusal) = windows::boxed_refusal() {
+        return Err(ClaudeUsageError::Home(refusal, budget));
+    }
+    // A well-formed step is judged before the registry, the prompt or a run is read.
+    #[cfg(windows)]
+    if let Ok(config) = lane_lifecycle::parse_args(&arguments)
+        && let Some(refusal) = windows::host_refusal(&config)
+    {
+        return Err(ClaudeUsageError::Home(refusal, config.budget()));
+    }
     let (home, loop_name, private_home) =
         home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;
     crate::signin_home::claude_pool_import::refuse_pending_return(&home)
@@ -719,6 +787,11 @@ where
         pool_selection: Mutex::default(),
     };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(ClaudeUsageError::Shared)?;
+    // The home is selected first, so that a wrong one keeps its own name.
+    #[cfg(windows)]
+    if let Some(refusal) = windows::unconfined_refusal(&config) {
+        return Err(ClaudeUsageError::Home(refusal, config.budget()));
+    }
     validate_resume(&backend, &mut config).map_err(ClaudeUsageError::Shared)?;
     Ok((config, backend))
 }
@@ -733,6 +806,7 @@ pub fn execute(backend: &ClaudeBackend, config: &Config, prompt: &[u8]) -> LaneR
 mod tests {
     /// Panics if private settings permit an excluded command or SSH allow rule.
     /// ´test:unit:private-settings-keep-command-exclusions-closed´
+    #[cfg(unix)]
     #[test]
     fn private_settings_keep_command_exclusions_closed() {
         let value: serde_json::Value =
@@ -765,6 +839,7 @@ mod tests {
     /// # Panics
     /// Panics if the fixture cannot be made or a changed bound program reaches its child.
     /// ´test:unit:entered-claude-pin-digest-refuses-a-changed-program´
+    #[cfg(unix)]
     #[test]
     fn entered_claude_pin_digest_refuses_a_changed_program() {
         use std::fs;

@@ -1,5 +1,7 @@
 //! Rubric access through the production runner and installer with real entered identities.
 
+#![cfg(unix)]
+
 #[path = "../src/requests/test_helper.rs"]
 mod requests_support;
 

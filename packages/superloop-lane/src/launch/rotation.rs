@@ -1,26 +1,75 @@
 //! Carry settled replies through a fresh letter when the old worker yields.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
+#[cfg(unix)]
 use nix::unistd::{Uid, UnlinkatFlags, dup, unlinkat};
 use serde_json::{Value, json};
 
 use super::checkout;
+#[cfg(unix)]
+use super::follow::RoundDir;
+use super::settle::WORKER_FIELD;
 use super::{LaunchRequest, MAX_RESERVATION_BYTES};
 #[cfg(test)]
 use super::{lock_mailbox, publish_reservation, read_reservation, reservation_path};
+use crate::account::Account;
+use crate::held::HeldDir;
+use crate::plan::Plan;
 use crate::{build, error::LaneError, home, valid_run_name};
+
+#[cfg(windows)]
+#[path = "rotation_windows.rs"]
+mod host;
+#[cfg(windows)]
+pub use host::run;
+#[cfg(all(test, windows))]
+use host::{configuration_hold, test_directory};
+#[cfg(windows)]
+use host::{
+    next_task, pin_published, preview_worker, publish_handover_source_at, read_handover,
+    read_reply, round_directory, source_directory, source_present, withdraw_source,
+};
 
 const MAX_ROTATION_ATTEMPTS: usize = 8;
 static NEXT_INTENT_PUBLICATION: AtomicU64 = AtomicU64::new(0);
+
+/// The held lock on a run's record.
+#[cfg(unix)]
+type Mailbox = nix::fcntl::Flock<File>;
+/// The held lock on a run's record.
+#[cfg(windows)]
+type Mailbox = crate::held::HeldLock;
+
+/// The held configuration directory of the loop, which receives the handover letter.
+#[cfg(unix)]
+type SourceDir = dyn AsFd;
+/// The held configuration directory of the loop, which receives the handover letter.
+#[cfg(windows)]
+type SourceDir = HeldDir;
+
+/// The identity that a new run's worker would take: a user number.
+#[cfg(unix)]
+type Worker = u32;
+/// The identity that a new run's worker would take: the name of a container profile.
+#[cfg(windows)]
+type Worker = String;
 
 #[cfg(test)]
 thread_local! {
@@ -41,6 +90,7 @@ struct PreparedIntent {
     attempt_instant: u64,
 }
 
+#[cfg(unix)]
 fn intent_stage_failure(
     root: &OwnedFd,
     temporary: &str,
@@ -59,8 +109,21 @@ fn intent_stage_failure(
 }
 
 struct RotationStore<'a> {
-    runs: &'a OwnedFd,
-    owner: u32,
+    runs: &'a HeldDir,
+    owner: Account,
+}
+
+/// Serialize a record that its readers will accept by size.
+fn intent_bytes(record: &Value) -> Result<Vec<u8>, LaneError> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|error| LaneError::input("rotate-record", error.to_string()))?;
+    if bytes.len() as u64 > MAX_RESERVATION_BYTES {
+        return Err(LaneError::input(
+            "rotate-record",
+            "reservation exceeds reader bound",
+        ));
+    }
+    Ok(bytes)
 }
 
 impl RotationStore<'_> {
@@ -69,6 +132,7 @@ impl RotationStore<'_> {
         checkout::read_record_bound(self.runs, run, self.owner).map(|(_, identity)| identity)
     }
 
+    #[cfg(unix)]
     fn read(&self, run: &str) -> Result<Option<Value>, LaneError> {
         let name = format!(".reservation-{run}.json");
         match openat2(
@@ -113,19 +177,13 @@ impl RotationStore<'_> {
     }
 
     // The held temporary file supplies the identity of the inode actually renamed.
+    #[cfg(unix)]
     fn publish_intent(
         &self,
         run: &str,
         record: &Value,
     ) -> Result<(String, Option<LaneError>), LaneError> {
-        let bytes = serde_json::to_vec(record)
-            .map_err(|error| LaneError::input("rotate-record", error.to_string()))?;
-        if bytes.len() as u64 > MAX_RESERVATION_BYTES {
-            return Err(LaneError::input(
-                "rotate-record",
-                "reservation exceeds reader bound",
-            ));
-        }
+        let bytes = intent_bytes(record)?;
         let (temporary, fd) = loop {
             let number = NEXT_INTENT_PUBLICATION.fetch_add(1, Ordering::Relaxed);
             let temporary = format!(
@@ -210,17 +268,21 @@ impl RotationStore<'_> {
         Ok((identity, sync_error))
     }
 
-    fn lock(&self, run: &str) -> Result<nix::fcntl::Flock<File>, LaneError> {
+    fn lock(&self, run: &str) -> Result<Mailbox, LaneError> {
         super::lock_mailbox_at(self.runs, run, self.owner)
     }
 }
 
+#[cfg(all(test, unix))]
+fn test_directory(path: &Path) -> HeldDir {
+    File::open(path).expect("fixture directory").into()
+}
+
 #[cfg(test)]
 fn with_test_store<T>(root: &Path, action: impl FnOnce(&RotationStore<'_>) -> T) -> T {
-    let runs: OwnedFd = File::open(root).expect("fixture runs root").into();
     action(&RotationStore {
-        runs: &runs,
-        owner: Uid::effective().as_raw(),
+        runs: &test_directory(root),
+        owner: crate::account::caller(),
     })
 }
 
@@ -319,6 +381,7 @@ impl RotateRequest {
 /// # Errors
 ///
 /// Refuses an owner home or runs root that cannot be passed as a path word.
+#[cfg(unix)]
 pub fn private_handover_argv(
     loop_name: &str,
     run: &str,
@@ -344,6 +407,7 @@ pub fn private_handover_argv(
 /// # Errors
 ///
 /// Refuses a changed word order, missing field, or non-absolute directory.
+#[cfg(unix)]
 pub fn parse_private_handover_argv(
     args: &[String],
 ) -> Result<(&str, &str, &Path, &Path, &str), LaneError> {
@@ -455,6 +519,18 @@ fn validate_old_snapshot(old: &Value, intent: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// Whether a record names the worker of its run in the form of this host.
+#[cfg(unix)]
+fn names_worker(record: &Value) -> bool {
+    record[WORKER_FIELD].is_u64()
+}
+
+/// Whether a record names the worker of its run in the form of this host.
+#[cfg(windows)]
+fn names_worker(record: &Value) -> bool {
+    record[WORKER_FIELD].is_string()
+}
+
 fn validate_new_handover(
     old: &Value,
     new: &Value,
@@ -465,9 +541,9 @@ fn validate_new_handover(
         || new["run"] != name
         || new["loop"] != old["loop"]
         || new["letter_source"] != intent["letter_source"]
-        || new["worker_uid"].as_u64().is_none()
-        || old["worker_uid"].as_u64().is_none()
-        || new["worker_uid"] == old["worker_uid"]
+        || !names_worker(new)
+        || !names_worker(old)
+        || new[WORKER_FIELD] == old[WORKER_FIELD]
     {
         return Err(LaneError::input(
             "rotate-record",
@@ -683,7 +759,7 @@ fn preview_intent(
     old_run: &str,
     expected_identity: &str,
     intent: &Value,
-    owner: u32,
+    owner: Account,
 ) -> Result<Value, LaneError> {
     let name = intent_name(old_run, intent)?;
     let old = store.bound(old_run, expected_identity)?;
@@ -716,7 +792,7 @@ fn preview_intent(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn publish_intent(
     root: &Path,
     old_run: &str,
@@ -758,7 +834,7 @@ fn prepare_intent_locked(
     config: &Path,
     letter_digest: &str,
     instant: u64,
-    _mailbox: &nix::fcntl::Flock<File>,
+    _mailbox: &Mailbox,
 ) -> Result<PreparedIntent, LaneError> {
     validate_rotation_record(rotation)?;
     let current = store.bound(old_run, expected_identity)?;
@@ -849,7 +925,7 @@ fn publish_prepared_intent_locked(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn publish_intent_locked(
     _root: &Path,
     store: &RotationStore<'_>,
@@ -859,9 +935,9 @@ fn publish_intent_locked(
     reason: Option<&str>,
     rotation: &Value,
     config: &Path,
-    _source_directory: Option<&dyn AsFd>,
+    _source_directory: Option<&SourceDir>,
     letter_digest: &str,
-    mailbox: &nix::fcntl::Flock<File>,
+    mailbox: &Mailbox,
 ) -> Result<IntentPublication, LaneError> {
     let instant = super::letters::unix_ns()?;
     let prepared = prepare_intent_locked(
@@ -880,7 +956,7 @@ fn publish_intent_locked(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn publish_checked_intent(
     root: &Path,
     old_run: &str,
@@ -890,7 +966,7 @@ fn publish_checked_intent(
     rotation: &Value,
     config: &Path,
     rendered_digest: &str,
-    mailbox: &nix::fcntl::Flock<File>,
+    mailbox: &Mailbox,
 ) -> Result<Value, LaneError> {
     require_handover_digest(rendered_digest, expected_digest, reason)?;
     with_test_store(root, |store| {
@@ -941,9 +1017,9 @@ fn record_rotation_failure_locked_at(
     expected_digest: &str,
     error: &LaneError,
     residue: Option<&SourceResidue>,
-    source_directory: Option<&dyn AsFd>,
+    source_directory: Option<&SourceDir>,
     attempt_instant: u64,
-    _mailbox: &nix::fcntl::Flock<File>,
+    _mailbox: &Mailbox,
 ) -> Result<(), LaneError> {
     if let Some(intent) = intent {
         validate_rotation_record(&intent["rotation"])?;
@@ -1068,7 +1144,7 @@ fn append_rotation_attempt(
     expected_digest: &str,
     error: &LaneError,
     residue: Option<&SourceResidue>,
-    source_directory: Option<&dyn AsFd>,
+    source_directory: Option<&SourceDir>,
     attempt_instant: u64,
 ) -> Result<(), LaneError> {
     validate_rotation_attempts(old)?;
@@ -1093,7 +1169,7 @@ fn append_rotation_attempt(
     append_attempt_value(old, attempt, source_directory)
 }
 
-fn residue_present(entry: &Value, source_directory: Option<&dyn AsFd>) -> Result<bool, LaneError> {
+fn residue_present(entry: &Value, source_directory: Option<&SourceDir>) -> Result<bool, LaneError> {
     let Some(residue) = entry["source_residue"].as_object() else {
         return Ok(false);
     };
@@ -1103,6 +1179,12 @@ fn residue_present(entry: &Value, source_directory: Option<&dyn AsFd>) -> Result
     let name = residue["name"]
         .as_str()
         .ok_or_else(|| LaneError::input("rotation-attempts", "source residue name is absent"))?;
+    source_present(directory, name)
+}
+
+/// Whether the held configuration directory holds an object of this name.
+#[cfg(unix)]
+fn source_present(directory: &SourceDir, name: &str) -> Result<bool, LaneError> {
     let opened = openat2(
         directory,
         name,
@@ -1125,7 +1207,7 @@ fn residue_present(entry: &Value, source_directory: Option<&dyn AsFd>) -> Result
 
 fn evict_clear_attempt(
     old: &mut Value,
-    source_directory: Option<&dyn AsFd>,
+    source_directory: Option<&SourceDir>,
 ) -> Result<(), LaneError> {
     let attempts = old["rotation_attempts"]
         .as_array()
@@ -1163,7 +1245,7 @@ fn evict_clear_attempt(
 fn append_attempt_value(
     old: &mut Value,
     attempt: Value,
-    source_directory: Option<&dyn AsFd>,
+    source_directory: Option<&SourceDir>,
 ) -> Result<(), LaneError> {
     validate_rotation_attempts(old)?;
     // Measure the escaped attempt before inserting it; a retained residue is never trimmed.
@@ -1229,9 +1311,9 @@ fn record_pending_intent_sync_failure(
     new_run: &str,
     expected_digest: &str,
     error: &LaneError,
-    source_directory: &dyn AsFd,
+    source_directory: &SourceDir,
     attempt_instant: u64,
-    _mailbox: &nix::fcntl::Flock<File>,
+    _mailbox: &Mailbox,
 ) -> Result<(), LaneError> {
     let mut old = store.bound(old_run, identity)?;
     if old["rotation_intent"] != *intent {
@@ -1260,7 +1342,7 @@ fn record_rotation_failure_locked(
     new_run: &str,
     expected_digest: &str,
     error: &LaneError,
-    mailbox: &nix::fcntl::Flock<File>,
+    mailbox: &Mailbox,
 ) -> Result<(), LaneError> {
     let instant = super::letters::unix_ns()?;
     with_test_store(root, |store| {
@@ -1290,7 +1372,7 @@ fn record_rotation_failure(
     new_run: &str,
     expected_digest: &str,
     error: &LaneError,
-    source_directory: &dyn AsFd,
+    source_directory: &SourceDir,
     attempt_instant: u64,
 ) -> Result<(), LaneError> {
     let mailbox = store.lock(old_run)?;
@@ -1352,7 +1434,7 @@ fn link_intent(
     root: &Path,
     old_run: &str,
     intent: &Value,
-    _owner: u32,
+    _owner: Account,
 ) -> Result<Value, LaneError> {
     with_test_store(root, |store| {
         let identity = store.identity(old_run)?;
@@ -1383,7 +1465,7 @@ fn recover_pending_rotation(
     old_run: &str,
     intent: &Value,
     dry_run: bool,
-    _owner: u32,
+    _owner: Account,
 ) -> Result<Value, LaneError> {
     with_test_store(root, |store| {
         let identity = store.identity(old_run)?;
@@ -1490,6 +1572,7 @@ fn require_rotation_replies(record: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_reply(
     outbox: &File,
     name: &str,
@@ -1522,6 +1605,16 @@ fn read_reply(
         .take(home::MAX_LETTER + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| LaneError::input("rotate-reply", error.to_string()))?;
+    saved_reply(bytes, name, saved, owner_home)
+}
+
+/// Require the saved size and digest of a file that carries a reply or a letter.
+fn saved_reply(
+    bytes: Vec<u8>,
+    name: &str,
+    saved: &Value,
+    owner_home: &Path,
+) -> Result<String, LaneError> {
     if saved["bytes"] != bytes.len() || saved["sha256"] != build::sha256_bytes(&bytes, owner_home)?
     {
         return Err(LaneError::input(
@@ -1533,6 +1626,21 @@ fn read_reply(
         .map_err(|_| LaneError::input("rotate-reply", format!("{name} is not UTF-8")))
 }
 
+/// Describe a rotation without a next task.
+fn absent_task() -> Value {
+    json!({"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false})
+}
+
+/// Describe a next task from the bytes of its one read.
+fn present_task(bytes: Vec<u8>, owner_home: &Path) -> Result<Value, LaneError> {
+    let digest = build::sha256_bytes(&bytes, owner_home)?;
+    let size = bytes.len();
+    let body = String::from_utf8(bytes)
+        .map_err(|_| LaneError::input("rotate-next", "next task is not UTF-8"))?;
+    Ok(json!({"state":"present","sha256":digest,"bytes":size,"body":body,"body_truncated":false}))
+}
+
+#[cfg(unix)]
 fn next_task(
     path: Option<&Path>,
     owner_home: &Path,
@@ -1540,9 +1648,7 @@ fn next_task(
     owner: u32,
 ) -> Result<Value, LaneError> {
     let Some(path) = path else {
-        return Ok(
-            json!({"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}),
-        );
+        return Ok(absent_task());
     };
     if path.starts_with(crate::credential::sign_in_dir(owner_home, loop_name))
         || path.file_name().is_some_and(|name| name == "auth.json")
@@ -1592,11 +1698,7 @@ fn next_task(
             "next task exceeds letter size bound",
         ));
     }
-    let digest = build::sha256_bytes(&bytes, owner_home)?;
-    let size = bytes.len();
-    let body = String::from_utf8(bytes)
-        .map_err(|_| LaneError::input("rotate-next", "next task is not UTF-8"))?;
-    Ok(json!({"state":"present","sha256":digest,"bytes":size,"body":body,"body_truncated":false}))
+    present_task(bytes, owner_home)
 }
 
 #[derive(Clone, Copy)]
@@ -1665,6 +1767,7 @@ fn bound_handover_output(handover: &mut Value) -> Result<(), LaneError> {
     }
 }
 
+#[cfg(unix)]
 fn bound_private_record(
     runs: &OwnedFd,
     run: &str,
@@ -1686,7 +1789,7 @@ fn bound_private_record(
 /// # Errors
 ///
 /// Refuses a changed reservation, outbox, reply or context record.
-#[allow(clippy::too_many_lines)]
+#[cfg(unix)]
 pub fn private_handover(
     owner_home: &Path,
     loop_name: &str,
@@ -1724,12 +1827,31 @@ pub fn private_handover(
         ));
     }
     let loop_uid = super::recorded_loop_uid(&record)?;
-    let evidence = File::from(home::pin_loop_round(root, &plan.driver_dir, 0, loop_uid)?);
+    collect_handover(owner_home, &plan, root, &record, loop_uid)
+}
+
+/// Hold a directory of the run beneath its runs root, which the calling account owns.
+#[cfg(unix)]
+fn round_directory(root: &Path, directory: &Path, account: Account) -> Result<RoundDir, LaneError> {
+    home::pin_loop_round(root, directory, Uid::effective().as_raw(), account).map(File::from)
+}
+
+/// Read the replies, the letters that they answer and the last context of a run.
+#[allow(clippy::too_many_lines)]
+fn collect_handover(
+    owner_home: &Path,
+    plan: &Plan,
+    root: &Path,
+    record: &Value,
+    account: Account,
+) -> Result<Value, LaneError> {
+    let evidence = round_directory(root, &plan.driver_dir, account)?;
     let rounds = record["rounds"]
         .as_array()
         .ok_or_else(|| LaneError::input("rotate-record", "rounds are absent"))?;
-    let mut handover = json!({"schema":1,"loop":loop_name,"run":run,"context":null,"replies":[]});
-    require_rotation_replies(&record)?;
+    let mut handover =
+        json!({"schema":1,"loop":record["loop"],"run":record["run"],"context":null,"replies":[]});
+    require_rotation_replies(record)?;
     for round in rounds {
         if round["phase"] != "settled" {
             return Err(LaneError::input("rotate-live", "old round is not settled"));
@@ -1742,7 +1864,7 @@ pub fn private_handover(
         let reply = read_reply(
             &evidence,
             &format!("reply-{step}.txt"),
-            loop_uid,
+            account,
             &round["reply"],
             owner_home,
         )?;
@@ -1769,12 +1891,7 @@ pub fn private_handover(
         let directory = round["driver_dir"].as_str().ok_or_else(|| {
             LaneError::input("rotate-evidence", "round evidence directory absent")
         })?;
-        let held = File::from(home::pin_loop_round(
-            root,
-            Path::new(directory),
-            0,
-            loop_uid,
-        )?);
+        let held = round_directory(root, Path::new(directory), account)?;
         let name = format!("step-{step}.txt");
         let expected = if step == "dispatch" {
             &binding["sha256"]
@@ -1782,7 +1899,7 @@ pub fn private_handover(
             &binding["evidence_digest"]
         };
         let saved = json!({"bytes":binding["bytes"],"sha256":expected});
-        let body = read_reply(&held, &name, loop_uid, &saved, owner_home)?;
+        let body = read_reply(&held, &name, account, &saved, owner_home)?;
         handover["replies"][index]["inbox"]
             .as_array_mut()
             .ok_or_else(|| LaneError::input("rotate-evidence", "brief list absent"))?
@@ -1796,19 +1913,14 @@ pub fn private_handover(
     let directory = last["driver_dir"]
         .as_str()
         .ok_or_else(|| LaneError::input("rotate-context", "last driver directory is absent"))?;
-    let context = handover_context(root, Path::new(directory), loop_uid)?;
+    let context = handover_context(root, Path::new(directory), account)?;
     handover["context"] = context;
     bound_handover_output(&mut handover)?;
     Ok(handover)
 }
 
-fn handover_context(root: &Path, directory: &Path, loop_uid: u32) -> Result<Value, LaneError> {
-    let pinned = File::from(home::pin_loop_round(
-        root,
-        directory,
-        nix::unistd::Uid::effective().as_raw(),
-        loop_uid,
-    )?);
+fn handover_context(root: &Path, directory: &Path, account: Account) -> Result<Value, LaneError> {
+    let pinned = round_directory(root, directory, account)?;
     let context = super::follow::open_regular_at(&pinned, "context.jsonl", "rotate-context", true)?
         .map_or(Ok(None), |file| {
             let bytes = super::follow::read_regular(file, "rotate-context")?;
@@ -1965,6 +2077,7 @@ fn render_handover(
     Ok((letter, digest))
 }
 
+#[cfg(unix)]
 fn preview_worker_uid_at(
     store: &RotationStore<'_>,
     root: &Path,
@@ -2011,7 +2124,7 @@ fn preview_worker_uid_at(
         .ok_or_else(|| LaneError::input("uid-range", "no free worker identity"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn preview_worker_uid(
     root: &Path,
     run: &str,
@@ -2027,12 +2140,14 @@ fn preview_worker_uid(
 fn handover_preview_fields(
     letter: &str,
     digest: &str,
-    worker_uid: u32,
+    worker: impl Into<Value>,
     sign_in_source: &Path,
 ) -> Value {
-    json!({"handover_letter":letter,"handover_bytes":letter.len(),"handover_sha256":digest,"worker_uid":worker_uid,"sign_in_source":sign_in_source})
+    let worker: Value = worker.into();
+    json!({"handover_letter":letter,"handover_bytes":letter.len(),"handover_sha256":digest,(WORKER_FIELD):worker,"sign_in_source":sign_in_source})
 }
 
+#[cfg(unix)]
 struct PublishedHandover {
     path: PathBuf,
     directory: File,
@@ -2053,6 +2168,7 @@ struct SourceFault {
     residue: Option<SourceResidue>,
 }
 
+#[cfg(unix)]
 fn unlink_source(directory: &File, name: &str) -> Result<(), nix::errno::Errno> {
     #[cfg(test)]
     if FAIL_SOURCE_UNLINK_ONCE.with(|flag| flag.replace(false)) {
@@ -2070,6 +2186,7 @@ impl SourceFault {
     }
 }
 
+#[cfg(unix)]
 fn source_directory(home_fd: &OwnedFd, loop_name: &str, owner: u32) -> Result<OwnedFd, LaneError> {
     let mut current =
         dup(home_fd).map_err(|error| LaneError::input("rotate-letter", error.to_string()))?;
@@ -2098,6 +2215,7 @@ fn source_directory(home_fd: &OwnedFd, loop_name: &str, owner: u32) -> Result<Ow
     Ok(current)
 }
 
+#[cfg(unix)]
 fn withdraw_source(
     source: &PublishedHandover,
     step: &'static str,
@@ -2116,6 +2234,7 @@ fn withdraw_source(
     }
 }
 
+#[cfg(unix)]
 fn source_failure(
     directory: &File,
     name: &str,
@@ -2138,6 +2257,7 @@ fn source_failure(
     }
 }
 
+#[cfg(unix)]
 fn publish_handover_source_at(
     directory_fd: &OwnedFd,
     config: &Path,
@@ -2224,7 +2344,28 @@ fn publish_handover_source_at(
     })
 }
 
-#[cfg(test)]
+/// Hold the published letter and require the inode that was staged.
+#[cfg(unix)]
+fn pin_published(
+    source: &PublishedHandover,
+    digest: &str,
+    owner_home: &Path,
+    owner: Account,
+) -> Result<super::RotationSource, LaneError> {
+    let pinned =
+        super::pin_rotation_source_at(&source.directory, &source.name, digest, owner_home, owner)?;
+    let stat = fstat(&pinned.descriptor)
+        .map_err(|error| LaneError::input("rotate-source", error.to_string()))?;
+    if stat.st_dev != source.device || stat.st_ino != source.inode {
+        return Err(LaneError::input(
+            "rotate-source",
+            "published source inode differs from the staged inode",
+        ));
+    }
+    Ok(pinned)
+}
+
+#[cfg(all(test, unix))]
 fn publish_handover_source(
     config: &Path,
     new_run: &str,
@@ -2243,11 +2384,13 @@ fn publish_handover_source(
 /// # Errors
 ///
 /// Refuses an unsettled run, unmeasured threshold without force or changed reply evidence.
-#[allow(clippy::too_many_lines)]
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &RotateRequest) -> Result<Value, LaneError> {
     run_with_host_root(owner_home, request, Path::new("/"), 0)
 }
 
+/// Share the loop's configuration with other readers while a rotation changes a record.
+#[cfg(unix)]
 fn configuration_hold(
     owner_home: &Path,
     request: &RotateRequest,
@@ -2259,7 +2402,7 @@ fn configuration_hold(
     crate::install::lock_loop_config(&config, true).map(Some)
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(unix)]
 pub(crate) fn run_with_host_root(
     owner_home: &Path,
     request: &RotateRequest,
@@ -2290,8 +2433,30 @@ pub(crate) fn run_with_host_root(
     let verified_home = home::verify_host_prefix_from(host_root, owner_home, caller, root_uid)?;
     let verified_runs =
         home::verify_host_launch_root(host_root, owner_home, root, caller, root_uid)?;
+    rotate_held(
+        owner_home,
+        request,
+        &plan,
+        root,
+        settings.context_threshold,
+        &verified_home,
+        &verified_runs,
+    )
+}
+
+/// Preview, recover or continue the rotation of a run beneath its held directories.
+fn rotate_held(
+    owner_home: &Path,
+    request: &RotateRequest,
+    plan: &Plan,
+    root: &Path,
+    threshold: Option<f64>,
+    verified_home: &HeldDir,
+    verified_runs: &HeldDir,
+) -> Result<Value, LaneError> {
+    let caller = crate::account::caller();
     let store = RotationStore {
-        runs: &verified_runs,
+        runs: verified_runs,
         owner: caller,
     };
     let mailbox = if request.dry_run {
@@ -2340,6 +2505,58 @@ pub(crate) fn run_with_host_root(
         ));
     }
     require_rotation_replies(&old)?;
+    let (program, handover) = read_handover(
+        owner_home,
+        request,
+        plan,
+        root,
+        (verified_home, verified_runs),
+        &old,
+        &record_identity,
+    )?;
+    execute_rotation_at(
+        owner_home,
+        verified_home,
+        &store,
+        &record_identity,
+        request,
+        old,
+        handover,
+        threshold,
+        program,
+        mailbox,
+        |name| preview_worker(owner_home, &request.loop_name, &store, root, name),
+        |_| Ok(()),
+        super::run,
+    )
+}
+
+/// Select the free user that a launch of this run would take.
+#[cfg(unix)]
+fn preview_worker(
+    owner_home: &Path,
+    loop_name: &str,
+    store: &RotationStore<'_>,
+    root: &Path,
+    run: &str,
+) -> Result<Worker, LaneError> {
+    let (base, count) = super::worker_range(owner_home, loop_name)?;
+    preview_worker_uid_at(store, root, run, base, count)
+}
+
+/// Read the handover in the private namespace of the recorded container program, and
+/// name that program for the next launch.
+#[cfg(unix)]
+fn read_handover(
+    owner_home: &Path,
+    request: &RotateRequest,
+    _plan: &Plan,
+    root: &Path,
+    (verified_home, verified_runs): (&HeldDir, &HeldDir),
+    old: &Value,
+    record_identity: &str,
+) -> Result<(PathBuf, Value), LaneError> {
+    let caller = Uid::effective().as_raw();
     let podman = PathBuf::from(
         old["plan"]["runtime_argv"][0]
             .as_str()
@@ -2355,7 +2572,7 @@ pub(crate) fn run_with_host_root(
         &request.run,
         owner_home,
         root,
-        &record_identity,
+        record_identity,
     )?);
     let output = build::run_checked_with_private_launch(
         &podman,
@@ -2364,31 +2581,14 @@ pub(crate) fn run_with_host_root(
         owner_home,
         60,
         "rotation-handover",
-        &verified_home,
+        verified_home,
         root,
-        &verified_runs,
+        verified_runs,
         None,
     )?;
-    let handover: Value = serde_json::from_str(&output)
+    let handover = serde_json::from_str(&output)
         .map_err(|error| LaneError::input("rotate-handover", error.to_string()))?;
-    execute_rotation_at(
-        owner_home,
-        &verified_home,
-        &store,
-        &record_identity,
-        request,
-        old,
-        handover,
-        settings.context_threshold,
-        podman,
-        mailbox,
-        |name| {
-            let (base, count) = super::worker_range(owner_home, &request.loop_name)?;
-            preview_worker_uid_at(&store, root, name, base, count)
-        },
-        |_| Ok(()),
-        super::run,
-    )
+    Ok((podman, handover))
 }
 
 // The entry owns the reservation and handover snapshots while the mailbox lock is held.
@@ -2399,7 +2599,7 @@ pub(crate) fn run_with_host_root(
 )]
 fn execute_rotation_at(
     owner_home: &Path,
-    verified_home: &OwnedFd,
+    verified_home: &HeldDir,
     store: &RotationStore<'_>,
     record_identity: &str,
     request: &RotateRequest,
@@ -2407,12 +2607,12 @@ fn execute_rotation_at(
     mut handover: Value,
     threshold: Option<f64>,
     podman: PathBuf,
-    mailbox: Option<nix::fcntl::Flock<File>>,
-    preview_uid: impl FnOnce(&str) -> Result<u32, LaneError>,
+    mailbox: Option<Mailbox>,
+    preview_worker: impl FnOnce(&str) -> Result<Worker, LaneError>,
     after_publication: impl FnOnce(&Path) -> Result<(), LaneError>,
     provision: impl FnOnce(&Path, &LaunchRequest) -> Result<Value, LaneError>,
 ) -> Result<Value, LaneError> {
-    let caller = Uid::effective().as_raw();
+    let caller = crate::account::caller();
     let door_scope = match old["door_scope"].as_str() {
         Some("work") => crate::door::Scope::Work,
         Some("review") => crate::door::Scope::Review,
@@ -2462,10 +2662,10 @@ fn execute_rotation_at(
     let sign_in_source =
         crate::credential::sign_in_dir(owner_home, &request.loop_name).join("auth.json");
     if request.dry_run {
-        let worker_uid = preview_uid(&preview_name)?;
-        let handover = handover_preview_fields(&letter, &digest, worker_uid, &sign_in_source);
+        let worker = preview_worker(&preview_name)?;
+        let handover = handover_preview_fields(&letter, &digest, worker, &sign_in_source);
         return Ok(
-            json!({"schema":1,"command":"rotate","dry_run":true,"old_run":request.run,"new_run":preview_name,"context":context,"threshold":threshold,"handover_letter":handover["handover_letter"],"handover_bytes":handover["handover_bytes"],"handover_sha256":handover["handover_sha256"],"worker_uid":handover["worker_uid"],"sign_in_source":handover["sign_in_source"],"rotation":rotation,"changed":false}),
+            json!({"schema":1,"command":"rotate","dry_run":true,"old_run":request.run,"new_run":preview_name,"context":context,"threshold":threshold,"handover_letter":handover["handover_letter"],"handover_bytes":handover["handover_bytes"],"handover_sha256":handover["handover_sha256"],(WORKER_FIELD):handover[WORKER_FIELD],"sign_in_source":handover["sign_in_source"],"rotation":rotation,"changed":false}),
         );
     }
     let config = owner_home.join(".config/loops").join(&request.loop_name);
@@ -2517,26 +2717,8 @@ fn execute_rotation_at(
         }
     };
     let pinned_source = match after_publication(&source.path)
-        .and_then(|()| {
-            super::pin_rotation_source_at(
-                &source.directory,
-                &source.name,
-                &digest,
-                owner_home,
-                caller,
-            )
-        })
-        .and_then(|pinned| {
-            let stat = fstat(&pinned.descriptor)
-                .map_err(|error| LaneError::input("rotate-source", error.to_string()))?;
-            if stat.st_dev != source.device || stat.st_ino != source.inode {
-                return Err(LaneError::input(
-                    "rotate-source",
-                    "published source inode differs from the staged inode",
-                ));
-            }
-            Ok(pinned)
-        }) {
+        .and_then(|()| pin_published(&source, &digest, owner_home, caller))
+    {
         Ok(source) => source,
         Err(error) => {
             let fault = withdraw_source(&source, "source-pin", error);
@@ -2549,7 +2731,7 @@ fn execute_rotation_at(
                 &digest,
                 &fault.error,
                 fault.residue.as_ref(),
-                Some(&source.directory),
+                Some(&config_fd),
                 prepared.attempt_instant,
                 mailbox_lock,
             )?;
@@ -2571,7 +2753,7 @@ fn execute_rotation_at(
                     &digest,
                     &fault.error,
                     fault.residue.as_ref(),
-                    Some(&source.directory),
+                    Some(&config_fd),
                     prepared.attempt_instant,
                     mailbox_lock,
                 )?;
@@ -2600,7 +2782,7 @@ fn execute_rotation_at(
             &preview_name,
             &digest,
             &error,
-            &source.directory,
+            &config_fd,
             prepared.attempt_instant,
             mailbox_lock,
         )?;
@@ -2624,7 +2806,7 @@ fn execute_rotation_at(
             &digest,
             &error,
             None,
-            Some(&source.directory),
+            Some(&config_fd),
             prepared.attempt_instant,
             mailbox_lock,
         )?;
@@ -2664,7 +2846,7 @@ fn execute_rotation_at(
                 &new_run,
                 &digest,
                 &error,
-                &source.directory,
+                &config_fd,
                 prepared.attempt_instant,
             )?;
             return Err(error);
@@ -2686,17 +2868,15 @@ fn execute_rotation(
     handover: Value,
     threshold: Option<f64>,
     podman: PathBuf,
-    mailbox: Option<nix::fcntl::Flock<File>>,
-    preview_uid: impl FnOnce(&str) -> Result<u32, LaneError>,
+    mailbox: Option<Mailbox>,
+    preview_worker: impl FnOnce(&str) -> Result<Worker, LaneError>,
     after_publication: impl FnOnce(&Path) -> Result<(), LaneError>,
     provision: impl FnOnce(&Path, &LaunchRequest) -> Result<Value, LaneError>,
 ) -> Result<Value, LaneError> {
     let _configuration = configuration_hold(owner_home, request)?;
     with_test_store(root, |store| {
         let identity = store.identity(&request.run)?;
-        let verified_home: OwnedFd = File::open(owner_home)
-            .map_err(|error| LaneError::input("rotate-letter", error.to_string()))?
-            .into();
+        let verified_home = test_directory(owner_home);
         execute_rotation_at(
             owner_home,
             &verified_home,
@@ -2708,19 +2888,227 @@ fn execute_rotation(
             threshold,
             podman,
             mailbox,
-            preview_uid,
+            preview_worker,
             after_publication,
             provision,
         )
     })
 }
 
+/// Rules over the record and the letter alone, which hold on every host.
 #[cfg(test)]
+mod rule_tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::{RotateRequest, check_rotation, handover_letter, stop_for_last_round};
+
+    /// A complete link between the runs `R` and `new_run`.
+    pub(super) fn rotation_shape(new_run: &str) -> serde_json::Value {
+        json!({"old_run":"R","new_run":new_run,"context":{"state":"unknown"},"threshold":null,"force_reason":"host measurement","digest_override_reason":null,"stop_letter":{"name":"review-1.md","placed_at_unix_ns":1},"replies":[{"step":"review","outbox":"review.md","sha256":"old-digest","inbox":["review.md","review-1.md"]}],"inbox_letters":[{"step":"review","name":"review.md","sha256":"round"},{"step":"review","name":"review-1.md","sha256":"later"}],"next_task":{"state":"absent","sha256":null}})
+    }
+
+    /// ´test:unit:rotation-record-requires-carried-letters-and-explicit-next-state´
+    #[test]
+    fn rotation_record_requires_carried_letters_and_explicit_next_state() {
+        let intact = rotation_shape("R-rotation-1");
+        super::validate_rotation_record(&intact).expect("one rotation shape");
+        for key in ["inbox_letters", "next_task"] {
+            let mut missing = intact.clone();
+            missing
+                .as_object_mut()
+                .expect("rotation object")
+                .remove(key);
+            let error = super::validate_rotation_record(&missing).expect_err("missing key");
+            assert_eq!(error.kind, "rotate-record");
+            assert!(error.detail.contains(key));
+        }
+        let mut omitted_letter = intact.clone();
+        omitted_letter["inbox_letters"]
+            .as_array_mut()
+            .expect("carried")
+            .pop();
+        assert_eq!(
+            super::validate_rotation_record(&omitted_letter)
+                .expect_err("omitted carried letter")
+                .kind,
+            "rotate-record"
+        );
+        let mut absent_digest = intact;
+        absent_digest["next_task"]["sha256"] = json!("unexpected");
+        assert_eq!(
+            super::validate_rotation_record(&absent_digest)
+                .expect_err("absent task cannot carry digest")
+                .kind,
+            "rotate-record"
+        );
+    }
+
+    /// ´test:unit:rotation-selects-stop-of-final-settled-step´
+    #[test]
+    fn rotation_selects_stop_of_final_settled_step() {
+        let record = json!({"rounds":[{"reply_designation":{"state":"unmeasured"},"step":"review","phase":"settled","ended_by":"by-report-after-stop"}],"mail":[
+            {"step":"review","name":"review-1.md","stop":true,"state":"placed","placed_at_unix_ns":1},
+            {"step":"later","name":"later.md","stop":true,"state":"placed","placed_at_unix_ns":2}]});
+        assert_eq!(
+            stop_for_last_round(&record).expect("last round stop")["name"],
+            "review-1.md"
+        );
+        let missing = json!({"rounds":record["rounds"],"mail":[record["mail"][1]]});
+        assert_eq!(
+            stop_for_last_round(&missing)
+                .expect_err("later step is unrelated")
+                .kind,
+            "rotate-stop"
+        );
+    }
+
+    /// ´test:unit:rotation-requires-settlement-and-measured-threshold-or-force´
+    #[test]
+    fn rotation_requires_settlement_and_measured_threshold_or_force() {
+        let record = json!({"phase":"settled","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"review","phase":"settled","ended_by":"by-report-after-stop"}],"mail":[{"step":"review","stop":true,"state":"placed"}]});
+        assert_eq!(
+            check_rotation(&record, &json!({"state":"unknown"}), Some(0.8), None)
+                .expect_err("unknown")
+                .kind,
+            "rotate-context"
+        );
+        check_rotation(
+            &record,
+            &json!({"state":"unknown"}),
+            Some(0.8),
+            Some("host measurement"),
+        )
+        .expect("forced unknown");
+        assert_eq!(
+            check_rotation(
+                &record,
+                &json!({"state":"measured","fraction":0.7}),
+                Some(0.8),
+                None
+            )
+            .expect_err("below limit")
+            .kind,
+            "rotate-threshold"
+        );
+        check_rotation(
+            &record,
+            &json!({"state":"measured","fraction":0.8}),
+            Some(0.8),
+            None,
+        )
+        .expect("crossed limit");
+        let live = json!({"phase":"started","rounds":[{"reply_designation":{"state":"unmeasured"},"phase":"running"}]});
+        assert_eq!(
+            check_rotation(&live, &json!({"state":"unknown"}), None, Some("force"))
+                .expect_err("live refuses force")
+                .kind,
+            "rotate-live"
+        );
+    }
+
+    /// ´test:unit:handover-names-inbox-and-carries-reply-body´
+    #[test]
+    fn handover_names_inbox_and_carries_reply_body() {
+        let letter = handover_letter(
+            &json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}}),
+            &json!({"replies":[{"step":"dispatch","outbox":"dispatch.md","sha256":"digest","bytes":8,"inbox":["dispatch.md","dispatch-1.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":"round","bytes":7,"body":"Question","body_truncated":false},{"step":"dispatch","name":"dispatch-1.md","sha256":"extra","bytes":6,"body":"Follow","body_truncated":false}],"body":"A reply.","body_truncated":false}],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}}),
+            "R",
+        ).expect("handover");
+        assert!(letter.contains("Model: gpt-6-sol\nEffort: high"));
+        assert!(letter.contains("dispatch-1.md"));
+        assert!(letter.contains("A reply."));
+    }
+
+    /// ´test:unit:handover-byte-snapshots-carry-inbox-cut-marker-and-next-task´
+    #[test]
+    fn handover_byte_snapshots_carry_inbox_cut_marker_and_next_task() {
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            crate::build::sha256_bytes(b"abc", Path::new("/")).expect("whole digest"),
+            digest
+        );
+        let record = json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}});
+        let reply = json!({"step":"dispatch","outbox":"dispatch.md","sha256":digest,"bytes":3,"inbox":["dispatch.md","dispatch-1.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":digest,"bytes":3,"body":"abc","body_truncated":false},{"step":"dispatch","name":"dispatch-1.md","sha256":digest,"bytes":3,"body":"abc","body_truncated":false}],"body":"abc","body_truncated":false});
+        let absent = json!({"replies":[reply],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}});
+        let no_next = handover_letter(&record, &absent, "R").expect("without next");
+        assert_eq!(
+            no_next,
+            include_str!("../../tests/fixtures/handover-no-next.txt")
+        );
+        let legacy = format!(
+            "Model: gpt-6-sol\nEffort: high\n\nHandover from run R. Continue from these replies of record in round order.\n\n## dispatch: dispatch.md\nDigest: {digest}\nInbox letters answered: [\"dispatch.md\",\"dispatch-1.md\"]\n\nabc\n\n"
+        );
+        assert!(no_next.starts_with(&legacy));
+        let mut cut = reply;
+        cut["inbox_letters"][1]["body"] = json!("a");
+        cut["inbox_letters"][1]["body_truncated"] = json!(true);
+        let with_next = json!({"replies":[cut],"next_task":{"state":"present","sha256":digest,"bytes":3,"body":"abc","body_truncated":false}});
+        let next_letter = handover_letter(&record, &with_next, "R").expect("with next");
+        assert_eq!(
+            next_letter,
+            include_str!("../../tests/fixtures/handover-next.txt")
+        );
+        assert_ne!(
+            crate::build::sha256_bytes(no_next.as_bytes(), Path::new("/")).expect("first digest"),
+            crate::build::sha256_bytes(next_letter.as_bytes(), Path::new("/"))
+                .expect("next digest")
+        );
+    }
+
+    /// ´test:unit:handover-size-bound-marks-the-whole-cut-body´
+    #[test]
+    fn handover_size_bound_marks_the_whole_cut_body() {
+        let whole = "x".repeat(usize::try_from(crate::home::MAX_LETTER).expect("bound fits"));
+        let digest = crate::build::sha256_bytes(whole.as_bytes(), Path::new("/"))
+            .expect("whole body digest");
+        let record = json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}});
+        let handover = json!({"replies":[{"step":"dispatch","outbox":"dispatch.md","sha256":digest,"bytes":whole.len(),"inbox":["dispatch.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":digest,"bytes":whole.len(),"body":whole,"body_truncated":false}],"body":"ok","body_truncated":false}],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}});
+        let letter = handover_letter(&record, &handover, "R").expect("bounded handover");
+        assert!(letter.len() as u64 <= crate::home::MAX_LETTER);
+        assert!(letter.contains("[TRUNCATED INBOX BODY:"));
+        assert!(letter.contains(&format!("whole SHA-256 {digest}]")));
+    }
+
+    /// ´test:unit:rotation-form-requires-a-reason-for-force´
+    #[test]
+    fn rotation_form_requires_a_reason_for_force() {
+        let args = ["alpha", "R", "--force", "host measured"].map(str::to_owned);
+        assert_eq!(
+            RotateRequest::parse(&args).expect("force").force.as_deref(),
+            Some("host measured")
+        );
+        assert_eq!(
+            RotateRequest::parse(&["alpha", "R", "--force", ""].map(str::to_owned))
+                .expect_err("empty reason")
+                .kind,
+            "rotate-force"
+        );
+        let digest = "ab".repeat(32);
+        let with_digest = ["alpha", "R", "--expect-digest", &digest].map(str::to_owned);
+        assert_eq!(
+            RotateRequest::parse(&with_digest)
+                .expect("expected digest")
+                .expect_digest,
+            Some(digest)
+        );
+        assert_eq!(
+            RotateRequest::parse(&["alpha", "R", "--expect-digest", "short"].map(str::to_owned))
+                .expect_err("invalid digest")
+                .kind,
+            "rotate-handover"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
+    use super::rule_tests::rotation_shape;
     use super::{
-        RotateRequest, check_rotation, execute_rotation, handover_letter, handover_preview_fields,
-        link_intent, preview_worker_uid, publish_checked_intent, publish_handover_source,
-        publish_intent, recover_pending_rotation, render_handover, stop_for_last_round,
+        RotateRequest, execute_rotation, handover_letter, handover_preview_fields, link_intent,
+        preview_worker_uid, publish_checked_intent, publish_handover_source, publish_intent,
+        recover_pending_rotation, render_handover,
     };
     use serde_json::json;
     use std::cell::Cell;
@@ -4212,46 +4600,6 @@ mod tests {
         assert_eq!(retry["new_run"], "R-rotation-2");
     }
 
-    fn rotation_shape(new_run: &str) -> serde_json::Value {
-        json!({"old_run":"R","new_run":new_run,"context":{"state":"unknown"},"threshold":null,"force_reason":"host measurement","digest_override_reason":null,"stop_letter":{"name":"review-1.md","placed_at_unix_ns":1},"replies":[{"step":"review","outbox":"review.md","sha256":"old-digest","inbox":["review.md","review-1.md"]}],"inbox_letters":[{"step":"review","name":"review.md","sha256":"round"},{"step":"review","name":"review-1.md","sha256":"later"}],"next_task":{"state":"absent","sha256":null}})
-    }
-
-    /// ´test:unit:rotation-record-requires-carried-letters-and-explicit-next-state´
-    #[test]
-    fn rotation_record_requires_carried_letters_and_explicit_next_state() {
-        let intact = rotation_shape("R-rotation-1");
-        super::validate_rotation_record(&intact).expect("one rotation shape");
-        for key in ["inbox_letters", "next_task"] {
-            let mut missing = intact.clone();
-            missing
-                .as_object_mut()
-                .expect("rotation object")
-                .remove(key);
-            let error = super::validate_rotation_record(&missing).expect_err("missing key");
-            assert_eq!(error.kind, "rotate-record");
-            assert!(error.detail.contains(key));
-        }
-        let mut omitted_letter = intact.clone();
-        omitted_letter["inbox_letters"]
-            .as_array_mut()
-            .expect("carried")
-            .pop();
-        assert_eq!(
-            super::validate_rotation_record(&omitted_letter)
-                .expect_err("omitted carried letter")
-                .kind,
-            "rotate-record"
-        );
-        let mut absent_digest = intact;
-        absent_digest["next_task"]["sha256"] = json!("unexpected");
-        assert_eq!(
-            super::validate_rotation_record(&absent_digest)
-                .expect_err("absent task cannot carry digest")
-                .kind,
-            "rotate-record"
-        );
-    }
-
     fn intent_fixture(with_new: bool) -> (tempfile::TempDir, serde_json::Value) {
         let root = tempfile::TempDir::new_in("/tmp").expect("fixture root");
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("root mode");
@@ -4535,132 +4883,6 @@ mod tests {
         assert_eq!(error.kind, "rotate-pending");
     }
 
-    /// ´test:unit:rotation-selects-stop-of-final-settled-step´
-    #[test]
-    fn rotation_selects_stop_of_final_settled_step() {
-        let record = json!({"rounds":[{"reply_designation":{"state":"unmeasured"},"step":"review","phase":"settled","ended_by":"by-report-after-stop"}],"mail":[
-            {"step":"review","name":"review-1.md","stop":true,"state":"placed","placed_at_unix_ns":1},
-            {"step":"later","name":"later.md","stop":true,"state":"placed","placed_at_unix_ns":2}]});
-        assert_eq!(
-            stop_for_last_round(&record).expect("last round stop")["name"],
-            "review-1.md"
-        );
-        let missing = json!({"rounds":record["rounds"],"mail":[record["mail"][1]]});
-        assert_eq!(
-            stop_for_last_round(&missing)
-                .expect_err("later step is unrelated")
-                .kind,
-            "rotate-stop"
-        );
-    }
-
-    /// ´test:unit:rotation-requires-settlement-and-measured-threshold-or-force´
-    #[test]
-    fn rotation_requires_settlement_and_measured_threshold_or_force() {
-        let record = json!({"phase":"settled","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"review","phase":"settled","ended_by":"by-report-after-stop"}],"mail":[{"step":"review","stop":true,"state":"placed"}]});
-        assert_eq!(
-            check_rotation(&record, &json!({"state":"unknown"}), Some(0.8), None)
-                .expect_err("unknown")
-                .kind,
-            "rotate-context"
-        );
-        check_rotation(
-            &record,
-            &json!({"state":"unknown"}),
-            Some(0.8),
-            Some("host measurement"),
-        )
-        .expect("forced unknown");
-        assert_eq!(
-            check_rotation(
-                &record,
-                &json!({"state":"measured","fraction":0.7}),
-                Some(0.8),
-                None
-            )
-            .expect_err("below limit")
-            .kind,
-            "rotate-threshold"
-        );
-        check_rotation(
-            &record,
-            &json!({"state":"measured","fraction":0.8}),
-            Some(0.8),
-            None,
-        )
-        .expect("crossed limit");
-        let live = json!({"phase":"started","rounds":[{"reply_designation":{"state":"unmeasured"},"phase":"running"}]});
-        assert_eq!(
-            check_rotation(&live, &json!({"state":"unknown"}), None, Some("force"))
-                .expect_err("live refuses force")
-                .kind,
-            "rotate-live"
-        );
-    }
-
-    /// ´test:unit:handover-names-inbox-and-carries-reply-body´
-    #[test]
-    fn handover_names_inbox_and_carries_reply_body() {
-        let letter = handover_letter(
-            &json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}}),
-            &json!({"replies":[{"step":"dispatch","outbox":"dispatch.md","sha256":"digest","bytes":8,"inbox":["dispatch.md","dispatch-1.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":"round","bytes":7,"body":"Question","body_truncated":false},{"step":"dispatch","name":"dispatch-1.md","sha256":"extra","bytes":6,"body":"Follow","body_truncated":false}],"body":"A reply.","body_truncated":false}],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}}),
-            "R",
-        ).expect("handover");
-        assert!(letter.contains("Model: gpt-6-sol\nEffort: high"));
-        assert!(letter.contains("dispatch-1.md"));
-        assert!(letter.contains("A reply."));
-    }
-
-    /// ´test:unit:handover-byte-snapshots-carry-inbox-cut-marker-and-next-task´
-    #[test]
-    fn handover_byte_snapshots_carry_inbox_cut_marker_and_next_task() {
-        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert_eq!(
-            crate::build::sha256_bytes(b"abc", Path::new("/")).expect("whole digest"),
-            digest
-        );
-        let record = json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}});
-        let reply = json!({"step":"dispatch","outbox":"dispatch.md","sha256":digest,"bytes":3,"inbox":["dispatch.md","dispatch-1.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":digest,"bytes":3,"body":"abc","body_truncated":false},{"step":"dispatch","name":"dispatch-1.md","sha256":digest,"bytes":3,"body":"abc","body_truncated":false}],"body":"abc","body_truncated":false});
-        let absent = json!({"replies":[reply],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}});
-        let no_next = handover_letter(&record, &absent, "R").expect("without next");
-        assert_eq!(
-            no_next,
-            include_str!("../../tests/fixtures/handover-no-next.txt")
-        );
-        let legacy = format!(
-            "Model: gpt-6-sol\nEffort: high\n\nHandover from run R. Continue from these replies of record in round order.\n\n## dispatch: dispatch.md\nDigest: {digest}\nInbox letters answered: [\"dispatch.md\",\"dispatch-1.md\"]\n\nabc\n\n"
-        );
-        assert!(no_next.starts_with(&legacy));
-        let mut cut = reply;
-        cut["inbox_letters"][1]["body"] = json!("a");
-        cut["inbox_letters"][1]["body_truncated"] = json!(true);
-        let with_next = json!({"replies":[cut],"next_task":{"state":"present","sha256":digest,"bytes":3,"body":"abc","body_truncated":false}});
-        let next_letter = handover_letter(&record, &with_next, "R").expect("with next");
-        assert_eq!(
-            next_letter,
-            include_str!("../../tests/fixtures/handover-next.txt")
-        );
-        assert_ne!(
-            crate::build::sha256_bytes(no_next.as_bytes(), Path::new("/")).expect("first digest"),
-            crate::build::sha256_bytes(next_letter.as_bytes(), Path::new("/"))
-                .expect("next digest")
-        );
-    }
-
-    /// ´test:unit:handover-size-bound-marks-the-whole-cut-body´
-    #[test]
-    fn handover_size_bound_marks_the_whole_cut_body() {
-        let whole = "x".repeat(usize::try_from(crate::home::MAX_LETTER).expect("bound fits"));
-        let digest = crate::build::sha256_bytes(whole.as_bytes(), Path::new("/"))
-            .expect("whole body digest");
-        let record = json!({"model_selection":{"model":"gpt-6-sol","effort":"high"}});
-        let handover = json!({"replies":[{"step":"dispatch","outbox":"dispatch.md","sha256":digest,"bytes":whole.len(),"inbox":["dispatch.md"],"inbox_letters":[{"step":"dispatch","name":"dispatch.md","sha256":digest,"bytes":whole.len(),"body":whole,"body_truncated":false}],"body":"ok","body_truncated":false}],"next_task":{"state":"absent","sha256":null,"bytes":null,"body":null,"body_truncated":false}});
-        let letter = handover_letter(&record, &handover, "R").expect("bounded handover");
-        assert!(letter.len() as u64 <= crate::home::MAX_LETTER);
-        assert!(letter.contains("[TRUNCATED INBOX BODY:"));
-        assert!(letter.contains(&format!("whole SHA-256 {digest}]")));
-    }
-
     /// ´test:unit:rotation-step-evidence-checks-whole-delivery-digest´
     #[test]
     fn rotation_step_evidence_checks_whole_delivery_digest() {
@@ -4872,35 +5094,5 @@ mod tests {
         let source = publish_handover_source(&config, "R-rotation-1", &changing).expect("publish");
         assert_eq!(fs::read(source).expect("letter bytes"), preview.as_bytes());
         assert_eq!(rendered, digest);
-    }
-
-    /// ´test:unit:rotation-form-requires-a-reason-for-force´
-    #[test]
-    fn rotation_form_requires_a_reason_for_force() {
-        let args = ["alpha", "R", "--force", "host measured"].map(str::to_owned);
-        assert_eq!(
-            RotateRequest::parse(&args).expect("force").force.as_deref(),
-            Some("host measured")
-        );
-        assert_eq!(
-            RotateRequest::parse(&["alpha", "R", "--force", ""].map(str::to_owned))
-                .expect_err("empty reason")
-                .kind,
-            "rotate-force"
-        );
-        let digest = "ab".repeat(32);
-        let with_digest = ["alpha", "R", "--expect-digest", &digest].map(str::to_owned);
-        assert_eq!(
-            RotateRequest::parse(&with_digest)
-                .expect("expected digest")
-                .expect_digest,
-            Some(digest)
-        );
-        assert_eq!(
-            RotateRequest::parse(&["alpha", "R", "--expect-digest", "short"].map(str::to_owned))
-                .expect_err("invalid digest")
-                .kind,
-            "rotate-handover"
-        );
     }
 }

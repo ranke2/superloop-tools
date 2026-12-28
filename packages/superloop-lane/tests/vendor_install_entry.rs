@@ -1,5 +1,7 @@
 //! Production command admission and the shared protected payload writer.
 
+#![cfg(unix)]
+
 #[path = "support/entry.rs"]
 mod entry;
 

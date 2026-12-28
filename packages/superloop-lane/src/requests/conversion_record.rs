@@ -1,12 +1,19 @@
 //! Read-only, versioned conversion progress under a deployment-owned directory.
 //! Source evidence is referenced here; its owners still check its meaning.
 
-use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use superloop_cli_common::platform::access::verify_only_trusted_can_replace;
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::Principal;
 
 use super::store;
+use crate::held::{HeldDir, OwnerRef};
 
 pub const RECORD_NAME: &str = "conversion-v1.json";
 /// A phase record carries references and progress, not source journals or payloads.
@@ -440,6 +447,32 @@ impl RecordV1 {
     }
 }
 
+/// Require a directory of the owner that neither its group nor others may write.
+#[cfg(unix)]
+fn check_directory(parent: &HeldDir, owner: OwnerRef<'_>) -> Result<(), RecordReadError> {
+    let stat = fstat(parent).map_err(|_| RecordReadError::UnsafeDirectory)?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
+        || stat.st_uid != owner
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err(RecordReadError::UnsafeDirectory);
+    }
+    Ok(())
+}
+
+/// Require a directory of the owner in which only the owner and the host may replace an
+/// entry. Reading it may be open to others, as on Unix; the record itself is private.
+#[cfg(windows)]
+fn check_directory(parent: &HeldDir, owner: OwnerRef<'_>) -> Result<(), RecordReadError> {
+    let unsafe_directory = |_| RecordReadError::UnsafeDirectory;
+    let found = Principal::owner_of(parent.as_handle()).map_err(unsafe_directory)?;
+    let trusted = crate::pinned::trusted_with(owner.clone()).map_err(unsafe_directory)?;
+    if found != *owner || verify_only_trusted_can_replace(parent.as_handle(), &trusted).is_err() {
+        return Err(RecordReadError::UnsafeDirectory);
+    }
+    Ok(())
+}
+
 /// Read a complete record through the deployment owner's held directory.
 ///
 /// Absence is distinct from an unreadable or invalid record. This reader does
@@ -450,17 +483,11 @@ impl RecordV1 {
 /// Refuses unsafe directory or leaf custody, oversized or damaged bytes,
 /// unknown schema, wrong registered store, or inconsistent record fields.
 pub fn read_record(
-    parent: &OwnedFd,
-    expected_owner: u32,
+    parent: &HeldDir,
+    expected_owner: OwnerRef<'_>,
     expected_store: &str,
 ) -> Result<RecordRead, RecordReadError> {
-    let stat = fstat(parent).map_err(|_| RecordReadError::UnsafeDirectory)?;
-    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-        || stat.st_uid != expected_owner
-        || stat.st_mode & 0o022 != 0
-    {
-        return Err(RecordReadError::UnsafeDirectory);
-    }
+    check_directory(parent, expected_owner)?;
     let Some(bytes) = store::read_leaf(parent, RECORD_NAME, expected_owner, RECORD_MAX_BYTES)
         .map_err(|error| RecordReadError::LeafRead(error.detail))?
     else {
@@ -474,10 +501,15 @@ pub fn read_record(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs::{self, File, Permissions};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::held::{current_owner, owner_ref};
+    #[cfg(windows)]
+    use crate::pinned::fixtures;
 
     fn sample() -> RecordV1 {
         RecordV1 {
@@ -508,20 +540,76 @@ mod tests {
         }
     }
 
-    fn parent() -> (tempfile::TempDir, OwnedFd) {
+    #[cfg(windows)]
+    fn parent() -> (tempfile::TempDir, HeldDir) {
+        let directory = tempfile::tempdir().unwrap();
+        fixtures::folder(directory.path(), "deployment", &fixtures::private());
+        let held = HeldDir::open_root(&directory.path().join("deployment")).unwrap();
+        (directory, held)
+    }
+
+    #[cfg(unix)]
+    fn parent() -> (tempfile::TempDir, HeldDir) {
         let directory = tempfile::tempdir().unwrap();
         let fd = File::open(directory.path()).unwrap().into();
         (directory, fd)
     }
 
+    #[cfg(windows)]
+    fn write(directory: &tempfile::TempDir, bytes: &[u8]) {
+        let place = directory.path().join("deployment");
+        drop(std::fs::remove_file(place.join(RECORD_NAME)));
+        fixtures::file(&place, RECORD_NAME, &fixtures::private(), bytes);
+    }
+
+    #[cfg(unix)]
     fn write(directory: &tempfile::TempDir, bytes: &[u8]) {
         let path = directory.path().join(RECORD_NAME);
         fs::write(&path, bytes).unwrap();
         fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn read(fd: &OwnedFd) -> Result<RecordRead, RecordReadError> {
-        read_record(fd, nix::unistd::Uid::effective().as_raw(), "store-a")
+    fn read(fd: &HeldDir) -> Result<RecordRead, RecordReadError> {
+        let owner = current_owner().unwrap();
+        read_record(fd, owner_ref(&owner), "store-a")
+    }
+
+    /// A reader on the folder is accepted, a writer is not, and the record itself admits
+    /// neither.
+    ///
+    /// ´test:unit:windows-conversion-record-refuses-foreign-custody´
+    #[cfg(windows)]
+    #[test]
+    fn windows_conversion_record_refuses_foreign_custody() {
+        use superloop_cli_common::platform::access::{AccessEntry, Reach, Rights, grant};
+        use superloop_cli_common::platform::dir::Access;
+        use superloop_cli_common::platform::identity::Role;
+
+        let directory = tempfile::tempdir().unwrap();
+        let place = fixtures::folder(directory.path(), "deployment", &fixtures::shared());
+        let held = HeldDir::open_root(&place).unwrap();
+        assert_eq!(read(&held), Ok(RecordRead::NoConversion));
+
+        let bytes = serde_json::to_vec(&sample()).unwrap();
+        fixtures::file(&place, RECORD_NAME, &fixtures::shared(), &bytes);
+        assert!(matches!(read(&held), Err(RecordReadError::LeafRead(_))));
+        std::fs::remove_file(place.join(RECORD_NAME)).unwrap();
+        fixtures::file(&place, RECORD_NAME, &fixtures::private(), &bytes);
+        assert!(matches!(read(&held), Ok(RecordRead::Present(_))));
+
+        let host = Principal::system().unwrap();
+        assert_eq!(
+            read_record(&held, &host, "store-a"),
+            Err(RecordReadError::UnsafeDirectory)
+        );
+        let managed = HeldDir::open_root_with(&place, Access::Manage).unwrap();
+        let writer = AccessEntry {
+            principal: Principal::for_role("alpha", Role::Workers).unwrap(),
+            rights: Rights::Modify,
+            reach: Reach::Object,
+        };
+        let _mark = grant(managed.as_handle(), writer).unwrap();
+        assert_eq!(read(&held), Err(RecordReadError::UnsafeDirectory));
     }
 
     /// ´test:unit:conversion-record-valid-and-absent´

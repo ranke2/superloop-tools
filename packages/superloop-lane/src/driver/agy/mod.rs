@@ -1,19 +1,31 @@
 #![doc = include_str!("README.md")]
 
 mod home;
+#[cfg(windows)]
+mod windows;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, FcntlArg, OFlag, OpenHow, ResolveFlag, fcntl, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, SFlag, fchmod, fstatat, mkdirat};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::{Value, json};
 
@@ -24,11 +36,14 @@ pub use lane_lifecycle::{
     usage_diagnostic,
 };
 use lane_lifecycle::{last_complete_line, validate_resume};
+#[cfg(windows)]
+use windows::{auth_status, clean_pure_credentials_and_runtime, isolated_environment};
 
 /// A host Antigravity CLI step using the common durable lifecycle.
 #[derive(Debug, Default)]
 pub struct AgyBackend {
     home: Option<PathBuf>,
+    /// Run directories of the steps that were not released.
     cleanup: Mutex<Vec<PathBuf>>,
     pure_cwds: Mutex<Vec<PathBuf>>,
 }
@@ -43,6 +58,8 @@ const PURE_AUTHORITY: [&str; 5] = [
 const MAX_PURE_AUTHORITY_BYTES: u64 = 1_048_576;
 const MAX_AGY_INPUT_BYTES: usize = 191_580;
 const MAX_CLEANUP_DEPTH: usize = 32;
+/// The only agent definition of a pure home.
+const PURE_AGENT: &[u8] = b"---\nname: superloop-pure\ndescription: Pure text-only evaluation agent.\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\n---\nFollow the user prompt and reply with text only.\n";
 const PURE_READ_ONLY_TOOLS: &[&str] = &["read_file", "update_steps"];
 
 fn check_input_len(size: usize) -> Result<(), String> {
@@ -54,6 +71,7 @@ fn check_input_len(size: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_run_dir(run_dir: &Path) -> Result<OwnedFd, nix::errno::Errno> {
     nix::fcntl::open(
         run_dir,
@@ -62,6 +80,7 @@ fn open_run_dir(run_dir: &Path) -> Result<OwnedFd, nix::errno::Errno> {
     )
 }
 
+#[cfg(unix)]
 fn open_subdir(parent: &OwnedFd, name: &str) -> Result<OwnedFd, nix::errno::Errno> {
     openat2(
         parent,
@@ -72,6 +91,7 @@ fn open_subdir(parent: &OwnedFd, name: &str) -> Result<OwnedFd, nix::errno::Errn
     )
 }
 
+#[cfg(unix)]
 fn ensure_subdir_0700(parent: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
     match mkdirat(parent, name, Mode::S_IRWXU) {
         Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
@@ -82,6 +102,7 @@ fn ensure_subdir_0700(parent: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
+#[cfg(unix)]
 fn remove_entry(parent: &OwnedFd, name: &Path, depth: usize) -> Result<(), String> {
     if depth > MAX_CLEANUP_DEPTH {
         return Err(format!(
@@ -116,6 +137,7 @@ fn remove_entry(parent: &OwnedFd, name: &Path, depth: usize) -> Result<(), Strin
         .map_err(|error| format!("{}: {error}", name.display()))
 }
 
+#[cfg(unix)]
 fn remove_unlisted(parent: &OwnedFd, allowed: &[&str]) -> Result<(), String> {
     let entries = fs::read_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))
         .map_err(|error| error.to_string())?;
@@ -146,6 +168,7 @@ fn remove_unlisted(parent: &OwnedFd, allowed: &[&str]) -> Result<(), String> {
     first_error.map_or(Ok(()), Err)
 }
 
+#[cfg(unix)]
 fn clean_pure_credentials_and_runtime(run_dir: &Path) -> Result<(), String> {
     let root = match open_run_dir(run_dir) {
         Ok(root) => root,
@@ -196,6 +219,10 @@ fn clean_pure_credentials_and_runtime(run_dir: &Path) -> Result<(), String> {
     first_error.map_or(Ok(()), Err)
 }
 
+/// Clean what a panic kept from its release. A Windows backend keeps it: there the missing
+/// release also says that the end of the step is unconfirmed, and a process that still
+/// runs would lose its files.
+#[cfg(unix)]
 impl Drop for AgyBackend {
     fn drop(&mut self) {
         if let Ok(paths) = self.pure_cwds.get_mut() {
@@ -302,6 +329,7 @@ fn empty_denied_refusal(backend: &AgyBackend, events: &[u8]) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
     let root = nix::fcntl::open(
         home,
@@ -319,6 +347,7 @@ fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
     })
 }
 
+#[cfg(unix)]
 fn pure_authority(
     source_dir: &OwnedFd,
     destination_dir: &OwnedFd,
@@ -382,6 +411,7 @@ fn pure_authority(
     Ok(())
 }
 
+#[cfg(unix)]
 fn isolated_environment(
     command: &mut Command,
     selected: &Path,
@@ -424,6 +454,7 @@ fn isolated_environment(
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn set_vendor_umask(command: &mut Command) {
     // SAFETY: the child hook captures nothing and calls only async-signal-safe umask.
@@ -435,8 +466,10 @@ fn set_vendor_umask(command: &mut Command) {
     }
 }
 
+#[cfg(unix)]
 struct PreflightChild(Child);
 
+#[cfg(unix)]
 impl Drop for PreflightChild {
     fn drop(&mut self) {
         let group = nix::unistd::Pid::from_raw(self.0.id().cast_signed());
@@ -446,6 +479,7 @@ impl Drop for PreflightChild {
     }
 }
 
+#[cfg(unix)]
 fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String> {
     let mut command = lane_lifecycle::execution_settings::command("agy")?;
     command
@@ -515,6 +549,7 @@ fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), Strin
     }
 }
 
+#[cfg(unix)]
 fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String> {
     const REFUSAL: &str =
         "agy-auth-absent: agy login --status reported not signed in for selected home";
@@ -617,6 +652,10 @@ impl Backend for AgyBackend {
     }
     fn refusal_token(&self, reason: &str) -> Option<String> {
         let (code, _) = reason.split_once(':')?;
+        #[cfg(windows)]
+        if code == "unmeasured-combination" {
+            return Some(code.to_owned());
+        }
         matches!(
             code,
             "agy-auth-absent"
@@ -649,6 +688,10 @@ impl Backend for AgyBackend {
     }
 
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
+        #[cfg(windows)]
+        if let Some(refusal) = windows::host_refusal() {
+            return Err(refusal);
+        }
         let home = self.home.as_ref().ok_or("agy-home-unregistered-loop")?;
         self.cleanup
             .lock()
@@ -667,9 +710,12 @@ impl Backend for AgyBackend {
         let session_settings = run_dir.join("agy-session-settings.json");
         lane_lifecycle::atomic_write(&session_settings, b"{}\n")
             .map_err(|error| format!("agy session settings: {error}"))?;
+        #[cfg(unix)]
         if config.pure() {
             pure_version(&selected, config.workdir(), run_dir)?;
         }
+        #[cfg(windows)]
+        windows::measured_version(&selected, config.workdir(), run_dir)?;
         auth_status(&selected, config.workdir(), run_dir)?;
         let mut command = lane_lifecycle::execution_settings::command("agy")?;
         command
@@ -684,6 +730,7 @@ impl Backend for AgyBackend {
             .arg(&session_settings)
             .current_dir(config.workdir());
         isolated_environment(&mut command, &selected, run_dir)?;
+        #[cfg(unix)]
         set_vendor_umask(&mut command);
         match (config.pure(), config.sandbox().to_str()) {
             (true, _) => {
@@ -899,6 +946,9 @@ impl Backend for AgyBackend {
             .is_ok_and(|paths| paths.iter().any(|path| path == config.workdir()))
             && let Some(run_dir) = config.workdir().parent()
         {
+            #[cfg(windows)]
+            let empty = windows::pure_cwd_is_empty(run_dir);
+            #[cfg(unix)]
             let empty = open_run_dir(run_dir)
                 .ok()
                 .and_then(|root| open_subdir(&root, "cwd").ok())
@@ -973,6 +1023,27 @@ impl Backend for AgyBackend {
         crate::driver::monitor_lock::AGY_LOCK_FILE
     }
 
+    #[cfg(windows)]
+    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
+        let custody = |reason: String| Some(format!("agy-pure-custody-incomplete: {reason}"));
+        let home = self
+            .home
+            .as_ref()
+            .ok_or_else(|| custody("AGY_HOME is absent".into()))?;
+        self.cleanup
+            .lock()
+            .map_err(|error| custody(error.to_string()))?
+            .push(run_dir.to_path_buf());
+        let cwd = windows::prepare_pure(home, run_dir).map_err(custody)?;
+        self.pure_cwds
+            .lock()
+            .map_err(|error| custody(error.to_string()))?
+            .push(cwd.clone());
+        config.force_pure_workdir(cwd);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
         let prepare = || -> Result<PathBuf, String> {
             let home = self
@@ -1007,7 +1078,8 @@ impl Backend for AgyBackend {
             .map_err(|error| format!("pure agent: {error}"))?;
             fchmod(&agent_file_fd, Mode::S_IRUSR | Mode::S_IWUSR)
                 .map_err(|error| format!("pure agent: {error}"))?;
-            fs::File::from(agent_file_fd).write_all(b"---\nname: superloop-pure\ndescription: Pure text-only evaluation agent.\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\n---\nFollow the user prompt and reply with text only.\n")
+            fs::File::from(agent_file_fd)
+                .write_all(PURE_AGENT)
                 .map_err(|error| format!("pure agent: {error}"))?;
             let local_fd = ensure_subdir_0700(&pure_fd, ".local")?;
             let _share_fd = ensure_subdir_0700(&local_fd, "share")?;
@@ -1086,6 +1158,14 @@ where
     let budget = superloop_cli_common::driver_arguments::option_value(&arguments, b't')
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
+    // A well-formed step is judged before the registry, the prompt or a run is read.
+    #[cfg(windows)]
+    if !home::boxed()
+        && let Ok(config) = lane_lifecycle::parse_args(&arguments)
+        && let Some(refusal) = windows::host_refusal()
+    {
+        return Err(AgyUsageError::Home(refusal, config.budget()));
+    }
     let home = home::resolve(&arguments).map_err(|error| AgyUsageError::Home(error, budget))?;
     let backend = AgyBackend {
         home: Some(home),
@@ -1183,6 +1263,7 @@ mod tests {
     /// # Panics
     /// Panics if a linked pure home prevents independent runtime cleanup.
     /// ´test:unit:agy-linked-pure-home-still-cleans-runtime´
+    #[cfg(unix)]
     #[test]
     fn agy_linked_pure_home_still_cleans_runtime() {
         use std::fs;
@@ -1201,6 +1282,7 @@ mod tests {
     /// # Panics
     /// Panics if an allowed directory name preserves a link outside the pure home.
     /// ´test:unit:agy-pure-cleanup-unlinks-allowed-name-symlinks´
+    #[cfg(unix)]
     #[test]
     fn agy_pure_cleanup_unlinks_allowed_name_symlinks() {
         use std::fs;
@@ -1314,6 +1396,7 @@ mod tests {
     /// Panics if pure authority is linked, writable, or retained after its source disappears.
     /// ´claim:superlooplane:agy-pure-authority-is-a-read-only-copy´
     /// ´test:unit:agy-pure-authority-is-a-read-only-copy´
+    #[cfg(unix)]
     #[test]
     fn agy_pure_authority_is_a_read_only_copy() {
         use std::fs;

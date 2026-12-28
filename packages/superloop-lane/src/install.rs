@@ -19,6 +19,14 @@ use crate::build::{
 use crate::error::LaneError;
 use crate::settings::Settings;
 
+mod form;
+pub(crate) use form::validate_generation;
+use form::{
+    GenerationRecord, blocked_install, generation_matches, preparing_generation,
+    vendor_generation_fields,
+};
+pub use form::{InstallRequest, InstallScope, ProxyMoveRequest};
+
 pub(crate) static NEXT_ALLOCATION_TEMP: AtomicU64 = AtomicU64::new(0);
 const PRIVATE_REPORT_LIMIT: usize = 1_048_576;
 
@@ -169,108 +177,6 @@ fn validate_install_descriptor(path: &Path, fd: &impl AsFd) -> Result<(), LaneEr
         ));
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum InstallScope {
-    Full,
-    ProxyRecord,
-}
-
-#[derive(Clone)]
-pub struct InstallRequest {
-    pub loop_name: String,
-    pub pilot: bool,
-    pub scope: InstallScope,
-    pub dry_run: bool,
-    pub repair: bool,
-    pub podman_bin: Option<PathBuf>,
-    /// Empty until the build report supplies the runtime default.
-    pub data_dir: PathBuf,
-    /// Empty until runtime sibling or installed defaults are resolved.
-    pub proxy_bin: PathBuf,
-    pub unit_dir: Option<PathBuf>,
-}
-
-/// Explicit path movement at an idle installation.
-#[derive(Clone, Debug)]
-pub struct ProxyMoveRequest {
-    pub loop_name: String,
-    pub proxy_bin: Option<PathBuf>,
-    pub dry_run: bool,
-    pub expect_digest: Option<String>,
-}
-
-impl ProxyMoveRequest {
-    /// Parse the move's two-phase command without changing ordinary install selection.
-    ///
-    /// # Errors
-    ///
-    /// Refuses missing, duplicate, and mixed options.
-    pub fn parse(args: &[String]) -> Result<Self, LaneError> {
-        let mut pilot = false;
-        let mut move_proxy = false;
-        let mut loop_name = None;
-        let mut proxy_bin = None;
-        let mut dry_run = false;
-        let mut expect_digest = None;
-        let mut words = args.iter();
-        while let Some(word) = words.next() {
-            match word.as_str() {
-                "--pilot" if !pilot => pilot = true,
-                "--move-proxy" if !move_proxy => move_proxy = true,
-                "--dry-run" if !dry_run => dry_run = true,
-                "--proxy-bin" if proxy_bin.is_none() => {
-                    proxy_bin =
-                        Some(PathBuf::from(words.next().ok_or_else(|| {
-                            LaneError::input("usage", "--proxy-bin needs a file")
-                        })?));
-                }
-                "--expect-digest" if expect_digest.is_none() => {
-                    expect_digest = Some(
-                        words
-                            .next()
-                            .ok_or_else(|| {
-                                LaneError::input("usage", "--expect-digest needs a digest")
-                            })?
-                            .clone(),
-                    );
-                }
-                word if !word.starts_with('-') && loop_name.is_none() => {
-                    loop_name = Some(word.to_owned());
-                }
-                _ => {
-                    return Err(LaneError::input(
-                        "usage",
-                        format!("unknown or duplicate move option {word}"),
-                    ));
-                }
-            }
-        }
-        let loop_name = loop_name.ok_or_else(|| LaneError::input("usage", "move needs a loop"))?;
-        loop_home::validate_name(&loop_name)
-            .map_err(|error| LaneError::input("usage", error.message()))?;
-        if !pilot || !move_proxy || dry_run == expect_digest.is_some() {
-            return Err(LaneError::input(
-                "usage",
-                "install --pilot LOOP --move-proxy needs exactly one of --dry-run and --expect-digest HEX",
-            ));
-        }
-        if expect_digest.as_ref().is_some_and(|digest: &String| {
-            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
-            return Err(LaneError::input(
-                "usage",
-                "--expect-digest needs 64 hex digits",
-            ));
-        }
-        Ok(Self {
-            loop_name,
-            proxy_bin,
-            dry_run,
-            expect_digest: expect_digest.map(|digest| digest.to_ascii_lowercase()),
-        })
-    }
 }
 
 fn default_proxy_bin(lane_bin: &Path, config: &Path) -> Result<PathBuf, LaneError> {
@@ -690,81 +596,6 @@ fn create_allocation_temporary(parent: &Path) -> Result<(PathBuf, fs::File), Lan
     }
 }
 
-impl InstallRequest {
-    /// Parse the loop-scoped install form.
-    ///
-    /// # Errors
-    ///
-    /// Refuses an absent, repeated or unknown option.
-    pub fn parse(args: &[String]) -> Result<Self, LaneError> {
-        let mut loop_name = None;
-        let mut pilot = false;
-        let mut refresh_proxy = false;
-        let mut dry_run = false;
-        let mut podman_bin = None;
-        let mut data_dir = None;
-        let mut proxy_bin = None;
-        let mut unit_dir = None;
-        let mut index = 0;
-        while index < args.len() {
-            match args[index].as_str() {
-                "--pilot" if !pilot => pilot = true,
-                "--refresh-proxy" if !refresh_proxy => refresh_proxy = true,
-                "--dry-run" if !dry_run => dry_run = true,
-                "--podman-bin" | "--data-dir" | "--proxy-bin" | "--unit-dir" => {
-                    let option = args[index].as_str();
-                    let value = args.get(index + 1).ok_or_else(|| {
-                        LaneError::input("usage", format!("{option} needs a value"))
-                    })?;
-                    if value.is_empty() {
-                        return Err(LaneError::input(
-                            "usage",
-                            format!("{option} needs a nonempty value"),
-                        ));
-                    }
-                    let slot = match option {
-                        "--podman-bin" => &mut podman_bin,
-                        "--data-dir" => &mut data_dir,
-                        "--unit-dir" => &mut unit_dir,
-                        _ => &mut proxy_bin,
-                    };
-                    if slot.replace(value.clone()).is_some() {
-                        return Err(LaneError::input("usage", format!("{option} repeated")));
-                    }
-                    index += 1;
-                }
-                word if !word.starts_with('-') && loop_name.is_none() => {
-                    loop_name = Some(word.to_owned());
-                }
-                other => {
-                    return Err(LaneError::input(
-                        "usage",
-                        format!("unexpected install argument {other}"),
-                    ));
-                }
-            }
-            index += 1;
-        }
-        if refresh_proxy && !pilot {
-            return Err(LaneError::input(
-                "usage",
-                "--refresh-proxy requires --pilot",
-            ));
-        }
-        Ok(Self {
-            loop_name: loop_name.ok_or_else(|| LaneError::input("usage", "install [--pilot [--refresh-proxy]] LOOP [--dry-run] [--podman-bin FILE] [--data-dir DIR] [--proxy-bin FILE]"))?,
-            pilot,
-            scope: if refresh_proxy { InstallScope::ProxyRecord } else { InstallScope::Full },
-            dry_run,
-            repair: false,
-            podman_bin: podman_bin.map(PathBuf::from),
-            data_dir: data_dir.map(PathBuf::from).unwrap_or_default(),
-            proxy_bin: proxy_bin.map(PathBuf::from).unwrap_or_default(),
-            unit_dir: unit_dir.map(PathBuf::from),
-        })
-    }
-}
-
 struct FileDestination {
     path: PathBuf,
     bytes: Vec<u8>,
@@ -977,10 +808,6 @@ pub(crate) fn private_spec(
     ))
 }
 
-fn blocked_install(request: &InstallRequest, holder: &[String], started: Instant) -> Value {
-    json!({"schema":1,"command":"install","pilot":request.pilot,"loop":request.loop_name,"dry_run":true,"blocked":true,"busy":holder,"actions":[],"changed":0,"wall_seconds":started.elapsed().as_secs_f64()})
-}
-
 fn refresh_refusal(detail: &str) -> LaneError {
     LaneError::input("install-proxy-refresh", detail)
 }
@@ -1092,43 +919,6 @@ fn publish_generation(path: &Path, generation: &Value) -> Result<(), LaneError> 
                 format!("{}: {error}", parent.display()),
             )
         })
-}
-
-struct GenerationRecord<'a> {
-    image_digest: &'a str,
-    codex_sha256: &'a str,
-    codex_host_sha256: &'a str,
-    tools_commit: &'a str,
-    template_dir: &'a Path,
-    socket_dir: &'a Path,
-    unit_dir: &'a Path,
-    proxy_bin: &'a Path,
-    proxy_sha256: &'a str,
-    init_sha256: &'a str,
-    codex_image_program: &'a str,
-    source_fingerprint: &'a str,
-    payloads: &'a [crate::build::payload::InstallPayload],
-    loop_home: &'a Path,
-    image_hash: &'a str,
-}
-
-fn preparing_generation(fields: &GenerationRecord<'_>) -> Result<Value, LaneError> {
-    let mut generation = json!({
-        "schema":1,"phase":"preparing","image_digest":fields.image_digest,
-        "codex_sha256":fields.codex_sha256,"codex_host_sha256":fields.codex_host_sha256,
-        "tools_commit":fields.tools_commit,"template_dir":fields.template_dir,
-        "socket_dir":fields.socket_dir,"unit_dir":fields.unit_dir,
-        "proxy_bin":fields.proxy_bin,"proxy_sha256":fields.proxy_sha256,
-        "init_sha256":fields.init_sha256,"codex_image_program":fields.codex_image_program,
-        "source_fingerprint":fields.source_fingerprint
-    });
-    vendor_generation_fields(
-        &mut generation,
-        fields.payloads,
-        fields.loop_home,
-        fields.image_hash,
-    )?;
-    Ok(generation)
 }
 
 pub(crate) fn install_paths(
@@ -1403,27 +1193,6 @@ pub(crate) fn read_generation(path: &Path) -> Result<Option<Value>, LaneError> {
         }
     };
     validate_generation(path, &bytes).map(Some)
-}
-
-pub(crate) fn validate_generation(path: &Path, bytes: &[u8]) -> Result<Value, LaneError> {
-    if bytes.len() > 65_536 {
-        return Err(LaneError::input(
-            "install-generation",
-            format!("{} exceeds 65536 bytes", path.display()),
-        ));
-    }
-    let record: Value = serde_json::from_slice(bytes).map_err(|error| {
-        LaneError::input("install-generation", format!("{}: {error}", path.display()))
-    })?;
-    if record["schema"] != 1 || !matches!(record["phase"].as_str(), Some("preparing" | "complete"))
-    {
-        return Err(LaneError::input(
-            "install-generation",
-            format!("{} has an unknown form", path.display()),
-        ));
-    }
-    crate::build::payload::check_claude_generation(&record)?;
-    Ok(record)
 }
 
 fn vendor_unit_path(
@@ -2149,58 +1918,6 @@ pub fn run_proxy_move(owner_home: &Path, request: &ProxyMoveRequest) -> Result<V
         &mut |target| probe_move_target(owner_home, target),
         &mut |_| Ok(()),
     )
-}
-
-fn vendor_generation_fields(
-    record: &mut Value,
-    payloads: &[crate::build::payload::InstallPayload],
-    loop_root: &Path,
-    hash: &str,
-) -> Result<(), LaneError> {
-    let object = record
-        .as_object_mut()
-        .ok_or_else(|| LaneError::operation("install-generation", "generation is not an object"))?;
-    if !payloads
-        .iter()
-        .any(|payload| payload.vendor == crate::build::payload::CODEX)
-    {
-        for key in ["codex_sha256", "codex_host_sha256", "codex_image_program"] {
-            object.remove(key);
-        }
-    }
-    for payload in payloads {
-        object.insert(payload.vendor.hash_key.into(), json!(payload.sha256));
-        object.insert(
-            payload.vendor.program_key.into(),
-            json!(payload.image_program),
-        );
-        if payload.vendor == crate::build::payload::CLAUDE {
-            object.insert(
-                "claude_template_dir".into(),
-                json!(payload.template(loop_root, hash)),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn generation_matches(
-    record: &Value,
-    image_digest: &str,
-    codex_sha256: &str,
-    tools_commit: &str,
-    template_dir: &Path,
-    socket_dir: &Path,
-) -> bool {
-    record["image_digest"] == image_digest
-        && if codex_sha256.is_empty() {
-            record.get("codex_sha256").is_none()
-        } else {
-            record["codex_sha256"] == codex_sha256
-        }
-        && record["tools_commit"] == tools_commit
-        && record["template_dir"] == template_dir.display().to_string()
-        && record["socket_dir"] == socket_dir.display().to_string()
 }
 
 /// Inspect or prepare the loop's first launch inputs without activating a unit.
@@ -4729,35 +4446,5 @@ mod tests {
         let error = write_unit(&unit, &lane_bin).expect_err("unit publication refused");
         assert_eq!(error.kind, "owner-program");
         assert!(!destination.exists());
-    }
-}
-
-#[cfg(test)]
-mod generation_tests {
-    use super::generation_matches;
-    use serde_json::json;
-    use std::path::Path;
-
-    /// ´test:unit:install-generation-rejects-a-changed-socket-directory´
-    #[test]
-    fn install_generation_rejects_a_changed_socket_directory() {
-        let record = json!({"image_digest":"sha256:abc","codex_sha256":"def","tools_commit":"ghi","template_dir":"/fixture/template","socket_dir":"/fixture/sockets"});
-        let template = Path::new("/fixture/template");
-        assert!(generation_matches(
-            &record,
-            "sha256:abc",
-            "def",
-            "ghi",
-            template,
-            Path::new("/fixture/sockets")
-        ));
-        assert!(!generation_matches(
-            &record,
-            "sha256:abc",
-            "def",
-            "ghi",
-            template,
-            Path::new("/fixture/other-sockets")
-        ));
     }
 }

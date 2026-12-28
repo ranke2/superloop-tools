@@ -1,27 +1,58 @@
 //! Keep host-observed vendor phases in protected run custody.
 
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fchmod, fstat};
+#[cfg(unix)]
 use nix::unistd::{Uid, UnlinkatFlags, unlinkat};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{DirError, Kind};
+#[cfg(windows)]
+use superloop_cli_common::platform::publish::{Existing, stage};
 
+#[cfg(windows)]
+use crate::account::Account;
+#[cfg(windows)]
+use crate::engine::{Engine, PlannedNetwork, run_profile};
+#[cfg(windows)]
+use crate::engine_gate::{Starter, confined_gate, proxy_channel};
 use crate::error::LaneError;
+use crate::held::{HeldDir, OwnerRef};
 use crate::home;
+#[cfg(windows)]
+use crate::host_refusal::detail;
+#[cfg(unix)]
 use crate::plan::verify_box_attestation;
+use crate::settings::Settings;
 use crate::valid_run_name;
 
+#[cfg(unix)]
 use super::checkout;
 
 const RECORD: &str = "network-evidence.json";
 const ATTEMPT: &str = "network-evidence-attempt.json";
 const LIMIT: usize = 65_536;
+#[cfg(unix)]
+const MEMBERS: &[&str] = &["schema", "loop", "run", "pinned_hosts", "events"];
+/// The record also names the network form of the confinement, which the container
+/// runtime states in its vector instead.
+#[cfg(windows)]
+const MEMBERS: &[&str] = &["schema", "loop", "run", "pinned_hosts", "events", "network"];
 
 #[cfg(test)]
 std::thread_local! {
@@ -34,6 +65,14 @@ fn error(detail: impl Into<String>) -> LaneError {
     LaneError::input("network-evidence-record", detail.into())
 }
 
+/// Hold the run's identity directory, whose rule lists the owner alone.
+#[cfg(windows)]
+fn custody(runs: &HeldDir, run: &str, owner: OwnerRef<'_>) -> Result<HeldDir, LaneError> {
+    crate::held::open_child(runs, &format!(".launch-{run}"), owner)
+        .map_err(|cause| error(format!("run custody is absent or differs: {cause}")))
+}
+
+#[cfg(unix)]
 fn custody(runs: &OwnedFd, run: &str, owner: u32) -> Result<OwnedFd, LaneError> {
     let name = format!(".launch-{run}");
     let directory = openat2(
@@ -51,6 +90,18 @@ fn custody(runs: &OwnedFd, run: &str, owner: u32) -> Result<OwnedFd, LaneError> 
     Ok(directory)
 }
 
+/// Read a bounded file that lists the owner alone. An absent file is `None`.
+#[cfg(windows)]
+fn read_leaf(
+    directory: &HeldDir,
+    name: &str,
+    owner: OwnerRef<'_>,
+) -> Result<Option<Vec<u8>>, LaneError> {
+    crate::held::read_leaf(directory, name, owner, LIMIT)
+        .map_err(|cause| error(format!("{name}: {cause}")))
+}
+
+#[cfg(unix)]
 fn read_leaf(directory: &OwnedFd, name: &str, owner: u32) -> Result<Option<Vec<u8>>, LaneError> {
     let descriptor = match openat2(
         directory,
@@ -83,7 +134,7 @@ fn read_leaf(directory: &OwnedFd, name: &str, owner: u32) -> Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
-fn write_leaf(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), LaneError> {
+fn write_leaf(directory: &HeldDir, name: &str, bytes: &[u8]) -> Result<(), LaneError> {
     #[cfg(test)]
     if name == RECORD && FAIL_RECORD_WRITE.with(std::cell::Cell::take) {
         return Err(error("fixture record write failed"));
@@ -96,10 +147,44 @@ fn write_leaf(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), LaneE
         .map_err(|cause| error(cause.to_string()))?
         .as_nanos();
     let temporary = format!(".network-{}-{stamp}.tmp", std::process::id());
+    replace_leaf(directory, &temporary, name, bytes)
+}
+
+/// Replace a leaf by a staged sibling that carries the owner's rule alone from its first
+/// moment. The host is asked to write the renamed entry through and confirms no more.
+#[cfg(windows)]
+fn replace_leaf(
+    directory: &HeldDir,
+    temporary: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), LaneError> {
+    let policy = crate::pinned::private_policy(Account::Owner, 0o600)?;
+    let staged = OsStr::new(temporary);
+    let result = stage(directory, staged, bytes, &policy).and_then(|()| {
+        crate::held::publish_waiting(directory, staged, OsStr::new(name), Existing::Replace)
+    });
+    if result.is_err() {
+        // The failure is the cause to report; the removal is cleanup.
+        drop(directory.remove(staged, Kind::File));
+    }
+    result
+        .map(|_durability| ())
+        .map_err(|cause| error(format!("{name}: {}", detail(&cause))))
+}
+
+/// Replace a leaf by a synced sibling at mode 0600, then sync the directory.
+#[cfg(unix)]
+fn replace_leaf(
+    directory: &OwnedFd,
+    temporary: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), LaneError> {
     let result = (|| {
         let descriptor = openat2(
             directory,
-            temporary.as_str(),
+            temporary,
             OpenHow::new()
                 .flags(
                     OFlag::O_WRONLY
@@ -118,7 +203,7 @@ fn write_leaf(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), LaneE
         file.write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|cause| error(format!("{name}: {cause}")))?;
-        renameat(directory, temporary.as_str(), directory, name)
+        renameat(directory, temporary, directory, name)
             .map_err(|cause| error(format!("{name}: {cause}")))?;
         File::from(
             directory
@@ -130,7 +215,7 @@ fn write_leaf(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), LaneE
         .map_err(|cause| error(format!("{name}: {cause}")))
     })();
     if result.is_err() {
-        let _removed = unlinkat(directory, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
+        let _removed = unlinkat(directory, temporary, UnlinkatFlags::NoRemoveDir);
     }
     result
 }
@@ -297,11 +382,11 @@ fn validate_event(
 fn decode(bytes: &[u8], loop_name: &str, run: &str, pinned: &[String]) -> Result<Value, LaneError> {
     let document: Value = serde_json::from_slice(bytes)
         .map_err(|cause| error(format!("network evidence is not JSON: {cause}")))?;
-    keys(
-        &document,
-        &["schema", "loop", "run", "pinned_hosts", "events"],
-        "network evidence",
-    )?;
+    keys(&document, MEMBERS, "network evidence")?;
+    #[cfg(windows)]
+    if document["network"] != network_form(loop_name, run)? {
+        return Err(error("network form is not the proxy channel of the run"));
+    }
     if document["schema"] != 1
         || document["loop"] != loop_name
         || document["run"] != run
@@ -328,15 +413,22 @@ fn decode(bytes: &[u8], loop_name: &str, run: &str, pinned: &[String]) -> Result
     Ok(document)
 }
 
+/// The only network form with a vendor observation: the channel of the run's own proxy.
+#[cfg(windows)]
+fn network_form(loop_name: &str, run: &str) -> Result<Value, LaneError> {
+    let channel = proxy_channel(&run_profile(loop_name, run)?);
+    Ok(json!(PlannedNetwork::ViaChannel(channel)))
+}
+
 /// Read the host observation from a held runs-root descriptor.
 ///
 /// # Errors
 ///
 /// Refuses an older, malformed or changed evidence record by name.
 pub(crate) fn read(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     run: &str,
-    owner: u32,
+    owner: OwnerRef<'_>,
     loop_name: &str,
     pinned: &[String],
 ) -> Result<Option<Value>, LaneError> {
@@ -346,7 +438,12 @@ pub(crate) fn read(
         .transpose()
 }
 
-fn attempt(directory: &OwnedFd, owner: u32, phase: &str, detail: &str) -> Result<(), LaneError> {
+fn attempt(
+    directory: &HeldDir,
+    owner: OwnerRef<'_>,
+    phase: &str,
+    detail: &str,
+) -> Result<(), LaneError> {
     let previous = read_leaf(directory, ATTEMPT, owner)?;
     let mut rows = if let Some(bytes) = previous {
         let value: Value =
@@ -372,8 +469,8 @@ fn attempt(directory: &OwnedFd, owner: u32, phase: &str, detail: &str) -> Result
 }
 
 fn commit(
-    directory: &OwnedFd,
-    owner: u32,
+    directory: &HeldDir,
+    owner: OwnerRef<'_>,
     loop_name: &str,
     run: &str,
     pinned: &[String],
@@ -423,18 +520,33 @@ fn commit(
     Ok(())
 }
 
-fn withdraw(directory: &OwnedFd, prior: Option<&[u8]>) -> Result<(), LaneError> {
+fn withdraw(directory: &HeldDir, prior: Option<&[u8]>) -> Result<(), LaneError> {
     #[cfg(test)]
     if FAIL_WITHDRAW.with(std::cell::Cell::take) {
         return Err(error("fixture withdrawal failed"));
     }
     prior.map_or_else(
-        || match unlinkat(directory, RECORD, UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()),
-            Err(cause) => Err(error(cause.to_string())),
-        },
+        || remove_record(directory),
         |prior| write_leaf(directory, RECORD, prior),
     )
+}
+
+/// Remove the record, which may be absent.
+#[cfg(unix)]
+fn remove_record(directory: &OwnedFd) -> Result<(), LaneError> {
+    match unlinkat(directory, RECORD, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+        Err(cause) => Err(error(cause.to_string())),
+    }
+}
+
+/// Remove the record, which may be absent.
+#[cfg(windows)]
+fn remove_record(directory: &HeldDir) -> Result<(), LaneError> {
+    match directory.remove(OsStr::new(RECORD), Kind::File) {
+        Ok(()) | Err(DirError::NotFound) => Ok(()),
+        Err(cause) => Err(error(detail(&cause))),
+    }
 }
 
 /// Record one real host-observed vendor phase for a pinned run.
@@ -442,16 +554,56 @@ fn withdraw(directory: &OwnedFd, prior: Option<&[u8]>) -> Result<(), LaneError> 
 /// # Errors
 ///
 /// Refuses malformed evidence, a changed host pin or an out-of-order phase before writing.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, args: &[String], input: &mut impl Read) -> Result<Value, LaneError> {
     run_with_attestation(owner_home, args, input, verify_box_attestation)
 }
 
-fn run_with_attestation(
-    owner_home: &Path,
-    args: &[String],
-    input: &mut impl Read,
-    attest: impl Fn(&Value) -> Result<(), LaneError>,
-) -> Result<Value, LaneError> {
+/// Record one real host-observed vendor phase for a pinned run.
+///
+/// # Errors
+///
+/// Refuses what the Unix form refuses, a run without a vendor proxy, and a confinement
+/// that its gate does not pass, before writing.
+#[cfg(windows)]
+pub fn run(owner_home: &Path, args: &[String], input: &mut impl Read) -> Result<Value, LaneError> {
+    let (loop_name, run) = operands(args)?;
+    let settings = crate::read_plan_settings(owner_home, loop_name, run)?;
+    settings.validate_grant(owner_home, loop_name)?;
+    let root = settings
+        .runs_root
+        .as_deref()
+        .ok_or_else(|| error("runs root is absent"))?;
+    let runs = home::pin_parent(root, Account::Owner)?;
+    let _lock = super::lock_runs_root(root, true, Account::Owner)?;
+    let (record, _bytes) = super::read_reservation_raw(&super::reservation_path(root, run), true)?
+        .ok_or_else(|| error("reservation is absent"))?;
+    let pinned = pinned_hosts(&settings, &record, loop_name, run, |document| {
+        verify_confinement(document, &Starter::observe(owner_home)?)
+    })?;
+    let owner = crate::held::current_owner().map_err(|cause| error(cause.to_string()))?;
+    let directory = custody(&runs, run, &owner)?;
+    record_phase(&directory, &owner, loop_name, run, &pinned, input)
+}
+
+/// Verify that the recorded confinement passes its gate and reaches a vendor through the
+/// proxy whose observation is recorded.
+#[cfg(windows)]
+fn verify_confinement(document: &Value, starter: &Starter) -> Result<(), LaneError> {
+    let Engine::Confined(plan) = Engine::from_plan(document)? else {
+        return Err(error("recorded plan names a container runtime"));
+    };
+    if !matches!(plan.network, PlannedNetwork::ViaChannel(_)) {
+        return Err(error("run has no vendor proxy to observe"));
+    }
+    confined_gate(&plan, starter)?;
+    if document["confined_gate"]["verdict"] != "passed" {
+        return Err(error("recorded plan did not pass its gate"));
+    }
+    Ok(())
+}
+
+fn operands(args: &[String]) -> Result<(&str, &str), LaneError> {
     let [command, loop_name, run] = args else {
         return Err(LaneError::input(
             "network-evidence-usage",
@@ -464,6 +616,17 @@ fn run_with_attestation(
             "network-evidence LOOP RUN < HOST-OBSERVATION.json",
         ));
     }
+    Ok((loop_name, run))
+}
+
+#[cfg(unix)]
+fn run_with_attestation(
+    owner_home: &Path,
+    args: &[String],
+    input: &mut impl Read,
+    attest: impl Fn(&Value) -> Result<(), LaneError>,
+) -> Result<Value, LaneError> {
+    let (loop_name, run) = operands(args)?;
     let owner = Uid::effective().as_raw();
     let settings = super::exercise::door_shape::settings(owner_home, loop_name)?;
     let root = settings
@@ -473,20 +636,44 @@ fn run_with_attestation(
     let runs = home::verify_host_launch_root(Path::new("/"), owner_home, root, owner, 0)?;
     let _lock = super::lock_runs_root(root, true, owner)?;
     let (record, _identity) = checkout::read_record_bound(&runs, run, owner)?;
-    if record["loop"] != loop_name.as_str() || record["run"] != run.as_str() {
+    let pinned = pinned_hosts(&settings, &record, loop_name, run, attest)?;
+    let directory = custody(&runs, run, owner)?;
+    record_phase(&directory, owner, loop_name, run, &pinned, input)
+}
+
+/// The recorded hosts of an attested run, which the loop's settings still name.
+fn pinned_hosts(
+    settings: &Settings,
+    record: &Value,
+    loop_name: &str,
+    run: &str,
+    attest: impl Fn(&Value) -> Result<(), LaneError>,
+) -> Result<Vec<String>, LaneError> {
+    if record["loop"] != loop_name || record["run"] != run {
         return Err(error("reservation identity differs"));
     }
     attest(&record["plan"])?;
     let pinned = host_words(&record["plan"]["vendor_hosts"])?;
-    let (_, configured_hosts) = super::selected_vendor_hosts(&settings, &record["plan"])?;
+    let (_, configured_hosts) = super::selected_vendor_hosts(settings, &record["plan"])?;
     let mut active = configured_hosts.to_vec();
     active.sort();
     if pinned != active {
         return Err(error("active host list differs from the run's pin"));
     }
-    let directory = custody(&runs, run, owner)?;
-    let prior = read_leaf(&directory, RECORD, owner)?
-        .map(|bytes| decode(&bytes, loop_name, run, &pinned))
+    Ok(pinned)
+}
+
+/// Append the observation of the input to the record in the run's custody.
+fn record_phase(
+    directory: &HeldDir,
+    owner: OwnerRef<'_>,
+    loop_name: &str,
+    run: &str,
+    pinned: &[String],
+    input: &mut impl Read,
+) -> Result<Value, LaneError> {
+    let prior = read_leaf(directory, RECORD, owner)?
+        .map(|bytes| decode(&bytes, loop_name, run, pinned))
         .transpose()?;
     let mut bytes = Vec::new();
     input
@@ -501,7 +688,7 @@ fn run_with_attestation(
     }
     let event: Value = serde_json::from_slice(&bytes)
         .map_err(|cause| LaneError::input("network-evidence-input", cause.to_string()))?;
-    validate_event(&event, loop_name, run, &pinned)?;
+    validate_event(&event, loop_name, run, pinned)?;
     let mut events = prior
         .as_ref()
         .and_then(|value| value["events"].as_array())
@@ -518,14 +705,20 @@ fn run_with_attestation(
     events.push(event.clone());
     let document = json!({"schema":1,"loop":loop_name,"run":run,
         "pinned_hosts":pinned,"events":events});
-    commit(&directory, owner, loop_name, run, &pinned, &document)?;
+    #[cfg(windows)]
+    let document = {
+        let mut document = document;
+        document["network"] = network_form(loop_name, run)?;
+        document
+    };
+    commit(directory, owner, loop_name, run, pinned, &document)?;
     Ok(
         json!({"schema":1,"command":"network-evidence","loop":loop_name,"run":run,
         "phase":event["phase"],"pinned_hosts":pinned,"events":events.len(),"changed":true}),
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use std::fs;
     use std::io::Cursor;
@@ -1109,5 +1302,261 @@ pub(crate) mod tests {
                 .detail
                 .contains("active host list differs")
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    use superloop_cli_common::platform::dir::Dir;
+
+    use super::*;
+    use crate::engine_gate::fixtures::{CLAUDE, CODEX, document, starter};
+    use crate::held::current_owner;
+    use crate::pinned::fixtures::{file, folder, junction, open_to_stranger, private, shared};
+
+    /// A runs root with the private identity directory of the run `r1`.
+    struct Fixture {
+        root: tempfile::TempDir,
+        custody: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("runs root");
+            let custody = folder(root.path(), ".launch-r1", &private());
+            Self { root, custody }
+        }
+
+        fn held(&self) -> Result<HeldDir, LaneError> {
+            let runs = Dir::open_root(self.root.path()).expect("held runs root");
+            custody(&runs, "r1", &current_owner().expect("owner"))
+        }
+
+        fn submit(&self, event: &Value) -> Result<Value, LaneError> {
+            let bytes = serde_json::to_vec(event).expect("event bytes");
+            self.submit_bytes(&bytes)
+        }
+
+        fn submit_bytes(&self, bytes: &[u8]) -> Result<Value, LaneError> {
+            record_phase(
+                &self.held()?,
+                &current_owner().expect("owner"),
+                "alpha",
+                "r1",
+                &hosts(),
+                &mut Cursor::new(bytes),
+            )
+        }
+
+        fn leaf(&self, name: &str) -> Option<Value> {
+            read_leaf(
+                &self.held().expect("custody"),
+                name,
+                &current_owner().expect("owner"),
+            )
+            .expect("private leaf")
+            .map(|bytes| serde_json::from_slice(&bytes).expect("JSON leaf"))
+        }
+    }
+
+    fn hosts() -> Vec<String> {
+        vec!["api.example.com".to_owned()]
+    }
+
+    fn event(phase: &str, index: usize) -> Value {
+        json!({"schema":1,"loop":"alpha","run":"r1","phase":phase,
+            "at":format!("170000000000000000{index}"),"source":format!("journal-{index}"),
+            "program_status":"passed","proxy_mode":"enforcing",
+            "proxy_hosts":hosts(),"observed_hosts":hosts(),"proxy_pass_hosts":hosts(),
+            "host_list_transition":null,"dns_answer_checks":[]})
+    }
+
+    /// # Panics
+    /// Panics if a phase is lost, repeated or taken out of order, or the record omits the
+    /// network form or leaves a staged file.
+    /// ´test:unit:windows-network-evidence-records-phases-and-network-form´
+    #[test]
+    fn windows_network_evidence_records_phases_and_network_form() {
+        let fixture = Fixture::new();
+        assert!(fixture.submit(&event("refresh", 1)).is_err());
+        assert_eq!(fixture.leaf(RECORD), None);
+        for (index, phase) in ["start", "refresh", "resume"].into_iter().enumerate() {
+            let report = fixture.submit(&event(phase, index)).expect("host event");
+            assert_eq!(report["events"], index + 1);
+            assert!(
+                fixture.submit(&event(phase, index)).is_err(),
+                "{phase} twice"
+            );
+        }
+        let owner = current_owner().expect("owner");
+        let runs = Dir::open_root(fixture.root.path()).expect("held runs root");
+        let record = read(&runs, "r1", &owner, "alpha", &hosts())
+            .expect("evidence reader")
+            .expect("record");
+        assert_eq!(record["events"].as_array().map(Vec::len), Some(3));
+        let profile = run_profile("alpha", "r1").expect("profile");
+        assert_eq!(
+            record["network"],
+            json!({"via-channel": format!("{profile}.proxy")})
+        );
+        assert_eq!(fixture.leaf(ATTEMPT), None);
+        assert_eq!(
+            std::fs::read_dir(&fixture.custody)
+                .expect("listing")
+                .count(),
+            1
+        );
+    }
+
+    /// A record without the form is what the other host writes.
+    ///
+    /// ´test:unit:windows-network-evidence-refuses-another-network-form´
+    #[test]
+    fn windows_network_evidence_refuses_another_network_form() {
+        let record = json!({"schema":1,"loop":"alpha","run":"r1","pinned_hosts":hosts(),
+            "events":[event("start", 0)],"network":network_form("alpha", "r1").expect("form")});
+        let judge = |record: &Value| {
+            let bytes = serde_json::to_vec(record).expect("record bytes");
+            decode(&bytes, "alpha", "r1", &hosts())
+        };
+        judge(&record).expect("own form");
+        let mut foreign = record.clone();
+        foreign.as_object_mut().expect("record").remove("network");
+        assert!(judge(&foreign).is_err());
+        for form in [
+            json!("open"),
+            json!("none"),
+            network_form("alpha", "r2").expect("other run"),
+        ] {
+            let mut changed = record.clone();
+            changed["network"] = form;
+            let refusal = judge(&changed).expect_err("another form");
+            assert!(refusal.detail.contains("network form"), "{refusal}");
+        }
+        assert_eq!(
+            network_form("alpha", "R1").expect_err("no profile").kind,
+            "name-not-representable"
+        );
+    }
+
+    /// ´test:unit:windows-network-evidence-separates-private-and-public-addresses´
+    #[test]
+    fn windows_network_evidence_separates_private_and_public_addresses() {
+        let check = |address: &str| json!([{"address":address,"proxy_reply":"HTTP/1.1 403 Forbidden","source":"proxy"}]);
+        for address in ["10.0.0.1", "127.0.0.1", "fc00::1"] {
+            let mut listed = event("start", 0);
+            listed["observed_hosts"] = json!([address]);
+            assert!(
+                validate_event(&listed, "alpha", "r1", &hosts()).is_err(),
+                "{address} is no vendor host"
+            );
+            let mut answered = event("start", 0);
+            answered["dns_answer_checks"] = check(address);
+            validate_event(&answered, "alpha", "r1", &hosts()).expect("refused private answer");
+        }
+        let mut public = event("start", 0);
+        public["dns_answer_checks"] = check("8.8.8.8");
+        assert!(validate_event(&public, "alpha", "r1", &hosts()).is_err());
+    }
+
+    /// # Panics
+    /// Panics if a failed publication keeps the new record or loses its cause.
+    /// ´test:unit:windows-network-evidence-withdraws-a-failed-record´
+    #[test]
+    fn windows_network_evidence_withdraws_a_failed_record() {
+        let fixture = Fixture::new();
+        FAIL_VERIFY.with(|flag| flag.set(true));
+        assert!(fixture.submit(&event("start", 0)).is_err());
+        assert_eq!(fixture.leaf(RECORD), None, "the first record is removed");
+        fixture.submit(&event("start", 0)).expect("start");
+        let before = fixture.leaf(RECORD);
+        FAIL_VERIFY.with(|flag| flag.set(true));
+        assert!(fixture.submit(&event("refresh", 1)).is_err());
+        FAIL_RECORD_WRITE.with(|flag| flag.set(true));
+        FAIL_WITHDRAW.with(|flag| flag.set(true));
+        assert!(fixture.submit(&event("refresh", 1)).is_err());
+        assert_eq!(fixture.leaf(RECORD), before);
+        let journal = fixture.leaf(ATTEMPT).expect("journal");
+        let phases = journal["attempts"].as_array().expect("attempts");
+        assert_eq!(
+            phases.iter().map(|row| &row["phase"]).collect::<Vec<_>>(),
+            ["withdrawn", "withdrawn", "withdrawal-failed"]
+        );
+    }
+
+    /// # Panics
+    /// Panics if a custody or record that others reach is read, or bounds are passed over.
+    /// ´test:unit:windows-network-evidence-custody-lists-the-owner-alone´
+    #[test]
+    fn windows_network_evidence_custody_lists_the_owner_alone() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture
+                .submit_bytes(&vec![b' '; LIMIT + 1])
+                .expect_err("oversized input")
+                .kind,
+            "network-evidence-input"
+        );
+        fixture.submit(&event("start", 0)).expect("start");
+        open_to_stranger(&fixture.custody.join(RECORD));
+        assert!(fixture.submit(&event("refresh", 1)).is_err());
+
+        let large = Fixture::new();
+        file(&large.custody, RECORD, &private(), &vec![b' '; LIMIT + 1]);
+        assert!(large.submit(&event("start", 0)).is_err());
+
+        let runs = tempfile::tempdir().expect("runs root");
+        let held = Dir::open_root(runs.path()).expect("held runs root");
+        let owner = current_owner().expect("owner");
+        folder(runs.path(), ".launch-r2", &shared());
+        junction(&runs.path().join(".launch-r3"), &fixture.custody);
+        for run in ["r1", "r2", "r3"] {
+            let refusal = custody(&held, run, &owner).expect_err("no private custody");
+            assert_eq!(
+                (refusal.status, refusal.kind),
+                (2, "network-evidence-record")
+            );
+        }
+    }
+
+    /// ´test:unit:windows-network-evidence-needs-a-passed-proxy-confinement´
+    #[test]
+    fn windows_network_evidence_needs_a_passed_proxy_confinement() {
+        let refusal = |document: &Value| {
+            verify_confinement(document, &starter()).expect_err("no observed proxy")
+        };
+        let closed = refusal(&document(CLAUDE));
+        assert!(closed.detail.contains("no vendor proxy"), "{closed}");
+        let unmeasured = refusal(&document(CODEX));
+        assert_eq!(
+            (unmeasured.status, unmeasured.kind),
+            (2, "unmeasured-combination")
+        );
+        let boxed = refusal(&json!({"engine":"container-box","runtime_argv":["podman"]}));
+        assert!(boxed.detail.contains("container runtime"), "{boxed}");
+    }
+
+    /// ´test:unit:windows-network-evidence-checks-operands-before-its-input´
+    #[test]
+    fn windows_network_evidence_checks_operands_before_its_input() {
+        let home = tempfile::tempdir().expect("owner home");
+        for (words, kind) in [
+            (&["network-evidence"][..], "network-evidence-usage"),
+            (
+                &["network-evidence", "alpha", r"..\r1"],
+                "network-evidence-usage",
+            ),
+            (&["network-evidence", "..", "r1"], "loop-name"),
+            (&["network-evidence", "alpha", "r1"], "protected-path"),
+        ] {
+            let words = words.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let mut input = Cursor::new(b"unread");
+            let refusal = run(home.path(), &words, &mut input).expect_err("no run");
+            assert_eq!((refusal.status, refusal.kind), (2, kind), "{words:?}");
+            assert_eq!(input.position(), 0);
+        }
     }
 }

@@ -1,17 +1,27 @@
+#[cfg(unix)]
 use loop_home::anchor::{
     self, Anchor, Kind, Manifest, ModePolicy, Owner, Policy, Receiver, Requirement, Transport,
 };
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::AsFd as _;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 const OPERATION: &str = "make-home";
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 const CHILD: &str = "SUPERLOOP_NATIVE_CUSTODY_TEST";
 
 /// # Panics
 /// Panics if the namespace fixture cannot create or clean mapped private custody.
+#[cfg(unix)]
 fn fixture_python(home: &Path, script: &str) {
     let output = Command::new("/usr/bin/podman")
         .args(["unshare", "/usr/bin/python3", "-I", "-c", script])
@@ -26,6 +36,7 @@ fn fixture_python(home: &Path, script: &str) {
 }
 /// # Panics
 /// Panics if mapped storage or configuration cannot be prepared.
+#[cfg(unix)]
 fn fixture(home: &Path) {
     for path in [
         home.to_path_buf(),
@@ -74,6 +85,7 @@ os.chown(config,64000,64000)
 ",
     );
 }
+#[cfg(unix)]
 fn requirements(owner: u32) -> Vec<Requirement> {
     let purposes = [
         "owner-home",
@@ -126,6 +138,7 @@ fn requirements(owner: u32) -> Vec<Requirement> {
 }
 /// # Panics
 /// Panics if held native storage cannot reserve, finish and verify the same lifetime.
+#[cfg(unix)]
 fn child(home: &str, manifest: &str) {
     use std::os::unix::fs::MetadataExt as _;
     assert_eq!(nix::unistd::Uid::effective().as_raw(), 0);
@@ -186,6 +199,7 @@ fn child(home: &str, manifest: &str) {
 }
 /// # Panics
 /// Panics if native receipt phases or registry-override refusals differ from their contract.
+#[cfg(unix)]
 fn exercise_phases(
     home: &Path,
     configuration: &anchor::Configuration,
@@ -284,6 +298,7 @@ fn exercise_phases(
 }
 /// # Panics
 /// Panics if a renamed lifetime cannot retain its lock or refuses at the wrong boundary.
+#[cfg(unix)]
 fn lifetime_custody(
     home: &Path,
     identity: &loop_home::mail::birth::Identity,
@@ -351,6 +366,7 @@ fn lifetime_custody(
 
 /// # Panics
 /// Panics if the retained-guard recheck trusts either receipt or binding from the first pass.
+#[cfg(unix)]
 fn lifetime_recheck(
     home: &Path,
     identity: &loop_home::mail::birth::Identity,
@@ -432,6 +448,7 @@ fn lifetime_recheck(
 
 /// # Panics
 /// Panics if missing receipts, malformed receipts or linked history bypass the held census.
+#[cfg(unix)]
 fn census_refusals(home: &Path, configuration: &anchor::Configuration, root: &Anchor, uid: u32) {
     let storage = home.join(".var/loops/held-alpha");
     let births = storage.join(".mail-births");
@@ -474,6 +491,7 @@ fn census_refusals(home: &Path, configuration: &anchor::Configuration, root: &An
 }
 /// # Panics
 /// Panics if the production native composer loses storage or executable custody across Podman.
+#[cfg(unix)]
 fn native_creation_reserves_and_finishes_beneath_custody() {
     if let Ok(home) = std::env::var(CHILD) {
         child(
@@ -551,6 +569,7 @@ fn native_creation_reserves_and_finishes_beneath_custody() {
 
 /// # Panics
 /// Panics if the anchored namespace child fails its selected registry policy.
+#[cfg(unix)]
 fn run_child(home: &Path, image: &Path, request: &loop_home::CommandSpec, registry: Option<&Path>) {
     let mut process = Command::new("/usr/bin/podman");
     process.args(["unshare"]).arg(image).env(CHILD, home).env(
@@ -574,6 +593,7 @@ fn run_child(home: &Path, image: &Path, request: &loop_home::CommandSpec, regist
     assert!(String::from_utf8_lossy(&output.stdout).contains("native custody passed"));
 }
 
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|word| {
@@ -590,4 +610,25 @@ fn main() -> std::process::ExitCode {
         .write_all(b"native custody passed\n")
         .expect("fixture report");
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+#[path = "support/windows_refusal.rs"]
+mod windows_refusal;
+
+/// The cases need a Linux user namespace; Windows checks the named refusal instead.
+#[cfg(windows)]
+fn main() {
+    use std::io::Write as _;
+
+    windows_refusal::assert_refused(
+        env!("CARGO_BIN_EXE_superloop-lane"),
+        &["_make-home"],
+        "_make-home",
+        "a Linux user namespace",
+        true,
+    );
+    std::io::stdout()
+        .write_all(b"native custody: named refusal checked, 0 custody cases run\n")
+        .expect("fixture result");
 }

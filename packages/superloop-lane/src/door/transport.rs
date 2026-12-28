@@ -3,31 +3,59 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use execute_command::posix;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::process::{system_directory, windows_directory};
 
 use super::{Registration, Scope, frame_read_until, frame_write_until};
+use crate::account::Account;
+use crate::door_node::ConfigDirectory;
 use crate::error::LaneError;
+#[cfg(windows)]
+use crate::route_child::{Arrived, RouteChild as Child, RouteCommand as Command, RouteInput};
+
+/// The connection between a worker's stub and the door.
+#[cfg(unix)]
+type Socket = UnixStream;
+/// The connection between a worker's stub and the door.
+#[cfg(windows)]
+type Socket = crate::door_peer::PeerStream;
+
+/// Where a stub finds its door: the path of a socket.
+#[cfg(unix)]
+pub type Address = Path;
+/// Where a stub finds its door: the name of a channel.
+#[cfg(windows)]
+pub type Address = str;
 
 #[cfg(test)]
 thread_local! { pub(super) static STUB_TEST_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     pub(super) static WORKSPACE_FIXTURE_IDENTITY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -36,7 +64,7 @@ const CHUNK: usize = 8192;
 #[cfg(test)]
 type FixtureDeadline = Box<dyn FnOnce() -> Instant + Send>;
 #[cfg(test)]
-type FixtureWrite = Box<dyn FnOnce(&mut UnixStream)>;
+type FixtureWrite = Box<dyn FnOnce(&mut Socket)>;
 
 #[cfg(test)]
 thread_local! {
@@ -45,7 +73,7 @@ thread_local! {
     static STUB_BEFORE_REQUEST_WRITE: std::cell::RefCell<Option<FixtureWrite>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod workspace_stub_tests {
     use super::*;
     use std::ffi::OsString;
@@ -701,9 +729,10 @@ struct ExplicitWorkspace {
 thread_local! {
     pub(super) static STUB_CONTEXT_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(super) static STUB_FIRST_FRAME_OBSERVED: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<()>>> = const { std::cell::RefCell::new(None) };
-    pub(super) static STUB_REQUEST_SENT: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<UnixStream>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static STUB_REQUEST_SENT: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<Socket>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(unix)]
 fn workspace_context_path() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = STUB_CONTEXT_PATH.with(|slot| slot.borrow().clone()) {
@@ -715,9 +744,33 @@ fn workspace_context_path() -> PathBuf {
     ))
 }
 
+/// Read the context that the launch published for this worker.
+#[cfg(unix)]
 fn workspace_context() -> io::Result<Option<WorkspaceContext>> {
-    let path = workspace_context_path();
-    let file = match File::open(&path) {
+    context_at(
+        &workspace_context_path(),
+        nix::unistd::Uid::effective().as_raw(),
+    )
+}
+
+/// Refuse to look for a context. The file is named by the worker's place number, which
+/// the worker's token does not carry, and an unfound context must not count as none.
+#[cfg(windows)]
+fn workspace_context() -> io::Result<Option<WorkspaceContext>> {
+    #[cfg(test)]
+    if let Some(path) = STUB_CONTEXT_PATH.with(|slot| slot.borrow().clone()) {
+        return context_at(&path, windows_tests::PLACE);
+    }
+    Err(unsupported(crate::host_refusal::refused(
+        "door-ssh",
+        "a launch that names the worker's workspace context",
+    )))
+}
+
+/// Read a context and require that it names this worker. The checkout and the shell are
+/// paths of the node.
+fn context_at(path: &Path, worker: u32) -> io::Result<Option<WorkspaceContext>> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -737,7 +790,7 @@ fn workspace_context() -> io::Result<Option<WorkspaceContext>> {
         )
     })?;
     if context.schema != 1
-        || context.worker_uid != nix::unistd::Uid::effective().as_raw()
+        || context.worker_uid != worker
         || !crate::valid_run_name(&context.run)
         || context.node_alias.is_empty()
         || context.node_alias.len() > 80
@@ -750,10 +803,10 @@ fn workspace_context() -> io::Result<Option<WorkspaceContext>> {
             .grant_digest
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        || !Path::new(&context.checkout).is_absolute()
+        || !posix::is_absolute(&context.checkout)
         || !context.cwd.is_empty()
         || !(context.shell.is_empty()
-            || Path::new(&context.shell).is_absolute() && !context.shell.contains('\0'))
+            || posix::is_absolute(&context.shell) && !context.shell.contains('\0'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -763,7 +816,7 @@ fn workspace_context() -> io::Result<Option<WorkspaceContext>> {
     Ok(Some(context))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn fixture_workspace_context_run(path: &Path) -> io::Result<Option<String>> {
     STUB_CONTEXT_PATH.with(|slot| *slot.borrow_mut() = Some(path.to_path_buf()));
     let result = workspace_context().map(|context| context.map(|context| context.run));
@@ -784,7 +837,7 @@ fn workspace_envelope(
                 "door-workspace-explicit: use --workspace-json with one JSON object",
             ));
         }
-        let request: ExplicitWorkspace = serde_json::from_slice(args[1].as_bytes())
+        let request: ExplicitWorkspace = serde_json::from_slice(args[1].as_encoded_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "door-workspace-explicit: expected cwd, env_additions, execution and deadline_ms JSON"))?;
         (
             request.cwd,
@@ -793,13 +846,13 @@ fn workspace_envelope(
             request.deadline_ms,
         )
     } else {
-        if args.len() != 2 || args[0].as_bytes() != context.node_alias.as_bytes() {
+        if args.len() != 2 || args[0].as_encoded_bytes() != context.node_alias.as_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "door-workspace-alias: command must name this run's registered node alias",
             ));
         }
-        let command = std::str::from_utf8(args[1].as_bytes()).map_err(|_| {
+        let command = std::str::from_utf8(args[1].as_encoded_bytes()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "door-workspace-text: command text must be UTF-8",
@@ -1054,7 +1107,7 @@ pub(super) fn node_root(value: &Value, config: &Path) -> Result<String, LaneErro
         )
     })?;
     root.as_str()
-        .filter(|root| Path::new(root).is_absolute() && !root.contains('\0'))
+        .filter(|root| posix::is_absolute(root) && !root.contains('\0'))
         .map(str::to_owned)
         .ok_or_else(|| {
             LaneError::input(
@@ -1081,22 +1134,24 @@ const fn ref_check_word(state: u8) -> &'static str {
 }
 
 pub(super) fn read_owner_leaf(
-    directory: &impl AsFd,
+    directory: &impl ConfigDirectory,
     name: &str,
-    owner: u32,
+    owner: Account,
 ) -> Result<Vec<u8>, LaneError> {
-    read_owner_leaf_optional(directory, name, owner)?.ok_or_else(|| {
-        LaneError::input(
-            "door-compute-registration",
-            nix::errno::Errno::ENOENT.to_string(),
-        )
-    })
+    #[cfg(unix)]
+    let absent = nix::errno::Errno::ENOENT;
+    #[cfg(windows)]
+    let absent = superloop_cli_common::platform::dir::DirError::NotFound;
+    directory
+        .leaf(name, owner)?
+        .ok_or_else(|| LaneError::input("door-compute-registration", absent.to_string()))
 }
 
 /// Read an optional protected leaf beneath the caller's held configuration directory.
 ///
 /// # Errors
 /// Refuses links, unsafe ownership or mode, oversized content and read failures.
+#[cfg(unix)]
 pub fn read_owner_leaf_optional(
     directory: &impl AsFd,
     name: &str,
@@ -1147,6 +1202,24 @@ pub fn read_owner_leaf_optional(
     Ok(Some(bytes))
 }
 
+/// Whether a directive may carry this quoted value. No path of this host needs quotes.
+#[cfg(unix)]
+const fn quoted_literal(_directive: &str, _value: &str) -> bool {
+    false
+}
+
+/// Whether a directive may carry this quoted value: only the known-hosts path, and only
+/// in the one spelling that the registration derives for a profile with a space.
+#[cfg(windows)]
+fn quoted_literal(directive: &str, value: &str) -> bool {
+    directive.eq_ignore_ascii_case("userknownhostsfile")
+        && value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .and_then(|path| crate::door_node::ssh_literal(Path::new(path)))
+            .is_some_and(|literal| literal == value)
+}
+
 fn check_ssh_config(bytes: &[u8]) -> Result<(), LaneError> {
     let contents = std::str::from_utf8(bytes)
         .map_err(|_| LaneError::input("door-compute-registration", "SSH config is not UTF-8"))?;
@@ -1159,9 +1232,12 @@ fn check_ssh_config(bytes: &[u8]) -> Result<(), LaneError> {
             .split(|symbol: char| symbol.is_ascii_whitespace() || symbol == '=')
             .next()
             .unwrap_or_default();
+        let value = line[directive.len()..]
+            .trim_start_matches([' ', '\t', '='])
+            .trim();
         let forbidden_character = if line.contains('\\') {
             Some("backslash")
-        } else if line.contains('"') {
+        } else if line.contains('"') && !quoted_literal(directive, value) {
             Some("quote")
         } else {
             None
@@ -1264,7 +1340,10 @@ fn checked_ssh_options(bytes: &[u8], alias: &str) -> Result<Vec<String>, LaneErr
             })?;
         let key = key.to_ascii_lowercase();
         let value = value.trim_start_matches([' ', '\t', '=']).trim();
-        if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if value.is_empty()
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !quoted_literal(&key, value)
+        {
             return Err(LaneError::input(
                 "door-compute-registration",
                 format!("SSH directive {key} requires one literal value"),
@@ -1431,6 +1510,9 @@ pub(super) struct HostRunner {
     mirror_root: String,
     node_root: String,
     key_path: PathBuf,
+    /// The key path as the SSH client reads it.
+    #[cfg(windows)]
+    key_literal: String,
     upload_output_limit: Option<usize>,
     compute_wrapper: Option<String>,
     compute_environment: Option<Value>,
@@ -1515,8 +1597,7 @@ fn parse_compute_environment(value: &Value) -> Result<Option<Value>, LaneError> 
             vec![text]
         };
         if paths.iter().any(|path| {
-            !Path::new(path).is_absolute()
-                || path.split('/').any(|part| part == "." || part == "..")
+            !posix::is_absolute(path) || path.split('/').any(|part| part == "." || part == "..")
         }) {
             return Err(LaneError::input(
                 "door-compute-registration",
@@ -1548,20 +1629,23 @@ impl HostRunner {
             self.authenticated_node(),
             request_id,
         )?;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(identity) = WORKSPACE_FIXTURE_IDENTITY.with(|slot| slot.borrow().clone()) {
             return super::workspace_adapter::tests::run_fixture_command(
                 &call, &identity, sink, stop, lifetime,
             );
         }
-        super::workspace_adapter::run_command(&call, self.workspace_command(), sink, stop, lifetime)
+        let command = self.workspace_command();
+        #[cfg(windows)]
+        check_client(&command.program)?;
+        super::workspace_adapter::run_command(&call, command, sink, stop, lifetime)
     }
 
     /// Run the installed node entry over this verified host route. Request bytes
     /// travel only in the framed standard input, never in the SSH command.
     pub(super) fn workspace_command(&self) -> Command {
         self.ssh_command(
-            Path::new("/usr/bin/ssh"),
+            &ssh_client(),
             "/usr/local/libexec/superloop/superloop-lane-node-exec",
             false,
             Some(20),
@@ -1609,19 +1693,19 @@ impl HostRunner {
     ///
     /// Refuses a missing or changed registration before any compute spawn.
     pub(super) fn load(
-        directory: &impl AsFd,
+        directory: &impl ConfigDirectory,
         config: &Path,
         loop_name: &str,
-        owner: u32,
+        owner: Account,
     ) -> Result<Self, LaneError> {
         Self::load_with(directory, config, loop_name, owner, || {})
     }
 
     fn load_with(
-        directory: &impl AsFd,
+        directory: &impl ConfigDirectory,
         config: &Path,
         loop_name: &str,
-        owner: u32,
+        owner: Account,
         after_pin: impl FnOnce(),
     ) -> Result<Self, LaneError> {
         let bytes = read_owner_leaf(directory, "door-compute-registration.json", owner)?;
@@ -1683,7 +1767,7 @@ impl HostRunner {
             .ok_or_else(|| {
                 LaneError::input("door-compute-registration", "mirror root is invalid")
             })?;
-        let pin = read_owner_leaf_optional(directory, "door-ssh_config", owner)?;
+        let pin = directory.leaf("door-ssh_config", owner)?;
         after_pin();
         let node = AuthenticatedNode(crate::door_node::verify(
             directory,
@@ -1715,6 +1799,8 @@ impl HostRunner {
             mirror_root: mirror_root.to_owned(),
             node_root,
             key_path: key_path.to_owned(),
+            #[cfg(windows)]
+            key_literal: key_literal(key_path)?,
             upload_output_limit,
             compute_wrapper,
             compute_environment,
@@ -1794,6 +1880,63 @@ impl HostRunner {
         self.ssh_command(program, &command, operation == Operation::GitUploadV2, None)
     }
 
+    /// The key path as the value of an SSH option.
+    #[cfg(unix)]
+    fn identity_file(&self) -> String {
+        self.key_path.display().to_string()
+    }
+
+    /// The key path as the value of an SSH option.
+    #[cfg(windows)]
+    fn identity_file(&self) -> String {
+        self.key_literal.clone()
+    }
+
+    /// The client's words, which are the same on every host.
+    fn ssh_arguments(
+        &self,
+        command: &str,
+        git_v2: bool,
+        connect_timeout: Option<u32>,
+    ) -> Vec<String> {
+        let mut arguments: Vec<String> = [
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "GSSAPIAuthentication=no",
+            "-o",
+            "HostbasedAuthentication=no",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "IdentityAgent=none",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+        ]
+        .map(str::to_owned)
+        .into();
+        let mut option = |value: String| arguments.extend(["-o".to_owned(), value]);
+        option(format!("IdentityFile={}", self.identity_file()));
+        if git_v2 {
+            option("SendEnv=GIT_PROTOCOL".to_owned());
+        }
+        if let Some(seconds) = connect_timeout {
+            option(format!("ConnectTimeout={seconds}"));
+        }
+        for pinned in &self.ssh_options {
+            option(pinned.clone());
+        }
+        arguments.extend([self.alias.clone(), command.to_owned()]);
+        arguments
+    }
+
+    #[cfg(unix)]
     fn ssh_command(
         &self,
         program: &Path,
@@ -1806,47 +1949,48 @@ impl HostRunner {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/nonexistent")
-            .arg("-F")
-            .arg("none")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "PreferredAuthentications=publickey",
-                "-o",
-                "GSSAPIAuthentication=no",
-                "-o",
-                "HostbasedAuthentication=no",
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "IdentityAgent=none",
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ControlPath=none",
-            ])
-            .arg("-o")
-            .arg(format!("IdentityFile={}", self.key_path.display()));
+            .args(self.ssh_arguments(command, git_v2, connect_timeout));
         if git_v2 {
-            child
-                .env("GIT_PROTOCOL", "version=2")
-                .args(["-o", "SendEnv=GIT_PROTOCOL"]);
-        }
-        if let Some(seconds) = connect_timeout {
-            child.args(["-o", &format!("ConnectTimeout={seconds}")]);
-        }
-        for option in &self.ssh_options {
-            child.arg("-o").arg(option);
+            child.env("GIT_PROTOCOL", "version=2");
         }
         child
-            .arg(&self.alias)
-            .arg(command)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         child
+    }
+
+    /// The client starts in the system folder and learns no user folder.
+    #[cfg(windows)]
+    fn ssh_command(
+        &self,
+        program: &Path,
+        command: &str,
+        git_v2: bool,
+        connect_timeout: Option<u32>,
+    ) -> Command {
+        let folder = system_folder();
+        let mut environment = vec![
+            (
+                "SystemRoot".into(),
+                windows_directory().unwrap_or_default().into(),
+            ),
+            ("PATH".into(), folder.clone().into()),
+        ];
+        if git_v2 {
+            environment.push(("GIT_PROTOCOL".into(), "version=2".into()));
+        }
+        Command {
+            program: program.to_owned(),
+            arguments: self
+                .ssh_arguments(command, git_v2, connect_timeout)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            environment,
+            directory: folder,
+        }
     }
     pub(super) fn set_retirement_root(&mut self, root: &str) {
         root.clone_into(&mut self.node_root);
@@ -1868,7 +2012,7 @@ impl HostRunner {
         if let Some(program) = std::env::var_os("SUPERLOOP_LANE_TEST_RETIRE_SSH") {
             return self.ssh_command(Path::new(&program), &remote, false, Some(10));
         }
-        self.ssh_command(Path::new("/usr/bin/ssh"), &remote, false, Some(10))
+        self.ssh_command(&ssh_client(), &remote, false, Some(10))
     }
     pub(super) fn compute_command(
         &self,
@@ -1898,21 +2042,7 @@ impl HostRunner {
             quote(wrapper),
             quote(&environment.to_string())
         );
-        let template =
-            self.command_for(Path::new("/usr/bin/ssh"), registration, Operation::Compute);
-        let mut command = Command::new(template.get_program());
-        let args: Vec<_> = template.get_args().collect();
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/nonexistent")
-            .args(&args[..args.len() - 1])
-            .arg(remote)
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        Ok(command)
+        Ok(self.ssh_command(&ssh_client(), &remote, false, None))
     }
 }
 
@@ -1922,12 +2052,72 @@ fn compute_timeout(seconds: f64) -> (f64, f64) {
     ((seconds.max(0.001) - 15.0 + 10.0 + 2.0).max(0.001), 10.0)
 }
 
+/// Spell the key path as one SSH option value.
+#[cfg(windows)]
+fn key_literal(path: &Path) -> Result<String, LaneError> {
+    crate::door_node::ssh_literal(path).ok_or_else(|| {
+        LaneError::input(
+            "name-not-representable",
+            "key path has no spelling as one SSH option value",
+        )
+    })
+}
+
+/// The host's SSH client.
+#[cfg(unix)]
+fn ssh_client() -> PathBuf {
+    PathBuf::from("/usr/bin/ssh")
+}
+
+/// The SSH client that Windows ships. Without a system folder the path is relative, and
+/// the check before the start refuses it.
+#[cfg(windows)]
+fn ssh_client() -> PathBuf {
+    system_folder().join("OpenSSH").join("ssh.exe")
+}
+
+/// The folder of the host's programs, or an empty path when the host names none.
+#[cfg(windows)]
+fn system_folder() -> PathBuf {
+    system_directory().unwrap_or_default()
+}
+
+/// Refuse an absent client and one that others than the host and its owner can replace,
+/// because it receives the key.
+#[cfg(windows)]
+fn check_client(program: &Path) -> Result<(), LaneError> {
+    crate::pinned::owner_executable(program, Account::Owner).map_err(|error| {
+        crate::host_refusal::refused(
+            "door-service",
+            &format!("the SSH client of Windows; {}", error.detail),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn unsupported(refusal: LaneError) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, refusal)
+}
+
+/// Start the client with piped streams.
+#[cfg(unix)]
+fn start(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// Start the checked client with piped streams in a unit of its own.
+#[cfg(windows)]
+fn start(command: Command) -> io::Result<Child> {
+    check_client(&command.program).map_err(unsupported)?;
+    Child::spawn(command)
+}
+
 impl Runner for HostRunner {
     fn upload_output_limit(&self) -> Option<usize> {
         self.upload_output_limit
     }
     fn spawn_retirement(&self, run: &str, loop_name: &str, seconds: f64) -> io::Result<Child> {
-        self.retirement_command(run, loop_name, seconds).spawn()
+        start(self.retirement_command(run, loop_name, seconds))
     }
     fn spawn_compute(
         &self,
@@ -1935,11 +2125,10 @@ impl Runner for HostRunner {
         words: &[String],
         seconds: f64,
     ) -> io::Result<Child> {
-        self.compute_command(registration, words, seconds)?.spawn()
+        start(self.compute_command(registration, words, seconds)?)
     }
     fn spawn(&self, registration: &Registration, operation: Operation) -> io::Result<Child> {
-        self.command_for(Path::new("/usr/bin/ssh"), registration, operation)
-            .spawn()
+        start(self.command_for(&ssh_client(), registration, operation))
     }
 
     fn owns_process_group(&self) -> bool {
@@ -1989,7 +2178,7 @@ pub(super) fn refusal(
 
 /// Counts and the output seal are accessed only with the socket writer held.
 pub(super) struct Writer {
-    pub(super) stream: UnixStream,
+    pub(super) stream: Socket,
     pub(super) sealed: bool,
     final_started: bool,
     accounted: bool,
@@ -1998,7 +2187,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) const fn new(stream: UnixStream) -> Self {
+    pub(super) const fn new(stream: Socket) -> Self {
         Self {
             stream,
             sealed: false,
@@ -2058,7 +2247,7 @@ fn send_output(
         {
             // A partial frame cannot be followed by a parseable final.
             if partial {
-                let _closed = locked.stream.shutdown(Shutdown::Write);
+                let _closed = super::lifetime::end_output(&locked.stream);
             }
             locked.sealed = true;
             return Err(error);
@@ -2080,15 +2269,36 @@ fn send_output(
     result
 }
 
+/// Hand over as many bytes as the socket takes without waiting.
+#[cfg(unix)]
 #[allow(unsafe_code)]
+fn send_some(stream: &Socket, bytes: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the live socket and borrowed byte slice remain valid for send.
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+}
+
+/// Hand over as many bytes as the channel takes without waiting.
+#[cfg(windows)]
+fn send_some(stream: &Socket, bytes: &[u8]) -> io::Result<usize> {
+    stream.try_write(bytes)
+}
+
 fn write_output_bytes(
-    stream: &UnixStream,
+    stream: &Socket,
     mut bytes: &[u8],
     abort: &Abort,
     deadline: Instant,
     partial: &mut bool,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
     while !bytes.is_empty() {
         if Instant::now() >= deadline {
             abort.stop(super::lifetime::Cause::Deadline);
@@ -2099,27 +2309,14 @@ fn write_output_bytes(
                 "door output stopped",
             ));
         }
-        // SAFETY: the live socket and borrowed byte slice remain valid for send.
-        let sent = unsafe {
-            libc::send(
-                stream.as_raw_fd(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if error.kind() == io::ErrorKind::WouldBlock {
+        let sent = match send_some(stream, bytes) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            return Err(error);
-        }
-        let sent = usize::try_from(sent).map_err(io::Error::other)?;
+            result => result?,
+        };
         if sent == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -2132,6 +2329,7 @@ fn write_output_bytes(
     Ok(())
 }
 
+#[cfg(unix)]
 fn nonblocking_output(pipe: &impl std::os::fd::AsFd) -> io::Result<()> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     let flags = fcntl(pipe, FcntlArg::F_GETFL).map_err(io::Error::other)?;
@@ -2287,7 +2485,7 @@ fn output_pump<R: io::Read>(
                 "door output stopped",
             ));
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tests::output_before_write(kind, stream_count);
         if let Err(error) = send_output(
             writer,
@@ -2415,9 +2613,43 @@ fn write_input_until(
     Ok(())
 }
 
+/// Read what arrives within the socket's own time limit. The end that a stop gives the
+/// socket's input ends the read too.
+#[cfg(unix)]
+fn receive(
+    socket: &mut Socket,
+    buffer: &mut [u8],
+    _deadline: Instant,
+    _stopped: &AtomicBool,
+) -> io::Result<usize> {
+    socket.read(buffer)
+}
+
+/// Read what arrives, and end without bytes at the deadline or once the pump is stopped.
+/// The channel has no end that this side could give its input, so the read looks itself.
+#[cfg(windows)]
+#[allow(clippy::needless_pass_by_ref_mut)] // the Unix sibling reads through it
+fn receive(
+    socket: &mut Socket,
+    buffer: &mut [u8],
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> io::Result<usize> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stopped.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match socket.read(buffer, left.min(Duration::from_millis(50))) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            result => return result,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input_pump(
-    mut socket: UnixStream,
+    mut socket: Socket,
     mut destination: impl Write,
     expected_ref: Option<&str>,
     count: &Arc<AtomicUsize>,
@@ -2436,11 +2668,11 @@ fn input_pump(
             abort.stop(super::lifetime::Cause::Deadline);
             return Err("door-deadline-refusal");
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        #[cfg(unix)]
         socket
-            .set_read_timeout(Some(remaining))
+            .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
             .map_err(|_| "door-disconnect-refusal")?;
-        let read = match socket.read(&mut buffer) {
+        let read = match receive(&mut socket, &mut buffer, deadline, stopped) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
@@ -2527,6 +2759,94 @@ fn input_pump(
     }
 }
 
+/// End the worker's input for the pump that reads it.
+#[cfg(unix)]
+fn stop_input(stream: &Socket, stopped: &AtomicBool) {
+    stopped.store(true, Ordering::Relaxed);
+    let _read_end = stream.shutdown(Shutdown::Read);
+}
+
+/// End the worker's input for the pump that reads it, which looks at the mark within
+/// 50 milliseconds.
+#[cfg(windows)]
+fn stop_input(_stream: &Socket, stopped: &AtomicBool) {
+    stopped.store(true, Ordering::Relaxed);
+}
+
+/// The child's three streams; reading an output never waits.
+#[cfg(unix)]
+fn take_streams(
+    child: &mut Child,
+    _deadline: Instant,
+) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("compute stdin absent"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("compute stdout absent"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("compute stderr absent"))?;
+    nonblocking_output(&stdout)?;
+    nonblocking_output(&stderr)?;
+    Ok((stdin, stdout, stderr))
+}
+
+/// The child's three streams; reading an output never waits, and no write of the input
+/// waits beyond the deadline.
+#[cfg(windows)]
+fn take_streams(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<(InputUntil, Arrived, Arrived)> {
+    let input = child
+        .input
+        .take()
+        .ok_or_else(|| io::Error::other("compute stdin absent"))?;
+    let stdout = child
+        .output
+        .take()
+        .ok_or_else(|| io::Error::other("compute stdout absent"))?;
+    let stderr = child
+        .diagnostics
+        .take()
+        .ok_or_else(|| io::Error::other("compute stderr absent"))?;
+    let arrived = |stream| Arrived {
+        stream,
+        limit: Duration::ZERO,
+    };
+    Ok((
+        InputUntil { input, deadline },
+        arrived(stdout),
+        arrived(stderr),
+    ))
+}
+
+/// The child's input with one limit for all writes. Dropping it closes the input.
+#[cfg(windows)]
+struct InputUntil {
+    input: RouteInput,
+    deadline: Instant,
+}
+
+#[cfg(windows)]
+impl Write for InputUntil {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        self.input.write_all(bytes, left).map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// End the child without waiting for it, with its group when it owns one.
+#[cfg(unix)]
 fn stop_group(child: &mut Child, owns_group: bool) {
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
     if owns_group {
@@ -2537,6 +2857,57 @@ fn stop_group(child: &mut Child, owns_group: bool) {
     } else {
         let _stopped = child.kill();
     }
+}
+
+/// End the child without waiting for it. Its descendants end too, because a started
+/// route is always a unit of its own.
+#[cfg(windows)]
+#[allow(clippy::needless_pass_by_ref_mut)] // the Unix sibling reaps through it
+fn stop_group(child: &mut Child, _owns_group: bool) {
+    let _stopped = child.kill_all();
+}
+
+/// End the child and return its status.
+#[cfg(unix)]
+fn end_child(child: &mut Child, owns_group: bool) -> io::Result<ExitStatus> {
+    stop_group(child, owns_group);
+    child.wait()
+}
+
+/// How long the processes of an ended route may take to be gone.
+#[cfg(windows)]
+const END_CONFIRMATION: Duration = Duration::from_secs(5);
+
+/// End the child with its descendants and return its status once none is left.
+///
+/// # Errors
+///
+/// `TimedOut` for a unit whose end is not confirmed; the host's error otherwise.
+#[cfg(windows)]
+pub(super) fn end_child(child: &mut Child, _owns_group: bool) -> io::Result<ExitStatus> {
+    if child.end(END_CONFIRMATION)?
+        && let Some(status) = child.try_wait()?
+    {
+        return Ok(status);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "door route has not ended",
+    ))
+}
+
+/// The child's own exit code; a signal leaves none.
+#[cfg(unix)]
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    status.code()
+}
+
+/// The child's own exit code; the code of a forced end is the door's and no answer.
+#[cfg(windows)]
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    status
+        .code()
+        .filter(|code| code.cast_unsigned() != crate::route_child::KILLED)
 }
 
 fn bounded_join<T>(handle: JoinHandle<T>, deadline: Instant) -> io::Result<Option<T>> {
@@ -2558,10 +2929,9 @@ fn stop_compute_child(
     compute: bool,
     input: &JoinHandle<Result<(), &'static str>>,
     input_stopped: &AtomicBool,
-    stream: &UnixStream,
-) -> io::Result<std::process::ExitStatus> {
-    input_stopped.store(true, Ordering::Relaxed);
-    let _read_end = stream.shutdown(Shutdown::Read);
+    stream: &Socket,
+) -> io::Result<ExitStatus> {
+    stop_input(stream, input_stopped);
     if compute && owns_group {
         // First close SSH input: the node watches that pipe even for a silent
         // command. Its TERM/KILL grace is ten seconds; the extra two bound the
@@ -2578,13 +2948,12 @@ fn stop_compute_child(
             thread::sleep(Duration::from_millis(5));
         }
     }
-    stop_group(child, owns_group);
-    child.wait()
+    end_child(child, owns_group)
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn serve_compute(
-    stream: &UnixStream,
+    stream: &Socket,
     registration: &Registration,
     peer: u32,
     operation: Operation,
@@ -2681,26 +3050,13 @@ pub(super) fn serve_compute(
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let deadline = tests::SPAWN_DEADLINE.with(|slot| {
         slot.borrow_mut()
             .take()
             .map_or(deadline, |after_spawn| after_spawn())
     });
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("compute stdin absent"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("compute stdout absent"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("compute stderr absent"))?;
-    nonblocking_output(&stdout)?;
-    nonblocking_output(&stderr)?;
+    let (stdin, stdout, stderr) = take_streams(&mut child, deadline)?;
     with_writer(&writer, deadline, |locked| {
         locked.accounted = true;
         Ok(())
@@ -2743,7 +3099,7 @@ pub(super) fn serve_compute(
             )
         })
     };
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let output_hook = tests::OUTPUT_WRITE_HOOK.with(|slot| slot.borrow_mut().take());
     let output = {
         let writer = Arc::clone(&writer);
@@ -2751,7 +3107,7 @@ pub(super) fn serve_compute(
         let count = Arc::clone(&stdout_count);
         let abort = Arc::clone(&abort);
         thread::spawn(move || {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             tests::OUTPUT_WRITE_HOOK.with(|slot| *slot.borrow_mut() = output_hook);
             output_pump(
                 stdout, &writer, "stdout", &total, &count, &abort, deadline, None, bound,
@@ -2832,14 +3188,13 @@ pub(super) fn serve_compute(
         drop(ending);
     }
     let compute_wall = compute_started.elapsed().as_secs_f64();
-    input_stopped.store(true, Ordering::Relaxed);
-    let _read_end = stream.shutdown(Shutdown::Read);
+    stop_input(stream, &input_stopped);
     if outcome == "door-complete" {
         // The remote command has exited; descendants cannot retain output pipes.
         stop_group(&mut child, runner.owns_process_group());
     }
     while !output.is_finished() || !errors.is_finished() {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tests::drain_waiting();
         let stop = wait
             .and_then(|wait| wait.stop(request_base_deadline))
@@ -2852,7 +3207,7 @@ pub(super) fn serve_compute(
                 stop.reason()
             };
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tests::drain_stopped(stop.is_some());
         thread::sleep(Duration::from_millis(5));
     }
@@ -2891,14 +3246,14 @@ pub(super) fn serve_compute(
         life.finish();
     }
     let code = if outcome == "door-complete" {
-        status.code().unwrap_or(125)
+        exit_code(status).unwrap_or(125)
     } else {
         125
     };
     let total_wall = started.elapsed().as_secs_f64();
     let mut reply = json!({"schema":2,"type":"final","wall_clock":"monotonic-awake","status":code,"reason":outcome,
         "registration":registration.document(),"peer_uid":peer,
-        "compute_exit_status":status.code(),"queue_state":queue_state,
+        "compute_exit_status":exit_code(status),"queue_state":queue_state,
         "ref_check":if operation == Operation::GitReceive {
             ref_check_word(ref_check.load(Ordering::Relaxed))
         } else { "not-applicable" },
@@ -2908,7 +3263,7 @@ pub(super) fn serve_compute(
         "stderr_bytes":stderr_count.load(Ordering::Relaxed),
         "queue_wall_seconds":queue_wall,"mediation_wall_seconds":(total_wall - compute_wall - queue_wall.unwrap_or(0.0)).max(0.0),
         "compute_wall_seconds":compute_wall});
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     tests::AFTER_OUTPUT_DRAIN.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
             action();
@@ -2948,12 +3303,12 @@ pub(super) fn serve_compute(
     Ok(reply)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn fixture_expire_after_spawn() {
     tests::SPAWN_DEADLINE.with(|slot| *slot.borrow_mut() = Some(Box::new(Instant::now)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn fixture_after_spawn(action: impl FnOnce() -> Instant + Send + 'static) {
     tests::SPAWN_DEADLINE.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
 }
@@ -3034,6 +3389,51 @@ fn update_wait_credit(frame: &Value, credit: &std::sync::atomic::AtomicU64) -> i
     Ok(())
 }
 
+/// Connect to the door's socket.
+#[cfg(unix)]
+fn connect(address: &Address) -> io::Result<Socket> {
+    UnixStream::connect(address)
+}
+
+/// Connect to the door's channel. The server must be a process of the owner's account
+/// outside every container and outside every loop. A process that entered a loop keeps
+/// the account, and nothing here can tell its marker among the attested groups, so every
+/// server is refused by name before it receives a byte.
+#[cfg(windows)]
+fn connect(address: &Address) -> io::Result<Socket> {
+    let stream = connect_account(address)?;
+    #[cfg(test)]
+    if windows_tests::SERVER_OUTSIDE_LOOPS.with(std::cell::Cell::get) {
+        return Ok(stream);
+    }
+    drop(stream);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        LaneError::input(
+            "identity-strength-insufficient",
+            "door-ssh requires a door server that is proven to be outside every loop",
+        ),
+    ))
+}
+
+/// Connect to a channel that a process of the owner's account serves outside every
+/// container. The account alone does not exclude a process that entered a loop.
+#[cfg(windows)]
+fn connect_account(address: &Address) -> io::Result<Socket> {
+    use crate::held::{current_owner, host_error};
+    let connection =
+        superloop_cli_common::platform::channel::connect(address, super::PEER_DEADLINE)
+            .map_err(host_error)?;
+    let stream = Socket::from(connection);
+    if stream.peer()? != current_owner()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "door-channel-server: the channel is not served by the owner",
+        ));
+    }
+    Ok(stream)
+}
+
 /// Stream exact stdin while independently draining output and final status.
 ///
 /// # Errors
@@ -3041,7 +3441,7 @@ fn update_wait_credit(frame: &Value, credit: &std::sync::atomic::AtomicU64) -> i
 /// Refuses an invalid argument, byte limit, stalled transport or malformed final reply.
 #[allow(clippy::too_many_lines)]
 pub fn stub_call_stream<R, O, E>(
-    socket: &Path,
+    socket: &Address,
     args: &[OsString],
     mut input: R,
     mut stdout: O,
@@ -3052,6 +3452,14 @@ where
     O: Write,
     E: Write,
 {
+    // The request carries text bytes, and an unpaired surrogate has none.
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg.to_str().is_none()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            LaneError::input("name-not-representable", "door argument is not Unicode"),
+        ));
+    }
     let explicit = args.first().is_some_and(|word| word == "--workspace-json");
     let compute = args.len() == 2
         && !args[1].as_encoded_bytes().starts_with(b"git-")
@@ -3063,7 +3471,7 @@ where
     };
     let explicit = context.is_some() && explicit;
     let argument_limit = if explicit { 65_536 } else { 4096 };
-    if args.len() > 128 || args.iter().any(|arg| arg.as_bytes().len() > argument_limit) {
+    if args.len() > 128 || args.iter().any(|arg| arg.len() > argument_limit) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "door arguments exceed limit",
@@ -3074,7 +3482,7 @@ where
         .filter(|_| explicit || compute)
         .map(|context| workspace_envelope(args, context))
         .transpose()?;
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = connect(socket)?;
     let started = Instant::now();
     let compute_request =
         workspace.is_some() || args.len() == 2 && !args[1].as_encoded_bytes().starts_with(b"git-");
@@ -3098,7 +3506,7 @@ where
     let mut deadline = started + Duration::from_millis(deadline_ms + 500);
     let words = args
         .iter()
-        .map(|arg| arg.as_bytes().to_vec())
+        .map(|arg| arg.as_encoded_bytes().to_vec())
         .collect::<Vec<_>>();
     let request = workspace.as_ref().map_or_else(
         || json!({"schema":2,"argv":words,"deadline_ms":deadline_ms}),
@@ -3113,7 +3521,11 @@ where
     if let Err(write_error) = frame_write_until(&mut stream, &request, deadline) {
         // A full door can send its capacity final and close before this write.
         // Preserve the write failure unless that already queued frame is valid.
-        if stream.set_nonblocking(true).is_ok()
+        #[cfg(unix)]
+        let readable = stream.set_nonblocking(true).is_ok();
+        #[cfg(windows)]
+        let readable = true;
+        if readable
             && let Ok(frame) =
                 frame_read_until(&mut stream, Instant::now() + Duration::from_secs(1))
             && early_capacity_final(&frame)
@@ -3214,7 +3626,7 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some((io::ErrorKind::Other, "door stdin sender panicked"));
-                let _closed = writer.shutdown(Shutdown::Write);
+                let _closed = super::lifetime::end_output(&writer);
                 return Err(io::Error::other("door stdin sender panicked"));
             };
             if read == 0 {
@@ -3226,7 +3638,7 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some((io::ErrorKind::InvalidInput, "door stdin exceeds limit"));
-                let _closed = writer.shutdown(Shutdown::Write);
+                let _closed = super::lifetime::end_output(&writer);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "door stdin exceeds limit",
@@ -3240,7 +3652,7 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some((io::ErrorKind::TimedOut, "door stdin deadline"));
-                let _closed = writer.shutdown(Shutdown::Write);
+                let _closed = super::lifetime::end_output(&writer);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "door stdin deadline",
@@ -3248,7 +3660,7 @@ where
             }
             super::write_all_until(&mut writer, &buffer[..read], deadline)?;
         }
-        writer.shutdown(Shutdown::Write)
+        super::lifetime::end_output(&writer)
     });
     let mut received_out = 0_usize;
     let mut received_err = preflight_stderr;
@@ -3256,7 +3668,7 @@ where
     let mut announced = false;
     let upload = args
         .last()
-        .is_some_and(|arg| arg.as_bytes().starts_with(b"git-upload-pack '"));
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"git-upload-pack '"));
     let mut registered = if upload { "absent" } else { "not-applicable" };
     let mut waiting_id = None::<String>;
     let final_reply = loop {
@@ -3347,7 +3759,12 @@ where
     validate_final(&final_reply, received_out, received_err)?;
     // A successful final frame gives the sender at most 500 ms to finish.
     // Open local input cannot hold the completed remote command indefinitely.
-    let _closed = stream.shutdown(std::net::Shutdown::Write);
+    #[cfg(unix)]
+    let _closed = super::lifetime::end_output(&stream);
+    // A write under way holds its direction up to the whole command's deadline. It is
+    // left to its thread, which ends once the door closes the channel.
+    #[cfg(windows)]
+    let _closed = stream.shutdown_idle_write();
     if final_reply["status"] == 0 {
         let wait_until = Instant::now() + POST_FINAL_STDIN_WAIT;
         while !sender.is_finished() && Instant::now() < wait_until {
@@ -3376,7 +3793,7 @@ where
     Ok(final_reply)
 }
 
-pub(super) fn stub_call(socket: &Path, args: &[OsString], input: &[u8]) -> io::Result<Value> {
+pub(super) fn stub_call(socket: &Address, args: &[OsString], input: &[u8]) -> io::Result<Value> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     stub_call_stream(
@@ -3388,7 +3805,7 @@ pub(super) fn stub_call(socket: &Path, args: &[OsString], input: &[u8]) -> io::R
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "."]
 mod tests {
     use crate::door::tests::FixtureServer;
@@ -5324,5 +5741,668 @@ mod tests {
                 Some(reason)
             );
         }
+    }
+}
+
+/// What a node path means does not depend on the host that judges it.
+#[cfg(test)]
+mod node_path_tests {
+    use super::{node_root, parse_compute_environment};
+    use serde_json::json;
+    use std::path::Path;
+
+    /// ´test:unit:node-root-and-compute-environment-are-posix-paths-on-every-host´
+    #[test]
+    fn node_root_and_compute_environment_are_posix_paths_on_every_host() {
+        for (path, admitted) in [
+            ("/", true),
+            ("/srv/loops/loop-a", true),
+            (r"/srv/a\b", true),
+            ("srv/loops", false),
+            (r"C:\srv\loops", false),
+            ("C:/srv/loops", false),
+            (r"\\server\share\loops", false),
+        ] {
+            let root = node_root(&json!({"node_root":path}), Path::new("config"));
+            assert_eq!(root.ok().as_deref(), admitted.then_some(path), "{path}");
+            let environment = |home: &str, search: &str| {
+                parse_compute_environment(&json!({"compute_environment":{
+                    "RUSTUP_HOME":home,"PATH":search,
+                    "PUBLIC_PACK_TEST_LINTER":"/opt/tools/lint"}}))
+            };
+            assert_eq!(
+                environment(path, "/usr/bin:/bin").is_ok(),
+                admitted,
+                "{path}"
+            );
+            assert_eq!(
+                environment("/opt/rustup", &format!("/usr/bin:{path}")).is_ok(),
+                admitted,
+                "{path}"
+            );
+        }
+        parse_compute_environment(&json!({"compute_environment":{"RUSTUP_HOME":"/opt/rustup",
+            "PATH":"/usr/bin:/opt/../bin","PUBLIC_PACK_TEST_LINTER":"/opt/tools/lint"}}))
+        .expect_err("dotted component");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::account::Account;
+    use crate::pinned::fixtures::{file, folder, private, system_program};
+    use crate::workspace_node::windows_tests::{LONG, route};
+    use std::os::windows::ffi::OsStringExt as _;
+    use superloop_cli_common::platform::channel::{Listener, listen};
+    use superloop_cli_common::platform::dir::{Access, Dir};
+
+    /// The place number of the fixture's worker.
+    pub(super) const PLACE: u32 = 3000;
+    const REMOTE_ENTRY: &str = "/usr/local/libexec/superloop/superloop-lane-node-exec";
+
+    thread_local! {
+        /// The test's own listener stands for a server whose place outside every loop is
+        /// proven.
+        pub(super) static SERVER_OUTSIDE_LOOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The child side that `route_child` keeps for its own tests: `echo` copies its input
+    /// and ends with it, `idle` waits, `tree` leaves the waiting to a descendant.
+    fn stand_in(role: &str) -> Child {
+        Child::spawn(route(
+            "route_child::tests::route_child_role",
+            "SUPERLOOP_LANE_ROUTE_ROLE",
+            role,
+        ))
+        .expect("stand-in route")
+    }
+
+    fn host() -> HostRunner {
+        HostRunner {
+            alias: "fixture".into(),
+            node: fixture_node("fixture-node"),
+            ssh_options: vec!["hostname=192.0.2.1".into(), "port=2222".into()],
+            ssh_config_sha256: String::new(),
+            mirror_root: "~/mirrors".into(),
+            node_root: "/srv/loops/loop-a".into(),
+            key_path: r"C:\profiles\first last\door-key".into(),
+            key_literal: "\"C:/profiles/first last/door-key\"".into(),
+            upload_output_limit: None,
+            compute_wrapper: Some("/opt/fixture/bin/report".into()),
+            compute_environment: Some(json!({"RUSTUP_HOME":"/opt/fixture/rustup",
+                "PATH":"/usr/bin:/bin","PUBLIC_PACK_TEST_LINTER":"/opt/fixture/lint"})),
+            compute_deadlines: Vec::new(),
+        }
+    }
+
+    fn registration() -> Registration {
+        Registration {
+            loop_name: "alpha".into(),
+            run: "R".into(),
+            worker_uid: PLACE,
+            loop_uid: 2001,
+            scope: Scope::Work,
+            mirror_ref: "refs/heads/lane/R".into(),
+        }
+    }
+
+    fn channel(label: &str) -> (String, Listener) {
+        let name = format!("superloop-lane-transport-{}-{label}", std::process::id());
+        let listener = listen(&name, &[]).expect("listener");
+        (name, listener)
+    }
+
+    /// The worker's end and the door's end of one connection.
+    fn pair(label: &str) -> (Socket, Socket) {
+        let (name, listener) = channel(label);
+        let worker = connect_account(&name).expect("worker's end");
+        (worker, listener.accept(LONG).expect("door's end").into())
+    }
+
+    fn abort() -> Arc<Abort> {
+        Arc::new(Abort::new(Arc::default()))
+    }
+
+    /// Read what a stand-in writes, up to the marker or else to the end of the stream.
+    fn read_to(output: &mut Arrived, marker: Option<&str>) {
+        output.limit = LONG;
+        let mut text = String::new();
+        let mut buffer = [0; 512];
+        while marker.is_none_or(|marker| !text.contains(marker)) {
+            let count = output.read(&mut buffer).expect("stand-in output");
+            if count == 0 {
+                assert_eq!(marker, None, "ended after {text}");
+                return;
+            }
+            text.push_str(&String::from_utf8_lossy(&buffer[..count]));
+        }
+    }
+
+    /// Every word is compared, so that neither an option nor its order can get lost on one
+    /// host alone.
+    ///
+    /// ´test:unit:windows-ssh-command-is-the-shipped-client-in-a-closed-environment´
+    #[test]
+    fn windows_ssh_command_is_the_shipped_client_in_a_closed_environment() {
+        let programs = system_directory().expect("system folder");
+        let closed = [
+            (
+                "SystemRoot".into(),
+                windows_directory().expect("Windows folder").into(),
+            ),
+            ("PATH".into(), programs.clone().into()),
+        ];
+        let command = host().workspace_command();
+        assert_eq!(command.program, system_program(r"OpenSSH\ssh.exe"));
+        assert!(command.program.is_absolute());
+        assert_eq!(command.directory, programs);
+        assert_eq!(command.environment, closed);
+        assert_eq!(
+            command.arguments,
+            [
+                "-F",
+                "none",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "PreferredAuthentications=publickey",
+                "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
+                "HostbasedAuthentication=no",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "IdentityFile=\"C:/profiles/first last/door-key\"",
+                "-o",
+                "ConnectTimeout=20",
+                "-o",
+                "hostname=192.0.2.1",
+                "-o",
+                "port=2222",
+                "fixture",
+                REMOTE_ENTRY,
+            ]
+        );
+        let upload = host().command_for(&ssh_client(), &registration(), Operation::GitUploadV2);
+        assert_eq!(upload.environment[..2], closed);
+        assert_eq!(
+            upload.environment[2..],
+            [("GIT_PROTOCOL".into(), "version=2".into())]
+        );
+        assert!(upload.arguments.contains(&"SendEnv=GIT_PROTOCOL".into()));
+    }
+
+    /// ´test:unit:windows-node-paths-reach-the-node-without-a-backslash´
+    #[test]
+    fn windows_node_paths_reach_the_node_without_a_backslash() {
+        let remote = |command: Command| {
+            let word = command.arguments.last().expect("remote command");
+            word.to_str().expect("text").to_owned()
+        };
+        let upload = host().command_for(&ssh_client(), &registration(), Operation::GitUpload);
+        assert_eq!(remote(upload), "git-upload-pack ~/mirrors/R.git");
+        let retirement = remote(host().retirement_command("R", "alpha", 120.0));
+        assert!(retirement.contains("'~/mirrors/R.git' 'R' 'alpha' '/srv/loops/loop-a';"));
+        let compute = remote(
+            host()
+                .compute_command(&registration(), &["cargo".to_owned()], 120.0)
+                .expect("compute command"),
+        );
+        assert!(compute.contains("'~/mirrors/R.git' 'R' '/srv/loops/loop-a' 120 "));
+    }
+
+    /// The host itself would report another error for each of these programs.
+    ///
+    /// ´test:unit:windows-ssh-client-is-checked-before-it-starts´
+    #[test]
+    fn windows_ssh_client_is_checked_before_it_starts() {
+        let root = tempfile::tempdir().expect("fixture");
+        let programs = folder(root.path(), "programs", &private());
+        for program in [
+            programs.join("ssh.exe"),
+            file(&programs, "no-image.exe", &private(), b"text"),
+            Path::new("System32").join("OpenSSH").join("ssh.exe"),
+        ] {
+            let mut command = host().workspace_command();
+            command.program = program;
+            let error = start(command).expect_err("unusable client");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            let text = error.to_string();
+            assert!(
+                text.starts_with(
+                    "host-unsupported: door-service requires the SSH client of Windows; "
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    /// ´test:unit:windows-ssh-options-admit-one-quoted-known-hosts-path´
+    #[test]
+    fn windows_ssh_options_admit_one_quoted_known_hosts_path() {
+        let options = |line: &str| {
+            checked_ssh_options(format!("Host fixture\n  {line}\n").as_bytes(), "fixture")
+        };
+        assert_eq!(
+            options("UserKnownHostsFile \"C:/profiles/first last/door-known_hosts\"")
+                .expect("derived spelling"),
+            ["userknownhostsfile=\"C:/profiles/first last/door-known_hosts\""]
+        );
+        assert_eq!(
+            options("UserKnownHostsFile C:/profiles/owner/door-known_hosts").expect("plain path"),
+            ["userknownhostsfile=C:/profiles/owner/door-known_hosts"]
+        );
+        for line in [
+            "UserKnownHostsFile \"C:/profiles/owner/door-known_hosts\"",
+            "UserKnownHostsFile C:/profiles/first last/door-known_hosts",
+            "UserKnownHostsFile \"C:/first last/one\" \"C:/first last/two\"",
+            "UserKnownHostsFile \"C:/first last/%h\"",
+            "UserKnownHostsFile \"C:\\first last\\door-known_hosts\"",
+            "UserKnownHostsFile \"first last/door-known_hosts\"",
+            "GlobalKnownHostsFile \"C:/first last/door-known_hosts\"",
+            "HostName \"C:/first last/door-known_hosts\"",
+            "ProxyCommand \"C:/first last/door-known_hosts\"",
+        ] {
+            assert_eq!(
+                options(line).expect_err(line).kind,
+                "door-compute-registration"
+            );
+        }
+        assert_eq!(
+            key_literal(Path::new(r"C:\profiles\first last\door-key")).expect("key path"),
+            "\"C:/profiles/first last/door-key\""
+        );
+        assert_eq!(
+            key_literal(Path::new(r"C:\profiles\%d\door-key"))
+                .expect_err("expanded by the client")
+                .kind,
+            "name-not-representable"
+        );
+    }
+
+    /// The route is complete, so only the unmeasured client value refuses it.
+    ///
+    /// ´test:unit:windows-route-registration-refuses-at-the-unmeasured-client-value´
+    #[test]
+    fn windows_route_registration_refuses_at_the_unmeasured_client_value() {
+        let root = tempfile::tempdir().expect("fixture");
+        let load = |name: &str, node_root: &str| {
+            let config = folder(root.path(), name, &private());
+            let key = config.join("door-key");
+            for (leaf, value) in [
+                (
+                    "door-compute-registration.json",
+                    json!({"schema":1,"loop":"alpha","alias":"fixture",
+                        "mirror_root":"~/mirrors","key_path":key,"node_root":node_root}),
+                ),
+                (
+                    "door-node-registration.json",
+                    json!({"schema":1,"loop":"alpha","alias":"fixture","node":"fixture-node",
+                        "address":"192.0.2.1","port":22,"user":"fixture",
+                        "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+                ),
+            ] {
+                file(&config, leaf, &private(), value.to_string().as_bytes());
+            }
+            let held = Dir::open_root_with(&config, Access::Traverse).expect("configuration");
+            HostRunner::load(&held, &config, "alpha", Account::Owner)
+                .err()
+                .expect("refused route")
+                .kind
+        };
+        assert_eq!(load("posix", "/srv/loops"), "unmeasured-combination");
+        assert_eq!(load("drive", r"C:\srv\loops"), "door-compute-root-refusal");
+        let empty = folder(root.path(), "empty", &private());
+        let held = Dir::open_root_with(&empty, Access::Traverse).expect("configuration");
+        assert_eq!(
+            HostRunner::load(&held, &empty, "alpha", Account::Owner)
+                .err()
+                .expect("absent route")
+                .kind,
+            "door-compute-registration"
+        );
+    }
+
+    /// The worker keeps its connection open. An input that stays open would end the route
+    /// by force after twelve seconds and leave no status.
+    ///
+    /// ´test:unit:windows-compute-route-ends-by-itself-once-its-input-closes´
+    #[test]
+    fn windows_compute_route_ends_by_itself_once_its_input_closes() {
+        let (worker, door) = pair("input-close");
+        let mut child = stand_in("echo");
+        let deadline = Instant::now() + LONG;
+        let (input, mut output, _errors) = take_streams(&mut child, deadline).expect("streams");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let pump = {
+            let (socket, stopped) = (door.try_clone().expect("clone"), Arc::clone(&stopped));
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                input_pump(
+                    socket,
+                    input,
+                    None,
+                    &count,
+                    &Arc::new(AtomicU8::new(REF_NOT_REACHED)),
+                    &Arc::new(Mutex::new(None)),
+                    &abort(),
+                    &stopped,
+                    deadline,
+                    false,
+                )
+            })
+        };
+        worker.write_all(b"request-line\n", LONG).expect("request");
+        read_to(&mut output, Some("request-line"));
+        let status = stop_compute_child(&mut child, true, true, &pump, &stopped, &door)
+            .expect("ended route");
+        assert_eq!(exit_code(status), Some(0));
+        pump.join().expect("pump").expect("stopped input");
+        assert_eq!(count.load(Ordering::Relaxed), 13);
+    }
+
+    /// The descendant holds the output, so ending the first process alone would leave the
+    /// stream open.
+    ///
+    /// ´test:unit:windows-route-deadline-ends-the-whole-tree´
+    #[test]
+    fn windows_route_deadline_ends_the_whole_tree() {
+        let mut child = stand_in("tree");
+        let (_input, mut output, _errors) =
+            take_streams(&mut child, Instant::now() + LONG).expect("streams");
+        read_to(&mut output, Some("idle-ready"));
+        let status = end_child(&mut child, false).expect("confirmed end");
+        assert_eq!(exit_code(status), None, "a forced end is no answer");
+        assert!(child.is_empty().expect("count"));
+        read_to(&mut output, None);
+    }
+
+    /// ´test:unit:windows-route-input-has-a-deadline´
+    #[test]
+    fn windows_route_input_has_a_deadline() {
+        let mut child = stand_in("idle");
+        let until = Instant::now() + Duration::from_millis(300);
+        let (mut input, _output, _errors) = take_streams(&mut child, until).expect("streams");
+        assert_eq!(
+            input
+                .write_all(&vec![7; 4 * 1024 * 1024])
+                .expect_err("nobody reads")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    /// The SSH client reports its own failure with this status.
+    ///
+    /// ´test:unit:windows-route-keeps-status-255´
+    #[test]
+    fn windows_route_keeps_status_255() {
+        let mut command = host().workspace_command();
+        command.program = system_program("cmd.exe");
+        command.arguments = ["/d", "/c", "exit 255"].map(Into::into).into();
+        let mut child = Child::spawn(command).expect("stand-in client");
+        let until = Instant::now() + LONG;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("status") {
+                break status;
+            }
+            assert!(Instant::now() < until, "stand-in still runs");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(exit_code(status), Some(255));
+    }
+
+    struct Counted(AtomicUsize);
+
+    impl Runner for Counted {
+        fn spawn(&self, _: &Registration, _: Operation) -> io::Result<Child> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(stand_in("echo"))
+        }
+    }
+
+    /// The final counts exactly the output frames that the worker read before it.
+    ///
+    /// ´test:unit:windows-route-output-reaches-the-worker-before-its-final´
+    #[test]
+    fn windows_route_output_reaches_the_worker_before_its_final() {
+        let (mut worker, door) = pair("route-output");
+        let runner = Counted(AtomicUsize::new(0));
+        let started = Instant::now();
+        worker.write_all(b"request-line\n", LONG).expect("request");
+        worker.shutdown_write().expect("end of input");
+        let reply = serve_compute(
+            &door,
+            &registration(),
+            PLACE,
+            Operation::GitUpload,
+            &runner,
+            started,
+            started + LONG,
+            "no-queue",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("served route");
+        assert_eq!(runner.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            (&reply["status"], &reply["reason"]),
+            (&json!(0), &json!("door-complete"))
+        );
+        let until = Instant::now() + LONG;
+        let mut next = || frame_read_until(&mut worker, until).expect("frame");
+        assert_eq!(next()["type"], "limits");
+        let (mut output, mut errors) = (Vec::new(), 0);
+        let last = loop {
+            let frame = next();
+            let bytes = || -> Vec<u8> {
+                serde_json::from_value(frame["bytes"].clone()).expect("output bytes")
+            };
+            match frame["type"].as_str() {
+                Some("stdout") => output.extend(bytes()),
+                Some("stderr") => errors += bytes().len(),
+                _ => break frame,
+            }
+        };
+        assert_eq!(last, reply);
+        validate_final(&last, output.len(), errors).expect("delivered output");
+        assert!(String::from_utf8_lossy(&output).contains("request-line"));
+    }
+
+    /// Starts a silent route, whose worker leaves at that moment.
+    struct Left(Mutex<Option<Socket>>);
+
+    impl Runner for Left {
+        fn spawn(&self, _: &Registration, _: Operation) -> io::Result<Child> {
+            drop(self.0.lock().expect("worker").take());
+            Ok(stand_in("idle"))
+        }
+    }
+
+    /// The route writes nothing, so only the look at the peer can end it before its limit.
+    ///
+    /// ´test:unit:windows-route-of-a-departed-worker-ends´
+    #[test]
+    fn windows_route_of_a_departed_worker_ends() {
+        let (worker, door) = pair("departed-worker");
+        let start = super::super::lifetime::Start::now().expect("clock");
+        let started = start.awake;
+        let wait = super::super::RequestWait::new(&door)
+            .expect("wait")
+            .with_lifetime(start, true, &door)
+            .expect("lifetime");
+        let reply = serve_compute(
+            &door,
+            &registration(),
+            PLACE,
+            Operation::Compute,
+            &Left(Mutex::new(Some(worker))),
+            started,
+            started + LONG,
+            "no-queue",
+            None,
+            None,
+            None,
+            Some(&wait),
+        )
+        .expect("ended route");
+        assert_eq!(reply["reason"], "door-disconnect-refusal");
+        assert_eq!(reply["status"], 125);
+        assert!(started.elapsed() < LONG);
+    }
+
+    /// A context names node paths, which the host's own rule for paths would judge the
+    /// other way round.
+    ///
+    /// ´test:unit:windows-workspace-context-binds-the-place-and-node-paths´
+    #[test]
+    fn windows_workspace_context_binds_the_place_and_node_paths() {
+        let root = tempfile::tempdir().expect("fixture");
+        let path = root.path().join(format!("workspace-{PLACE}.json"));
+        assert!(context_at(&path, PLACE).expect("absent context").is_none());
+        for (place, checkout, shell, admitted) in [
+            (PLACE, "/srv/checkout", "/bin/sh", true),
+            (PLACE, "/srv/checkout", "", true),
+            (PLACE + 1, "/srv/checkout", "/bin/sh", false),
+            (PLACE, r"C:\srv\checkout", "/bin/sh", false),
+            (PLACE, "/srv/checkout", r"C:\shell.exe", false),
+        ] {
+            let value = json!({"schema":1,"run":"fixture","worker_uid":place,
+                "node_alias":"fixture-node","grant_digest":"a".repeat(64),
+                "checkout":checkout,"cwd":[],"shell":shell});
+            std::fs::write(&path, value.to_string()).expect("context");
+            assert_eq!(
+                context_at(&path, PLACE).is_ok(),
+                admitted,
+                "{place} {checkout} {shell}"
+            );
+        }
+    }
+
+    /// ´test:unit:windows-stub-refuses-by-name-before-it-connects´
+    #[test]
+    fn windows_stub_refuses_by_name_before_it_connects() {
+        let name = format!("superloop-lane-transport-{}-absent", std::process::id());
+        let call = |args: &[OsString]| stub_call(&name, args, b"").expect_err("refused call");
+        let error = call(&["fixture".into(), "cargo test".into()]);
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "host-unsupported: door-ssh requires a launch that names the worker's workspace context"
+        );
+        let error = call(&[OsString::from_wide(&[0xD800])]);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().starts_with("name-not-representable: "));
+        let error = call(&["door-attribution-probe".into()]);
+        assert!(!error.to_string().contains("host-unsupported"), "{error}");
+    }
+
+    fn complete(bytes: usize) -> Value {
+        json!({"schema":2,"type":"final","status":0,"reason":"door-complete",
+            "stdout_bytes":bytes,"stderr_bytes":0,"queue_state":"no-queue",
+            "queue_wall_seconds":null,"mediation_wall_seconds":0.0,
+            "compute_wall_seconds":0.0})
+    }
+
+    /// The owner's account serves here, which a process that entered a loop also has.
+    ///
+    /// ´test:unit:windows-stub-refuses-a-server-that-could-be-inside-a-loop´
+    #[test]
+    fn windows_stub_refuses_a_server_that_could_be_inside_a_loop() {
+        let (name, listener) = channel("unproven-server");
+        let served = thread::spawn(move || {
+            // A stub that has already left can miss its attestation and sent nothing either.
+            listener.accept(LONG).map_or(0, |stub| {
+                let door = Socket::from(stub);
+                door.read(&mut [0; 8], LONG).expect("end of input")
+            })
+        });
+        let error =
+            stub_call(&name, &["door-attribution-probe".into()], b"secret").expect_err("refusal");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "identity-strength-insufficient: door-ssh requires a door server that is proven to be outside every loop"
+        );
+        assert_eq!(served.join().expect("door"), 0, "the server received bytes");
+    }
+
+    /// The door answers without reading the input and keeps the channel open.
+    ///
+    /// ´test:unit:windows-stub-returns-while-its-input-is-stuck´
+    #[test]
+    fn windows_stub_returns_while_its_input_is_stuck() {
+        SERVER_OUTSIDE_LOOPS.with(|slot| slot.set(true));
+        let (name, listener) = channel("stuck-input");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let served = thread::spawn(move || {
+            let mut door = Socket::from(listener.accept(LONG).expect("stub"));
+            let until = Instant::now() + LONG;
+            frame_read_until(&mut door, until).expect("request");
+            // The stub's sender fills the channel meanwhile and then waits in its write.
+            thread::sleep(Duration::from_millis(300));
+            frame_write_until(&mut door, &complete(0), until).expect("final");
+            let answered = Instant::now();
+            let _released = released.recv_timeout(LONG);
+            answered
+        });
+        let reply = stub_call(
+            &name,
+            &["door-attribution-probe".into()],
+            &vec![7; 4 * 1024 * 1024],
+        );
+        let returned = Instant::now();
+        release.send(()).expect("door still holds the channel");
+        let answered = served.join().expect("door");
+        assert_eq!(reply.expect("reply")["reason"], "door-complete");
+        assert!(returned.saturating_duration_since(answered) < Duration::from_secs(5));
+    }
+
+    /// ´test:unit:windows-stub-carries-input-and-final-over-the-channel´
+    #[test]
+    fn windows_stub_carries_input_and_final_over_the_channel() {
+        SERVER_OUTSIDE_LOOPS.with(|slot| slot.set(true));
+        let (name, listener) = channel("stub");
+        let served = thread::spawn(move || {
+            let mut door = Socket::from(listener.accept(LONG).expect("stub"));
+            let until = Instant::now() + LONG;
+            let request = frame_read_until(&mut door, until).expect("request");
+            let mut input = Vec::new();
+            let mut buffer = [0; 64];
+            loop {
+                match door.read(&mut buffer, LONG).expect("input") {
+                    0 => break,
+                    count => input.extend_from_slice(&buffer[..count]),
+                }
+            }
+            let output = json!({"schema":2,"type":"stdout","bytes":input});
+            frame_write_until(&mut door, &output, until).expect("output");
+            frame_write_until(&mut door, &complete(input.len()), until).expect("final");
+            (request, door)
+        });
+        let mut output = Vec::new();
+        let reply = stub_call_stream(
+            &name,
+            &["door-attribution-probe".into()],
+            io::Cursor::new(b"probe".to_vec()),
+            &mut output,
+            Vec::new(),
+        )
+        .expect("reply");
+        assert_eq!(reply["reason"], "door-complete");
+        assert_eq!(output, b"probe");
+        let (request, _door) = served.join().expect("door");
+        assert_eq!(request["argv"], json!([b"door-attribution-probe".to_vec()]));
     }
 }

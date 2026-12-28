@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+#[cfg(unix)]
 use std::io::Write as _;
 
 fn plan() -> Value {
@@ -12,11 +13,19 @@ fn plan() -> Value {
 fn record() -> Value {
     json!({"schema":1,"phase":"preparing","worker_uid":2001,"loop":"alpha","run":"R","plan":plan()})
 }
+#[cfg(unix)]
 fn read(bytes: &[u8]) -> Result<Value, LaneError> {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(bytes).unwrap();
     crate::launch::read_reservation_file(File::open(file.path()), file.path(), true)
         .map(|v| v.unwrap())
+}
+/// Read the bytes without the file rules, which the reservation store states.
+#[cfg(windows)]
+fn read(bytes: &[u8]) -> Result<Value, LaneError> {
+    reservation_bytes(bytes, |error| {
+        LaneError::input("uid-table", error.to_string())
+    })
 }
 fn assert_refusal(value: &Value, case: &str) {
     let error = read(&serde_json::to_vec(value).unwrap()).unwrap_err();
@@ -249,16 +258,21 @@ fn placement_absent_keeps_legacy_byte_decoding() {
         );
     }
     // Syntax failure through the actual bounded reader keeps its path-prefixed text.
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(b"{").unwrap();
-    let old = serde_json::from_slice::<Value>(b"{").unwrap_err();
-    let error = crate::launch::read_reservation_file(File::open(file.path()), file.path(), true)
-        .unwrap_err();
-    assert_eq!(error.kind, "uid-table");
-    assert_eq!(error.detail, format!("{}: {old}", file.path().display()));
+    #[cfg(unix)]
+    {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"{").unwrap();
+        let old = serde_json::from_slice::<Value>(b"{").unwrap_err();
+        let error =
+            crate::launch::read_reservation_file(File::open(file.path()), file.path(), true)
+                .unwrap_err();
+        assert_eq!(error.kind, "uid-table");
+        assert_eq!(error.detail, format!("{}: {old}", file.path().display()));
+    }
 }
 
 /// ´test:unit:placement-retains-and-removes-with-workspace´
+#[cfg(unix)]
 #[test]
 fn placement_retains_and_removes_with_workspace() {
     let protected = plan();
@@ -309,6 +323,7 @@ fn placement_binding_compares_every_identity_component() {
 }
 
 /// ´test:unit:placement-root-handle-survives-rename-not-recreation´
+#[cfg(unix)]
 #[test]
 fn placement_root_handle_survives_rename_not_recreation() {
     let temp = tempfile::tempdir().unwrap();
@@ -379,5 +394,76 @@ fn placement_rewrite_journal_checks_embedded_reservations() {
         .unwrap_err()
         .kind,
         "door-workspace-context-differs"
+    );
+}
+
+/// ´test:unit:windows-reads-a-stored-linux-plan-with-placement´
+#[cfg(windows)]
+#[test]
+fn windows_reads_a_stored_linux_plan_with_placement() {
+    let mut stored: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/plan.json")).unwrap();
+    for (key, value) in plan().as_object().unwrap() {
+        stored[key] = value.clone();
+    }
+    let decode = |value: &Value| {
+        plan_bytes(value.to_string().as_bytes(), |error| {
+            LaneError::input("fixture-json", error.to_string())
+        })
+    };
+    assert_eq!(decode(&stored).unwrap(), stored);
+    let read = member(&stored);
+    assert_eq!(read.root, "/work/R");
+    assert_eq!(read.root_identity.handle_type, 129);
+    stored["compute_placement"]["root"] = json!(r"C:\work\R");
+    assert_eq!(
+        decode(&stored).unwrap_err().kind,
+        "door-workspace-context-differs"
+    );
+}
+
+/// The grant is altered after its own check, so only the root rule can refuse.
+/// ´test:unit:placement-root-is-a-node-path-on-every-host´
+#[test]
+fn placement_root_is_a_node_path_on_every_host() {
+    let document = plan();
+    let mut grant = crate::plan::workspace_snapshot(&document).unwrap().unwrap();
+    for (root, accepted) in [
+        ("/work/R", true),
+        (r"C:\work\R", false),
+        ("C:/work/R", false),
+        (r"\\server\share\R", false),
+        ("work/R", false),
+        ("", false),
+    ] {
+        grant.grant.workspace = root.into();
+        let mut value = document["compute_placement"].clone();
+        value["root"] = json!(root);
+        assert_eq!(Placement::decode(value, &grant).is_ok(), accepted, "{root}");
+    }
+}
+
+/// ´test:unit:windows-placement-identity-is-refused-not-invented´
+#[cfg(windows)]
+#[test]
+fn windows_placement_identity_is_refused_not_invented() {
+    use std::os::windows::io::AsHandle as _;
+    use superloop_cli_common::platform::dir::Dir;
+
+    let temp = tempfile::tempdir().unwrap();
+    let held = Dir::open_root(&temp.path().canonicalize().unwrap()).unwrap();
+    let root = File::from(held.as_handle().try_clone_to_owned().unwrap());
+    let error = read_identity(&root).unwrap_err();
+    assert_eq!(error.status, 2);
+    assert_eq!(
+        error.line(),
+        "host-unsupported: placement requires file handles of a Linux file system"
+    );
+    let error = member(&plan()).bind(read_identity(&root)).unwrap_err();
+    assert_eq!(error.kind, "door-workspace-context-differs");
+    assert!(
+        error.detail.contains("Linux file system"),
+        "{}",
+        error.detail
     );
 }

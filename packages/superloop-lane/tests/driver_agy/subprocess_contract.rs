@@ -1,5 +1,7 @@
 //! Host Agy driver contracts exercised with a synthetic executable.
 
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;

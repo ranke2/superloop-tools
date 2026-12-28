@@ -1,18 +1,24 @@
 //! Explicit, digest-bound transitions of an idle run's installed door stub.
 
+#[cfg(unix)]
 use super::{
     compare_pinned_plan, lock_runs_root, publish_reservation, read_reservation, reservation_path,
 };
 use crate::error::LaneError;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::load_plan;
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest as _, Sha256};
+#[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 /// A host-only door re-pin; it never starts a worker or reconciles a round.
+#[cfg(unix)]
 pub struct Request {
     pub loop_name: String,
     pub run: String,
@@ -20,6 +26,7 @@ pub struct Request {
     pub expect_digest: Option<String>,
 }
 
+#[cfg(unix)]
 impl Request {
     /// Parse the listed preview or digest-bound changing form.
     ///
@@ -56,6 +63,7 @@ impl Request {
     }
 }
 
+#[cfg(unix)]
 fn is_digest(word: &str) -> bool {
     word.len() == 64
         && word
@@ -63,6 +71,7 @@ fn is_digest(word: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+#[cfg(unix)]
 fn hash(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut digest = String::with_capacity(64);
@@ -72,12 +81,14 @@ fn hash(bytes: &[u8]) -> String {
     digest
 }
 
+#[cfg(unix)]
 fn value_hash(value: &Value) -> Result<String, LaneError> {
     serde_json::to_vec(value)
         .map(|bytes| hash(&bytes))
         .map_err(|error| LaneError::input("repin-door-record", error.to_string()))
 }
 
+#[cfg(unix)]
 fn context(plan: &Value) -> Value {
     let mut value = plan.clone();
     if let Some(object) = value.as_object_mut() {
@@ -86,6 +97,7 @@ fn context(plan: &Value) -> Value {
     value
 }
 
+#[cfg(unix)]
 pub(crate) fn door_shape(door: &Value, record: &Value) -> bool {
     const KEYS: [&str; 7] = [
         "schema",
@@ -111,6 +123,7 @@ pub(crate) fn door_shape(door: &Value, record: &Value) -> bool {
         && door["stub_sha256"].as_str().is_some_and(is_digest)
 }
 
+#[cfg(unix)]
 fn same_binding(before: &Value, after: &Value) -> bool {
     let mut before = before.clone();
     let mut after = after.clone();
@@ -124,6 +137,7 @@ fn same_binding(before: &Value, after: &Value) -> bool {
 }
 
 /// Validate present history without migrating reservations that have none.
+#[cfg(unix)]
 pub(super) fn validate(record: &Value) -> Result<(), LaneError> {
     let Some(history) = record.get("door_pin_history") else {
         return Ok(());
@@ -218,6 +232,7 @@ pub(super) fn validate(record: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn valid_transition_evidence(row: &Value) -> bool {
     let Some(evidence) = row.get("evidence") else {
         return true;
@@ -272,6 +287,7 @@ fn valid_transition_evidence(row: &Value) -> bool {
         && evidence["run_report"]["verdict"].is_string()
 }
 
+#[cfg(unix)]
 fn valid_containers(value: &Value) -> bool {
     let mut ids = BTreeSet::new();
     value.as_array().is_some_and(|containers| {
@@ -294,6 +310,18 @@ fn valid_containers(value: &Value) -> bool {
                         .is_some_and(|time| !time.is_empty())
             })
     })
+}
+
+/// Refuse a history of door pins, which no command of this host writes.
+#[cfg(windows)]
+fn validate(record: &Value) -> Result<(), LaneError> {
+    if record.get("door_pin_history").is_some() {
+        return Err(LaneError::input(
+            "repin-door-record",
+            "no command of this host records a door pin history",
+        ));
+    }
+    Ok(())
 }
 
 /// Return the door pin applicable to each recorded round, retaining transitions.
@@ -321,6 +349,7 @@ pub(super) fn round_pins(record: &Value) -> Result<Value, LaneError> {
     ))
 }
 
+#[cfg(unix)]
 fn presence_error(error: &LaneError) -> LaneError {
     LaneError::input(
         if error.kind == "retire-busy" {
@@ -332,6 +361,7 @@ fn presence_error(error: &LaneError) -> LaneError {
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn settled_boundary(
     record: &Value,
     read_report: impl FnOnce(&Value) -> Result<Value, LaneError>,
@@ -344,8 +374,10 @@ pub(crate) fn settled_boundary(
     .map(|(rounds, last, boundary, _)| (rounds, last, boundary))
 }
 
+#[cfg(unix)]
 type Boundary<'a> = (&'a [Value], &'a Value, &'static str, Option<Value>);
 
+#[cfg(unix)]
 pub(crate) fn boundary_with(
     record: &Value,
     presence: impl FnMut(u32, u64) -> crate::container_helper::ProcessPresence,
@@ -399,6 +431,7 @@ pub(crate) fn boundary_with(
 }
 
 /// Measure the recorded driver identity before reading its own end record.
+#[cfg(unix)]
 pub(super) fn missing_driver_evidence(
     record: &Value,
     mut presence: impl FnMut(u32, u64) -> crate::container_helper::ProcessPresence,
@@ -450,6 +483,7 @@ pub(super) fn missing_driver_evidence(
     Ok(evidence)
 }
 
+#[cfg(unix)]
 fn proposal(
     record: &Value,
     current: &Value,
@@ -492,10 +526,12 @@ fn proposal(
 ///
 /// # Errors
 /// Refuses drift, malformed history, stale consent, or live/unknown run presence.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &Request) -> Result<Value, LaneError> {
     run_with_observer(owner_home, request, super::retire::proof::observer_absence)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run_with_observer(
     owner_home: &Path,
@@ -712,6 +748,7 @@ fn run_with_observer(
     )
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "repin_door_tests.rs"]
 pub(crate) mod tests;

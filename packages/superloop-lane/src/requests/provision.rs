@@ -1,19 +1,43 @@
 //! Deploy the private request registry from validated estate rows.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::fs::File;
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+#[cfg(windows)]
+use loop_home::registry::Boundary;
+#[cfg(unix)]
 use nix::dir::Dir;
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::access::{
+    AccessError, AccessPolicy, create_dir_with, verify_only_trusted_can_replace,
+};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{self, Access, DirError};
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::Principal;
+#[cfg(windows)]
+use superloop_cli_common::platform::validate_component;
 
 use crate::error::LaneError;
+use crate::held::{HeldDir, OwnerId, OwnerRef, current_owner, owner_ref};
+#[cfg(windows)]
+use crate::held::{HeldLock, LockError, LockFile, LockMode, dir_error, host_error, verify_private};
 
 fn failure(detail: impl std::fmt::Display) -> LaneError {
     LaneError::input("requests-registry-refusal", detail.to_string())
@@ -23,6 +47,7 @@ fn at(path: &Path, error: impl std::fmt::Display) -> LaneError {
     failure(format!("{}: {error}", path.display()))
 }
 
+#[cfg(unix)]
 fn normal(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -33,6 +58,39 @@ fn normal(path: &Path) -> bool {
         && path
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// A path below a drive letter whose names every host accepts. Forms that lead past the
+/// checked walk, such as a network, device or verbatim path, are none.
+#[cfg(windows)]
+fn normal(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .all(|part| part != "." && part != "..")
+        && path.components().all(|part| match part {
+            Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+            Component::RootDir => true,
+            Component::Normal(name) => validate_component(name).is_ok(),
+            Component::CurDir | Component::ParentDir => false,
+        })
+}
+
+/// Whether a path is the root or lies below it.
+#[cfg(unix)]
+fn inside(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether a path is the root or lies below it. The host finds a name under every
+/// spelling of its letters, so case does not separate two paths.
+#[cfg(windows)]
+fn inside(path: &Path, root: &Path) -> bool {
+    let fold = |part: Component<'_>| part.as_os_str().to_string_lossy().to_lowercase();
+    let mut parts = path.components();
+    root.components()
+        .all(|part| parts.next().is_some_and(|own| fold(own) == fold(part)))
 }
 
 fn destination<'a>(home: &Path, path: &'a Path) -> Result<&'a Path, LaneError> {
@@ -48,12 +106,12 @@ fn destination<'a>(home: &Path, path: &'a Path) -> Result<&'a Path, LaneError> {
 
 struct PinnedHome<'a> {
     path: &'a Path,
-    directory: OwnedFd,
-    owner: u32,
+    directory: HeldDir,
+    owner: OwnerId,
 }
 
 struct Walk {
-    directory: Option<OwnedFd>,
+    directory: Option<HeldDir>,
     created: bool,
     missing: bool,
     identity: Value,
@@ -61,8 +119,9 @@ struct Walk {
 
 impl<'a> PinnedHome<'a> {
     fn open(path: &'a Path) -> Result<Self, LaneError> {
-        let owner = nix::unistd::Uid::effective().as_raw();
-        let directory = crate::home::pin_parent(path, owner).map_err(|error| at(path, error))?;
+        let owner = current_owner().map_err(|error| at(path, error))?;
+        let directory = crate::home::pin_parent(path, crate::account::caller())
+            .map_err(|error| at(path, error))?;
         Ok(Self {
             path,
             directory,
@@ -70,6 +129,8 @@ impl<'a> PinnedHome<'a> {
         })
     }
 
+    /// Walk to a destination below the home and create what is absent.
+    #[cfg(unix)]
     fn walk(&self, path: &Path, dry: bool) -> Result<Walk, LaneError> {
         let relative = destination(self.path, path)?;
         let mut parent = nix::unistd::dup(&self.directory).map_err(|error| at(path, error))?;
@@ -133,6 +194,123 @@ impl<'a> PinnedHome<'a> {
             identity: json!({"st_dev":stat.st_dev,"st_ino":stat.st_ino}),
         })
     }
+
+    /// Walk to a destination below the home and create what is absent, each folder with
+    /// the owner's rule from its first moment.
+    #[cfg(windows)]
+    fn walk(&self, path: &Path, dry: bool) -> Result<Walk, LaneError> {
+        let mut current = self.path.to_path_buf();
+        let mut parent = None;
+        let mut created = false;
+        for part in destination(self.path, path)?.components() {
+            let name = part.as_os_str();
+            current.push(name);
+            let above = parent.as_ref().unwrap_or(&self.directory);
+            let open = || above.open_dir(Path::new(name), Access::Write);
+            let next = match open() {
+                Err(DirError::NotFound) if dry => {
+                    return Ok(Walk {
+                        directory: None,
+                        created: false,
+                        missing: true,
+                        identity: Value::Null,
+                    });
+                }
+                Err(DirError::NotFound) => {
+                    let rule = AccessPolicy::owner_only(self.owner.clone());
+                    match create_dir_with(above, name, &rule) {
+                        Ok(new) => {
+                            created |= current == path;
+                            new
+                        }
+                        Err(AccessError::Dir(DirError::AlreadyExists)) => {
+                            open().map_err(|error| at(&current, dir_error(error)))?
+                        }
+                        Err(error) => return Err(at(&current, host_error(error))),
+                    }
+                }
+                Err(error) => return Err(at(&current, dir_error(error))),
+                Ok(found) => found,
+            };
+            self.check(&next, name)
+                .map_err(|error| at(&current, error))?;
+            parent = Some(next);
+        }
+        let found = parent.ok_or_else(|| at(path, "destination is the calling home"))?;
+        verify_private(found.as_handle(), &self.owner)
+            .map_err(|error| at(path, format!("not a private directory: {error}")))?;
+        let identity =
+            dir::identity(found.as_handle()).map_err(|error| at(path, host_error(error)))?;
+        Ok(Walk {
+            directory: Some(found),
+            created,
+            missing: false,
+            identity: json!({"volume_file":identity.to_string()}),
+        })
+    }
+
+    /// Require an owned folder that others cannot replace, stored under the asked name.
+    /// Another spelling could hide that the destination lies inside a loop home.
+    #[cfg(windows)]
+    fn check(&self, directory: &HeldDir, name: &std::ffi::OsStr) -> std::io::Result<()> {
+        if Principal::owner_of(directory.as_handle()).map_err(host_error)? != self.owner {
+            return Err(std::io::Error::other("foreign owner"));
+        }
+        let trusted = crate::pinned::trusted_with(self.owner.clone()).map_err(host_error)?;
+        verify_only_trusted_can_replace(directory.as_handle(), &trusted).map_err(host_error)?;
+        let stored = directory.current_path().map_err(host_error)?;
+        if stored.file_name() != Some(name) {
+            return Err(std::io::Error::other(
+                "the stored name has another spelling",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Keep other provisioning runs out of the registry. The lock lies on its directory.
+#[cfg(unix)]
+fn lock_registry(
+    directory: &HeldDir,
+    registry: &Path,
+    _owner: OwnerRef<'_>,
+    _dry: bool,
+) -> Result<Flock<File>, LaneError> {
+    Flock::lock(
+        File::from(nix::unistd::dup(directory).map_err(|error| at(registry, error))?),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .map_err(|(_, error)| at(registry, error))
+}
+
+/// The file in the registry folder that provisioning runs lock. The helper reads files
+/// that end in `.env` alone.
+#[cfg(windows)]
+const REGISTRY_LOCK: &str = "provision.lock";
+
+/// Keep other provisioning runs out of the registry. A folder carries no lock on this
+/// host, so the lock lies on a file in it. A preview creates none: without the file it
+/// takes no lock.
+#[cfg(windows)]
+fn lock_registry(
+    directory: &HeldDir,
+    registry: &Path,
+    owner: OwnerRef<'_>,
+    dry: bool,
+) -> Result<Option<HeldLock>, LaneError> {
+    let found = if dry {
+        LockFile::open(directory, REGISTRY_LOCK, owner)
+    } else {
+        LockFile::open_or_create(directory, REGISTRY_LOCK, owner)
+    };
+    match found {
+        Err(error) if dry && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        found => found
+            .map_err(LockError::from)
+            .and_then(|file| file.try_lock(LockMode::Exclusive))
+            .map(Some)
+            .map_err(|error| at(&registry.join(REGISTRY_LOCK), error)),
+    }
 }
 
 fn literal(value: &str) -> Result<&str, LaneError> {
@@ -161,7 +339,12 @@ struct Entries {
 }
 
 impl Entries {
-    fn read(parent: Option<&OwnedFd>, registry: &Path, owner: u32) -> Result<Self, LaneError> {
+    #[cfg(unix)]
+    fn read(
+        parent: Option<&HeldDir>,
+        registry: &Path,
+        owner: OwnerRef<'_>,
+    ) -> Result<Self, LaneError> {
         let mut result = Self::default();
         if let Some(parent) = parent {
             let mut directory = Dir::openat(
@@ -177,20 +360,77 @@ impl Entries {
                 if matches!(bytes, b"." | b"..") {
                     continue;
                 }
-                result.names.insert(bytes.to_vec());
-                result.check_bounds(registry)?;
-                if let Ok(name) = std::str::from_utf8(bytes)
-                    && entry_name(name)
-                {
-                    let path = registry.join(name);
-                    let text = super::store::read_leaf(parent, name, owner, 65_536)
-                        .map_err(|error| at(&path, error.detail))?
-                        .ok_or_else(|| at(&path, "registry entry disappeared"))?;
-                    result.texts.insert(name.to_owned(), text);
-                }
+                result.admit(parent, registry, owner, bytes)?;
             }
         }
         Ok(result)
+    }
+
+    #[cfg(windows)]
+    fn read(
+        parent: Option<&HeldDir>,
+        registry: &Path,
+        owner: OwnerRef<'_>,
+    ) -> Result<Self, LaneError> {
+        let mut result = Self::default();
+        if let Some(parent) = parent {
+            let entries = parent
+                .read_dir()
+                .map_err(|error| at(registry, dir_error(error)))?;
+            for entry in entries {
+                result.admit(parent, registry, owner, entry.name.as_encoded_bytes())?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Count one listed name and read it if it is an entry.
+    fn admit(
+        &mut self,
+        parent: &HeldDir,
+        registry: &Path,
+        owner: OwnerRef<'_>,
+        bytes: &[u8],
+    ) -> Result<(), LaneError> {
+        self.names.insert(bytes.to_vec());
+        self.check_bounds(registry)?;
+        if let Ok(name) = std::str::from_utf8(bytes)
+            && entry_name(name)
+        {
+            let path = registry.join(name);
+            let text = super::store::read_leaf(parent, name, owner, 65_536)
+                .map_err(|error| at(&path, error.detail))?
+                .ok_or_else(|| at(&path, "registry entry disappeared"))?;
+            self.texts.insert(name.to_owned(), text);
+        }
+        Ok(())
+    }
+
+    /// Add a name that provisioning writes.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_wraps)] // the Windows sibling refuses another spelling
+    fn claim(&mut self, _registry: &Path, name: &str) -> Result<(), LaneError> {
+        self.names.insert(name.as_bytes().to_vec());
+        Ok(())
+    }
+
+    /// Add a name that provisioning writes. A file under another spelling of the name
+    /// would be replaced, although it can belong to another loop.
+    #[cfg(windows)]
+    fn claim(&mut self, registry: &Path, name: &str) -> Result<(), LaneError> {
+        let wanted = name.as_bytes();
+        if self
+            .names
+            .iter()
+            .any(|stored| stored != wanted && stored.eq_ignore_ascii_case(wanted))
+        {
+            return Err(at(
+                &registry.join(name),
+                "the stored name has another spelling",
+            ));
+        }
+        self.names.insert(wanted.to_vec());
+        Ok(())
     }
 
     fn check_bounds(&self, registry: &Path) -> Result<(), LaneError> {
@@ -252,21 +492,17 @@ struct ParsedEntry {
     home: Option<PathBuf>,
 }
 
-pub(super) fn run(
-    home: &Path,
-    loop_name: &str,
-    state: Option<&Path>,
-    dry: bool,
-) -> Result<Value, LaneError> {
-    let source = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
-    let owner = nix::unistd::Uid::effective().as_raw();
+/// Read the estate registry through its protected parent.
+#[cfg(unix)]
+fn read_estate(source: &Path) -> Result<loop_home::registry::Registry, LaneError> {
+    let owner = crate::account::caller();
     let parent = crate::home::pin_parent(
         source
             .parent()
             .ok_or_else(|| failure("registry parent absent"))?,
         owner,
     )
-    .map_err(|error| at(&source, error))?;
+    .map_err(|error| at(source, error))?;
     let fd = openat2(
         &parent,
         Path::new(
@@ -278,19 +514,35 @@ pub(super) fn run(
             .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC)
             .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
     )
-    .map_err(|error| at(&source, error))?;
-    let stat = fstat(&fd).map_err(|error| at(&source, error))?;
+    .map_err(|error| at(source, error))?;
+    let stat = fstat(&fd).map_err(|error| at(source, error))?;
     if stat.st_uid != owner
         || stat.st_mode & 0o022 != 0
         || SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
     {
         return Err(at(
-            &source,
+            source,
             "estate registry must be a protected regular file owned by the calling uid",
         ));
     }
-    let estate =
-        loop_home::registry::load_registry_from_file(&mut File::from(fd)).map_err(failure)?;
+    loop_home::registry::load_registry_from_file(&mut File::from(fd)).map_err(failure)
+}
+
+/// Read the estate registry. Its reader refuses links and a file or a folder that
+/// others can replace.
+#[cfg(windows)]
+fn read_estate(source: &Path) -> Result<loop_home::registry::Registry, LaneError> {
+    loop_home::registry::load_registry(source).map_err(|error| at(source, error))
+}
+
+pub(super) fn run(
+    home: &Path,
+    loop_name: &str,
+    state: Option<&Path>,
+    dry: bool,
+) -> Result<Value, LaneError> {
+    let source = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
+    let estate = read_estate(&source)?;
     let row = estate.row(loop_name, home).map_err(failure)?;
     let registry = std::env::var_os("PERMISSION_TRIAGE_LOOP_REGISTRY").map_or_else(
         || home.join(".local/state/superloop/requests-registry"),
@@ -312,6 +564,46 @@ pub(super) fn run(
         &state,
         dry,
     )
+}
+
+/// What the entry says about the loop's separation: its user number.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the Windows sibling refuses a boundary
+fn separation(row: &loop_home::LoopRecord) -> Result<String, LaneError> {
+    Ok(format!("LOOP_UID={}", row.uid))
+}
+
+/// What the entry says about the loop's separation: the boundary that the estate
+/// declares. The host has no user numbers, and an identity is never written down.
+///
+/// Only `owner` is written, and any other boundary refuses before a folder exists. The
+/// helper's registry has no word for `lock`. An entry for `entry-service` would state a
+/// separation that nothing proves, with a home in the profile, where other loops read.
+#[cfg(windows)]
+fn separation(row: &loop_home::LoopRecord) -> Result<String, LaneError> {
+    match row.boundary {
+        Boundary::Owner => Ok("LOOP_BOUNDARY=owner".into()),
+        Boundary::Lock => Err(failure(format!(
+            "host-unsupported: requests provision-registry requires the boundary owner; loop {} declares lock",
+            row.name
+        ))),
+        Boundary::EntryService => Err(failure(format!(
+            "identity-strength-insufficient: requests provision-registry requires proof that an entry service issues the marker of its loop; loop {} declares entry-service",
+            row.name
+        ))),
+    }
+}
+
+/// The owner as the report names it.
+#[cfg(unix)]
+fn reported_owner(owner: OwnerRef<'_>) -> Value {
+    json!(owner)
+}
+
+/// The owner as the report names it. An identity of this host is never written down.
+#[cfg(windows)]
+const fn reported_owner(_owner: OwnerRef<'_>) -> Value {
+    Value::Null
 }
 
 fn entry_text(
@@ -338,7 +630,7 @@ fn entry_text(
     destination(home, state)?;
     for peer in rows {
         for path in [registry, state, &row.launch] {
-            if path.starts_with(&peer.home) {
+            if inside(path, &peer.home) {
                 return Err(at(
                     path,
                     format!(
@@ -351,7 +643,7 @@ fn entry_text(
         }
         if ["local/permissions/domain.md", "local/permissions/owner.md"]
             .iter()
-            .any(|path| peer.launch.join(path).starts_with(state))
+            .any(|path| inside(&peer.launch.join(path), state))
         {
             return Err(at(
                 state,
@@ -359,7 +651,7 @@ fn entry_text(
             ));
         }
     }
-    if registry.starts_with(state) || state.starts_with(registry) {
+    if inside(registry, state) || inside(state, registry) {
         return Err(at(
             state,
             format!(
@@ -369,7 +661,7 @@ fn entry_text(
         ));
     }
     Ok(format!(
-        "LOOP_NAME={}\nLOOP_SID={}\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\nLOOP_UID={}\nLOOP_HOME={}\n",
+        "LOOP_NAME={}\nLOOP_SID={}\nLOOP_CWD={}\nLOOP_STATE_ROOT={}\n{}\nLOOP_HOME={}\n",
         literal(&row.name)?,
         literal(session)?,
         literal(
@@ -382,7 +674,7 @@ fn entry_text(
                 .to_str()
                 .ok_or_else(|| failure("state is not UTF-8"))?
         )?,
-        row.uid,
+        separation(row)?,
         literal(
             row.home
                 .to_str()
@@ -426,18 +718,13 @@ fn provision_with(
     let started = Instant::now();
     let text = entry_text(home, row, rows, registry, state)?;
     let pinned = PinnedHome::open(home)?;
+    let owner = owner_ref(&pinned.owner);
     let registry_walk = pinned.walk(registry, dry)?;
     let parent = registry_walk.directory.as_ref();
     let _hold = parent
-        .map(|fd| {
-            Flock::lock(
-                File::from(nix::unistd::dup(fd).map_err(|error| at(registry, error))?),
-                FlockArg::LockExclusiveNonblock,
-            )
-            .map_err(|(_, error)| at(registry, error))
-        })
+        .map(|directory| lock_registry(directory, registry, owner, dry))
         .transpose()?;
-    let mut entries = Entries::read(parent, registry, pinned.owner)?;
+    let mut entries = Entries::read(parent, registry, owner)?;
     let existing = entries.parsed(registry, false)?;
     if let Some(entry) = existing.iter().find(|entry| entry.name == row.name)
         && entry.state_root != state
@@ -453,8 +740,8 @@ fn provision_with(
     let name = format!("{}.env", row.name);
     let record_name = format!("{}.provision.json", row.name);
     let before = entries.texts.insert(name.clone(), text.as_bytes().to_vec());
-    entries.names.insert(name.as_bytes().to_vec());
-    entries.names.insert(record_name.as_bytes().to_vec());
+    entries.claim(registry, &name)?;
+    entries.claim(registry, &record_name)?;
     entries.check_bounds(registry)?;
     let candidate = entries
         .parsed(registry, true)
@@ -463,7 +750,7 @@ fn provision_with(
         if entry
             .home
             .as_ref()
-            .is_some_and(|path| registry.starts_with(path))
+            .is_some_and(|path| inside(registry, path))
         {
             return Err(at(
                 registry,
@@ -482,7 +769,7 @@ fn provision_with(
     let mut report = json!({"schema":1,"command":"requests provision-registry","loop":row.name,
         "direct_snapshot":row.home.join("policy/snapshot.json"),"direct_journal":row.home.join("direct/command-requests.jsonl"),
         "source":source,"registry":registry,"entry":registry.join(&name),"state_root":state,
-        "owner_uid":pinned.owner,"dry_run":dry,"changed":changed,"entry_changed":entry_changed,
+        "owner_uid":reported_owner(owner),"dry_run":dry,"changed":changed,"entry_changed":entry_changed,
         "created_registry":registry_walk.created,"created_state":state_walk.created,
         "would_create_registry":registry_walk.missing,"would_create_state":state_walk.missing,
         "registry_identity":registry_walk.identity,"state_identity":state_walk.identity,"record":registry.join(&record_name),
@@ -492,7 +779,7 @@ fn provision_with(
     } else {
         let parent = parent.ok_or_else(|| at(registry, "private registry was not created"))?;
         if entry_changed {
-            super::store::replace_leaf(parent, &name, text.as_bytes(), pinned.owner, 65_536)
+            super::store::replace_leaf(parent, &name, text.as_bytes(), owner, 65_536)
                 .map_err(|error| at(&registry.join(&name), error.detail))?;
         }
         report["direct_policy"] = publish(home, row)
@@ -502,7 +789,7 @@ fn provision_with(
             parent,
             &record_name,
             &serde_json::to_vec(&report).map_err(failure)?,
-            pinned.owner,
+            owner,
             131_072,
         )
         .map_err(|error| at(&registry.join(&record_name), error.detail))?;
@@ -510,7 +797,11 @@ fn provision_with(
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[path = "provision_windows_tests.rs"]
+mod windows_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

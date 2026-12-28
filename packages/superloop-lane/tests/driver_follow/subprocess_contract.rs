@@ -3,6 +3,8 @@
 //! These tests pin the complete stdout document, superloop-machine-output control records on
 //! stderr, exit classes, redaction, stream invariance, and state ownership.
 
+#![cfg(unix)]
+
 mod support;
 
 use std::ffi::{OsStr, OsString};

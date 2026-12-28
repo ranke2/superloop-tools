@@ -5,25 +5,7 @@ use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use std::os::unix::ffi::OsStrExt as _;
 use superloop_cli_common::bound_roots::{ProcessObservation, lock_holders, pid_live_from_proc};
 
-pub(in crate::launch) fn needed(record: &Value) -> bool {
-    if !matches!(
-        record["phase"].as_str(),
-        Some("preparing" | "started" | "failed" | "retiring" | "retired")
-    ) {
-        return false;
-    }
-    !record["retirement_absence_proof"].is_null()
-        || (never_started_preparation(record) && record["launcher_pid"].is_null())
-        || (record["phase"] == "started"
-            && [
-                "launcher_pid",
-                "driver_entry_pid",
-                "helper_pid",
-                "observer_pid",
-            ]
-            .iter()
-            .any(|key| record[*key].is_null()))
-}
+pub(in crate::launch) use super::proof_needed as needed;
 
 fn failure(detail: impl Into<String>) -> LaneError {
     LaneError::input("retire-uncertain", detail)

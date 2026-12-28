@@ -2,8 +2,10 @@
 
 use serde_json::{Value, json};
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 fn metadata_program() -> String {
     format!(
         "{}\n{}\n{}",
@@ -40,6 +42,8 @@ pub(crate) fn program_admission(metadata: &Value) -> Value {
         "inspection_error":program["inspection_error"]})
 }
 
+/// Ask the entered loop, whose own identity decides what is usable.
+#[cfg(unix)]
 fn measure(
     entry: &Path,
     owner_home: &Path,
@@ -92,6 +96,22 @@ fn measure(
     Ok(value)
 }
 
+/// Refuse the inspection: no native inspector runs as the entered loop, and what this
+/// process can open says nothing about the loop. The report then states the unknown.
+#[cfg(windows)]
+fn measure(
+    _entry: &Path,
+    _owner_home: &Path,
+    _loop_name: &str,
+    _executable: &Path,
+) -> Result<Value, String> {
+    Err(
+        crate::host_refusal::refused("door-agent", "an inspection that runs in the entered loop")
+            .line(),
+    )
+}
+
+#[cfg(any(unix, test))]
 fn valid_metadata(value: &Value, sign_in: bool) -> bool {
     const KEYS: [&str; 7] = [
         "path",
@@ -124,7 +144,35 @@ fn valid_metadata(value: &Value, sign_in: bool) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The program exists and this process can run it, which must not pass for the
+    /// loop's view.
+    ///
+    /// ´test:unit:windows-door-agent-metadata-states-the-unknown´
+    #[test]
+    fn windows_door_agent_metadata_states_the_unknown() {
+        let program = crate::pinned::fixtures::system_program("cmd.exe");
+        let home = std::env::temp_dir();
+        let report = inspect(&program, &home, "alpha", &program);
+        let cause =
+            "host-unsupported: door-agent requires an inspection that runs in the entered loop";
+        for part in ["sign_in", "executable_status"] {
+            assert_eq!(report[part]["inspection_error"], cause);
+            for key in ["exists", "usable", "path"] {
+                assert_eq!(report[part][key], Value::Null, "{part} {key}");
+            }
+        }
+        assert!(valid_metadata(&report["sign_in"], true));
+        let admission = program_admission(&report);
+        assert_eq!(admission["status"], "unmeasured");
+        assert_eq!(admission["inspection_error"], cause);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

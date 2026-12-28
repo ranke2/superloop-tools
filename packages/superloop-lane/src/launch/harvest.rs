@@ -1,8 +1,47 @@
 //! Compare a preserved lane object with gate evidence before collecting its disposable home.
 
+#[cfg(unix)]
+use super::recorded_loop_uid as loop_party;
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    BTreeMap, BTreeSet, LaneError, Path, PathBuf, Plan, Value, checkout, checkpoint, json,
+    valid_run_name,
+};
+use crate::account::caller;
+use crate::held::HeldDir;
+#[cfg(unix)]
+use crate::home::{pin_loop_round_at, pin_parent};
 use crate::settings::BoxBackend;
+#[cfg(windows)]
+use checkpoint::{
+    Party, loop_party, pin_loop_round_at, pin_parent, recorded_identity as valid_identity,
+};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
+
+#[cfg(windows)]
+#[path = "harvest_windows.rs"]
+mod host;
+#[cfg(windows)]
+pub use host::run;
+#[cfg(windows)]
+use host::{
+    NAMESPACE_OWNER, Owners, checked_remaining, continue_refused, descriptor_identity, directory,
+    open_home, owner_map, plan_entries, private_inputs, recorded_worker, remove_planned, run_locks,
+    walk_mailbox,
+};
+
+/// Whose objects a directory holds: the user number.
+#[cfg(unix)]
+type Party<'a> = u32;
+/// The planned user of each path of a home.
+#[cfg(unix)]
+type Owners<'a> = BTreeMap<PathBuf, u32>;
+/// The owner's number inside the private namespace.
+#[cfg(unix)]
+const NAMESPACE_OWNER: Party<'static> = 0;
 
 const MAX_PRESERVED_ENTRIES: usize = 8192;
 const MAX_REMOVALS: usize = 65_536;
@@ -22,6 +61,7 @@ pub struct HarvestRequest {
 /// # Errors
 ///
 /// Refuses an owner home that cannot be passed as a path word.
+#[cfg(unix)]
 pub fn private_harvest_argv(
     request: &HarvestRequest,
     owner_home: &Path,
@@ -47,6 +87,7 @@ pub fn private_harvest_argv(
     Ok(argv)
 }
 
+#[cfg(unix)]
 pub(crate) fn parse_private_argv(
     args: &[String],
 ) -> Result<(HarvestRequest, &Path, bool), LaneError> {
@@ -286,12 +327,14 @@ pub(super) fn harvest_fields(record: &Value) -> Result<(Option<Value>, Option<Va
     ))
 }
 
+#[cfg(unix)]
 fn valid_identity(value: &Value) -> bool {
     exact_fields(value, &["device", "inode"])
         && value["device"].as_u64().is_some()
         && value["inode"].as_u64().is_some()
 }
 
+#[cfg(unix)]
 fn descriptor_identity(fd: &OwnedFd) -> Result<Value, LaneError> {
     let stat = fstat(fd).map_err(|error| LaneError::input("harvest-path", error.to_string()))?;
     Ok(json!({"device":stat.st_dev,"inode":stat.st_ino}))
@@ -358,6 +401,7 @@ fn instant() -> Result<u128, LaneError> {
 /// # Errors
 ///
 /// Refuses an unsafe root, private failure, or malformed report.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &HarvestRequest) -> Result<Value, LaneError> {
     let (plan, settings) =
         crate::load_plan_for_record(owner_home, &request.loop_name, &request.run, (0, 0))?;
@@ -371,6 +415,7 @@ pub fn run(owner_home: &Path, request: &HarvestRequest) -> Result<Value, LaneErr
     run_with_custody(owner_home, request, &plan, root, &home_fd, &runs_fd)
 }
 
+#[cfg(unix)]
 fn run_with_custody(
     owner_home: &Path,
     request: &HarvestRequest,
@@ -453,6 +498,7 @@ fn run_with_custody(
         .map_err(|error| LaneError::operation("harvest-private", error.to_string()))
 }
 
+#[cfg(unix)]
 fn entry(parent: &OwnedFd, name: &str, path: &Path) -> Result<OwnedFd, LaneError> {
     openat2(
         parent,
@@ -464,6 +510,7 @@ fn entry(parent: &OwnedFd, name: &str, path: &Path) -> Result<OwnedFd, LaneError
     .map_err(|error| LaneError::input("harvest-path", format!("{}: {error}", path.display())))
 }
 
+#[cfg(unix)]
 fn stat_entry(
     fd: &OwnedFd,
     path: &Path,
@@ -514,6 +561,7 @@ fn valid_writable_collected_first(collection: &Value) -> bool {
         })
 }
 
+#[cfg(unix)]
 fn directory(parent: &OwnedFd, name: &str, path: &Path, owner: u32) -> Result<OwnedFd, LaneError> {
     let observed = entry(parent, name, path)?;
     let prior = stat_entry(&observed, path, owner)?;
@@ -541,6 +589,7 @@ fn directory(parent: &OwnedFd, name: &str, path: &Path, owner: u32) -> Result<Ow
     Ok(opened)
 }
 
+#[cfg(unix)]
 fn owner_map(
     record: &Value,
     home: &Path,
@@ -597,6 +646,7 @@ fn owner_map(
     Ok(owners)
 }
 
+#[cfg(unix)]
 fn planned_uid(relative: &Path, owners: &BTreeMap<PathBuf, u32>) -> Result<u32, LaneError> {
     if let Some(uid) = owners.get(relative) {
         return Ok(*uid);
@@ -621,6 +671,7 @@ fn planned_uid(relative: &Path, owners: &BTreeMap<PathBuf, u32>) -> Result<u32, 
     ))
 }
 
+#[cfg(unix)]
 fn fixed_child(relative: &Path) -> bool {
     let word = relative.to_string_lossy();
     if relative.components().count() == 1 {
@@ -644,6 +695,7 @@ fn fixed_child(relative: &Path) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn walk_mailbox(
     fd: &OwnedFd,
     relative: &Path,
@@ -720,14 +772,8 @@ fn walk_mailbox(
     Ok(())
 }
 
-fn measure_home(
-    home_fd: &OwnedFd,
-    home_path: &Path,
-    worker: u32,
-    checkpoint: &Value,
-) -> Result<(), LaneError> {
-    let local_path = home_path.join(".local");
-    let local = directory(home_fd, ".local", &local_path, 0)?;
+/// The size and digest of each preserved file by its recorded path.
+fn recorded_files(checkpoint: &Value) -> Result<BTreeMap<String, (u64, String)>, LaneError> {
     let files = checkpoint["files"]
         .as_array()
         .ok_or_else(|| LaneError::input("harvest-checkpoint", "file list is malformed"))?;
@@ -752,7 +798,23 @@ fn measure_home(
             ));
         }
     }
-    for (name, uid) in [("inbox", 0), ("outbox", worker), ("sources", worker)] {
+    Ok(expected)
+}
+
+fn measure_home(
+    home_fd: &HeldDir,
+    home_path: &Path,
+    worker: Party<'_>,
+    checkpoint: &Value,
+) -> Result<(), LaneError> {
+    let local_path = home_path.join(".local");
+    let local = directory(home_fd, ".local", &local_path, NAMESPACE_OWNER)?;
+    let mut expected = recorded_files(checkpoint)?;
+    for (name, uid) in [
+        ("inbox", NAMESPACE_OWNER),
+        ("outbox", worker),
+        ("sources", worker),
+    ] {
         let path = Path::new(name);
         let source = directory(&local, name, &local_path.join(name), uid)?;
         if name == "sources" {
@@ -845,6 +907,7 @@ impl Inventory {
     }
 }
 
+#[cfg(unix)]
 fn plan_entries(
     fd: &OwnedFd,
     relative: &Path,
@@ -893,9 +956,9 @@ fn plan_entries(
 }
 
 fn planned_removals(
-    home_fd: &OwnedFd,
-    owners: &BTreeMap<PathBuf, u32>,
-    worker: u32,
+    home_fd: &HeldDir,
+    owners: &Owners<'_>,
+    worker: Party<'_>,
 ) -> Result<(Vec<String>, Option<String>), LaneError> {
     let mut inventory = Inventory::default();
     plan_entries(home_fd, Path::new(""), owners, worker, &mut inventory, 0)?;
@@ -919,6 +982,7 @@ fn planned_removals(
     Ok((inventory.removals, inventory.writable_collected_first))
 }
 
+#[cfg(unix)]
 fn parent_for(
     home_fd: &OwnedFd,
     relative: &Path,
@@ -943,6 +1007,7 @@ fn parent_for(
     Ok(current)
 }
 
+#[cfg(unix)]
 fn present_relative(
     home_fd: &OwnedFd,
     relative: &str,
@@ -981,6 +1046,7 @@ fn present_relative(
     None
 }
 
+#[cfg(unix)]
 fn remaining_after_interruption(
     parent: &OwnedFd,
     home: &Path,
@@ -992,6 +1058,7 @@ fn remaining_after_interruption(
     remaining_from_parent(parent, name, home, owner, owners, planned)
 }
 
+#[cfg(unix)]
 fn checked_remaining(
     parent: Option<&OwnedFd>,
     home: &Path,
@@ -1030,6 +1097,7 @@ fn checked_remaining(
     )
 }
 
+#[cfg(unix)]
 fn remaining_from_parent(
     parent: &OwnedFd,
     name: &str,
@@ -1062,6 +1130,7 @@ fn remaining_from_parent(
     Some(remaining)
 }
 
+#[cfg(unix)]
 fn remove_entry(
     home_fd: &OwnedFd,
     home_parent: &OwnedFd,
@@ -1137,7 +1206,7 @@ fn checked_size(record: &Value) -> Result<(), LaneError> {
 }
 
 fn publish_collection(
-    root_fd: &OwnedFd,
+    root_fd: &HeldDir,
     run: &str,
     record: &Value,
     token: &str,
@@ -1150,12 +1219,12 @@ fn publish_collection(
 fn finish_pending(
     record: &mut Value,
     collection: &Value,
-    root_fd: &OwnedFd,
+    root_fd: &HeldDir,
     run: &str,
     home: &Path,
-    home_parent: Option<&OwnedFd>,
-    owner: u32,
-    owners: &BTreeMap<PathBuf, u32>,
+    home_parent: Option<&HeldDir>,
+    owner: Party<'_>,
+    owners: &Owners<'_>,
 ) -> Result<Value, LaneError> {
     let (remaining, refusal) = checked_remaining(home_parent, home, owner, owners, collection);
     let complete = remaining.as_ref().is_some_and(Vec::is_empty);
@@ -1289,6 +1358,7 @@ fn settled_reservation(
 /// # Errors
 ///
 /// Refuses an unsafe or malformed reservation or a failed disposition publication.
+#[cfg(unix)]
 pub fn private_recover(owner_home: &Path, request: &HarvestRequest) -> Result<Value, LaneError> {
     if request.dry_run {
         return Err(LaneError::input(
@@ -1353,11 +1423,12 @@ pub fn private_recover(owner_home: &Path, request: &HarvestRequest) -> Result<Va
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static PRIVATE_RUN_FIXTURE: std::cell::RefCell<Option<(Plan, Settings)>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(unix)]
 fn private_inputs(
     owner_home: &Path,
     request: &HarvestRequest,
@@ -1377,13 +1448,13 @@ fn private_inputs(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_checkpoint_bares(
-    run_fd: &OwnedFd,
+    run_fd: &HeldDir,
     driver_dir: &Path,
     index: u64,
     files: &[Value],
     bares: &[Value],
     run: &str,
-    loop_uid: u32,
+    loop_uid: Party<'_>,
 ) -> Result<(), LaneError> {
     for bare in bares {
         let repo = bare["name"]
@@ -1417,6 +1488,148 @@ fn verify_checkpoint_bares(
     Ok(())
 }
 
+/// The party of the calling process.
+#[cfg(unix)]
+fn owner_party() -> Party<'static> {
+    caller()
+}
+
+/// The party of the calling process.
+#[cfg(windows)]
+const fn owner_party() -> Party<'static> {
+    NAMESPACE_OWNER
+}
+
+/// Take both locks of a run beneath the held runs root.
+#[cfg(unix)]
+fn run_locks(
+    root_fd: &OwnedFd,
+    _root: &Path,
+    run: &str,
+    owner: u32,
+    dry_run: bool,
+) -> Result<(Flock<File>, Flock<File>), LaneError> {
+    checkpoint::checkpoint_locks_at(root_fd, run, owner, dry_run)
+}
+
+/// The user of the run's worker, whom the plan names from here on.
+#[cfg(unix)]
+fn recorded_worker(
+    record: &Value,
+    _request: &HarvestRequest,
+    plan: &mut Plan,
+) -> Result<u32, LaneError> {
+    let worker = record["worker_uid"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| LaneError::input("harvest-record", "worker UID is absent"))?;
+    plan.select_worker_uid(worker)?;
+    Ok(worker)
+}
+
+/// Open the disposable home and require its exact mode.
+#[cfg(unix)]
+fn open_home(parent: &OwnedFd, name: &str, path: &Path, owner: u32) -> Result<OwnedFd, LaneError> {
+    let home_fd = directory(parent, name, path, owner)?;
+    let home_stat =
+        fstat(&home_fd).map_err(|error| LaneError::input("harvest-path", error.to_string()))?;
+    if home_stat.st_mode & 0o7777 != 0o750 {
+        return Err(LaneError::input(
+            "harvest-path",
+            "home mode differs from 0750",
+        ));
+    }
+    Ok(home_fd)
+}
+
+/// What a removal holds and compares with.
+struct Custody<'a> {
+    root_fd: &'a HeldDir,
+    run: &'a str,
+    home: &'a Path,
+    home_name: &'a str,
+    home_parent: &'a HeldDir,
+    owner: Party<'a>,
+    worker: Party<'a>,
+    owners: &'a Owners<'a>,
+    #[cfg(windows)]
+    checkpoint: &'a Value,
+}
+
+/// Refuse to touch what an earlier collection left.
+#[cfg(unix)]
+fn continue_refused(
+    _custody: &Custody<'_>,
+    _record: &Value,
+    collection: &Value,
+    _request: &HarvestRequest,
+) -> Result<Value, LaneError> {
+    Err(LaneError::input(
+        "harvest-collection",
+        format!("prior collection disposition is {}", collection["state"]),
+    ))
+}
+
+/// Remove the planned entries in their order, or name the entry that stopped the removal.
+#[cfg(unix)]
+fn remove_planned(
+    custody: &Custody<'_>,
+    home_fd: OwnedFd,
+    removals: &[String],
+) -> Result<(), (String, LaneError)> {
+    for relative in removals {
+        remove_entry(
+            &home_fd,
+            custody.home_parent,
+            custody.home_name,
+            relative,
+            custody.owner,
+            custody.worker,
+            custody.owners,
+        )
+        .map_err(|error| (relative.clone(), error))?;
+    }
+    drop(home_fd);
+    Ok(())
+}
+
+/// Publish the pending receipt, remove the planned entries and publish the disposition.
+fn collect(
+    custody: &Custody<'_>,
+    home_fd: HeldDir,
+    mut pending: Value,
+    removals: &[String],
+    token: &str,
+) -> Result<Value, LaneError> {
+    publish_collection(custody.root_fd, custody.run, &pending, token)?;
+    if let Err((relative, error)) = remove_planned(custody, home_fd, removals) {
+        pending["collection"]["state"] = json!("refused");
+        let (remaining, path_refusal) = checked_remaining(
+            Some(custody.home_parent),
+            custody.home,
+            custody.owner,
+            custody.owners,
+            &pending["collection"],
+        );
+        pending["collection"]["remaining"] = remaining.map_or(Value::Null, |paths| json!(paths));
+        pending["collection"]["refusal"] = json!(if path_refusal == "harvest-private" {
+            error.kind
+        } else {
+            path_refusal
+        });
+        pending["collection"]["component"] = json!(relative);
+        publish_collection(custody.root_fd, custody.run, &pending, token)?;
+        return Err(LaneError::operation(
+            "harvest-collection",
+            format!("{relative}: {}", error.line()),
+        ));
+    }
+    pending["collection"]["state"] = json!("collected");
+    pending["collection"]["remaining"] = json!([]);
+    publish_collection(custody.root_fd, custody.run, &pending, token)?;
+    Ok(pending["collection"].take())
+}
+
 /// Compare objects and measure outputs, then publish agreement with the removal plan before deletion.
 ///
 /// # Errors
@@ -1429,11 +1642,10 @@ pub fn private_run(owner_home: &Path, request: &HarvestRequest) -> Result<Value,
         .runs_root
         .as_deref()
         .ok_or_else(|| LaneError::input("harvest-grant", "runs_root is absent"))?;
-    let owner = Uid::effective().as_raw();
-    let root_fd = home::pin_parent(root, owner)?;
-    let (_lease, _mailbox) =
-        checkpoint::checkpoint_locks_at(&root_fd, &request.run, owner, request.dry_run)?;
-    let mut record = checkout::read_record(&root_fd, &request.run, owner)
+    let owner = owner_party();
+    let root_fd = pin_parent(root, owner)?;
+    let (_lease, _mailbox) = run_locks(&root_fd, root, &request.run, owner, request.dry_run)?;
+    let mut record = checkout::read_record(&root_fd, &request.run, caller())
         .map_err(|error| LaneError::input("harvest-record", error.line()))?;
     settled_reservation(&record, &plan, &request.loop_name, &request.run)?;
     BoxBackend::from_plan(&record["plan"])?.require_runtime()?;
@@ -1446,11 +1658,7 @@ pub fn private_run(owner_home: &Path, request: &HarvestRequest) -> Result<Value,
         .as_u64()
         .ok_or_else(|| LaneError::input("harvest-checkpoint", "checkpoint index is malformed"))?;
     let preserved_object = checkpoint_object(checkpoint, &request.gate_object)?;
-    let worker = record["worker_uid"]
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| LaneError::input("harvest-record", "worker UID is absent"))?;
-    plan.select_worker_uid(worker)?;
+    let worker = recorded_worker(&record, request, &mut plan)?;
     let owners = owner_map(&record, &plan.home, owner, worker)?;
     let home_parent_path = plan
         .home
@@ -1462,9 +1670,26 @@ pub fn private_run(owner_home: &Path, request: &HarvestRequest) -> Result<Value,
             "disposable home is outside the temporary home root",
         ));
     }
-    let home_parent = home::pin_parent(home_parent_path, owner)?;
-    let loop_uid = super::recorded_loop_uid(&record)?;
-    let run_fd = home::pin_loop_round_at(&root_fd, root, &plan.driver_dir, loop_uid)?;
+    let home_parent = pin_parent(home_parent_path, owner)?;
+    let home_name = plan
+        .home
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| LaneError::input("harvest-path", "home name is invalid"))?;
+    let custody = Custody {
+        root_fd: &root_fd,
+        run: &request.run,
+        home: &plan.home,
+        home_name,
+        home_parent: &home_parent,
+        owner,
+        worker,
+        owners: &owners,
+        #[cfg(windows)]
+        checkpoint,
+    };
+    let loop_uid = loop_party(&record)?;
+    let run_fd = pin_loop_round_at(&root_fd, root, &plan.driver_dir, loop_uid)?;
     let files = checkpoint["files"]
         .as_array()
         .ok_or_else(|| LaneError::input("harvest-checkpoint", "file list is malformed"))?;
@@ -1528,29 +1753,13 @@ pub fn private_run(owner_home: &Path, request: &HarvestRequest) -> Result<Value,
                 ),
             ));
         }
-        return Err(LaneError::input(
-            "harvest-collection",
-            format!("prior collection disposition is {}", collection["state"]),
-        ));
+        return continue_refused(&custody, &record, collection, request);
     }
-    let home_name = plan
-        .home
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| LaneError::input("harvest-path", "home name is invalid"))?;
-    let home_fd = directory(&home_parent, home_name, &plan.home, owner)?;
-    let home_stat =
-        fstat(&home_fd).map_err(|error| LaneError::input("harvest-path", error.to_string()))?;
-    if home_stat.st_mode & 0o7777 != 0o750 {
-        return Err(LaneError::input(
-            "harvest-path",
-            "home mode differs from 0750",
-        ));
-    }
+    let home_fd = open_home(&home_parent, home_name, &plan.home, owner)?;
     let (removals, writable_collected_first) = planned_removals(&home_fd, &owners, worker)?;
     measure_home(&home_fd, &plan.home, worker, checkpoint)?;
     let removal_instant = instant()?;
-    let token = checkpoint::random_token()?;
+    let token = checkout::random_token()?;
     let parent_identity = descriptor_identity(&home_parent)?;
     let home_identity = descriptor_identity(&home_fd)?;
     // Include the agreement in the size preview and the first durable removal plan.
@@ -1586,50 +1795,116 @@ pub fn private_run(owner_home: &Path, request: &HarvestRequest) -> Result<Value,
             json!({"schema":1,"command":"harvest","loop":request.loop_name,"run":request.run,"dry_run":true,"checkpoint_index":index,"preserved_object":preserved_object,"gate_object":request.gate_object,"would_remove":removals,"writable_collected_first":writable_collected_first,"agreement":agreement,"changed":false}),
         );
     }
-    publish_collection(&root_fd, &request.run, &pending, &token)?;
-    for relative in &removals {
-        if let Err(error) = remove_entry(
-            &home_fd,
-            &home_parent,
-            home_name,
-            relative,
-            owner,
-            worker,
-            &owners,
-        ) {
-            pending["collection"]["state"] = json!("refused");
-            let (remaining, path_refusal) = checked_remaining(
-                Some(&home_parent),
-                &plan.home,
-                owner,
-                &owners,
-                &pending["collection"],
-            );
-            pending["collection"]["remaining"] =
-                remaining.map_or(Value::Null, |paths| json!(paths));
-            pending["collection"]["refusal"] = json!(if path_refusal == "harvest-private" {
-                error.kind
-            } else {
-                path_refusal
-            });
-            pending["collection"]["component"] = json!(relative);
-            publish_collection(&root_fd, &request.run, &pending, &token)?;
-            return Err(LaneError::operation(
-                "harvest-collection",
-                format!("{relative}: {}", error.line()),
-            ));
-        }
-    }
-    pending["collection"]["state"] = json!("collected");
-    pending["collection"]["remaining"] = json!([]);
-    publish_collection(&root_fd, &request.run, &pending, &token)?;
+    let collection = collect(&custody, home_fd, pending, &removals, &token)?;
     Ok(
-        json!({"schema":1,"command":"harvest","loop":request.loop_name,"run":request.run,"dry_run":false,"checkpoint_index":index,"preserved_object":preserved_object,"gate_object":request.gate_object,"collection":pending["collection"],"changed":true}),
+        json!({"schema":1,"command":"harvest","loop":request.loop_name,"run":request.run,"dry_run":false,"checkpoint_index":index,"preserved_object":preserved_object,"gate_object":request.gate_object,"collection":collection,"changed":true}),
     )
 }
 
 #[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn identity(number: u64) -> Value {
+        json!({"device":1,"inode":number})
+    }
+
+    #[cfg(windows)]
+    fn identity(number: u64) -> Value {
+        json!({"file":format!("{:016x}-{number:032x}", 1)})
+    }
+
+    pub(super) fn object() -> String {
+        "a".repeat(40)
+    }
+
+    pub(super) fn agreement() -> Value {
+        json!({"checkpoint_index":1,"preserved_object":object(),"gate_object":object(),"instant_unix_ns":1})
+    }
+
+    pub(super) fn collection() -> Value {
+        json!({"checkpoint_index":1,"state":"removing","instant_unix_ns":2,"planned":["brief.txt",".local/inbox",".local","."],"writable_collected_first":null,"remaining":null,"refusal":null,"component":null,"token":"a".repeat(32),"parent_identity":identity(2),"home_identity":identity(3)})
+    }
+
+    /// ´test:unit:harvest-record-requires-present-keys-and-consistent-disposition´
+    #[test]
+    fn harvest_record_requires_present_keys_and_consistent_disposition() {
+        let base = json!({"harvest_agreement":agreement(),"collection":collection()});
+        assert!(harvest_fields(&base).is_ok());
+        let mut missing = base.clone();
+        missing["collection"]
+            .as_object_mut()
+            .expect("object")
+            .remove("remaining");
+        assert_eq!(
+            harvest_fields(&missing).expect_err("missing key").kind,
+            "harvest-record"
+        );
+        let mut contradictory = base.clone();
+        contradictory["collection"]["state"] = json!("collected");
+        assert_eq!(
+            harvest_fields(&contradictory)
+                .expect_err("contradiction")
+                .kind,
+            "harvest-record"
+        );
+        let mut repeated = base.clone();
+        repeated["collection"]["planned"] = json!([".local", ".local", "."]);
+        assert_eq!(
+            harvest_fields(&repeated)
+                .expect_err("repeated removal")
+                .kind,
+            "harvest-record"
+        );
+        let mut wrong_order = base;
+        wrong_order["collection"]["state"] = json!("refused");
+        wrong_order["collection"]["remaining"] = json!([".", ".local"]);
+        wrong_order["collection"]["refusal"] = json!("harvest-collection");
+        wrong_order["collection"]["component"] = json!(".");
+        assert_eq!(
+            harvest_fields(&wrong_order)
+                .expect_err("remaining order")
+                .kind,
+            "harvest-record"
+        );
+    }
+
+    /// ´test:unit:harvest-selects-gate-object-from-preserved-bares´
+    #[test]
+    fn harvest_selects_gate_object_from_preserved_bares() {
+        let one = json!({"bares":[{"name":"tools","object":object()}]});
+        assert_eq!(
+            checkpoint_object(&one, &object()).expect("one object"),
+            object()
+        );
+        let mixed = json!({"bares":[{"name":"tools","object":object()},{"name":"other","object":"b".repeat(40)}]});
+        assert_eq!(
+            checkpoint_object(&mixed, &"b".repeat(40)).expect("selected second source"),
+            "b".repeat(40)
+        );
+        assert_eq!(
+            checkpoint_object(&mixed, &"c".repeat(40))
+                .expect_err("gate object absent")
+                .kind,
+            "harvest-mismatch"
+        );
+        assert_eq!(
+            checkpoint_object(&json!({"bares":[]}), &object())
+                .expect_err("no bare")
+                .kind,
+            "harvest-checkpoint"
+        );
+        let mismatch = compare_object(&object(), &"b".repeat(40)).expect_err("mismatch");
+        assert_eq!(mismatch.kind, "harvest-mismatch");
+        assert!(mismatch.detail.contains(&object()));
+        assert!(mismatch.detail.contains(&"b".repeat(40)));
+    }
+}
+
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
+    use super::shared_tests::{agreement, collection};
     use super::*;
 
     /// # Panics
@@ -2510,92 +2785,6 @@ pub(crate) mod tests {
         .expect("rotation case");
         assert_eq!(rotation_case["verdict"], "unmeasured");
         assert_eq!(rotation_case["claims"]["default_keep"]["verdict"], "pass");
-    }
-
-    fn object() -> String {
-        "a".repeat(40)
-    }
-
-    fn agreement() -> Value {
-        json!({"checkpoint_index":1,"preserved_object":object(),"gate_object":object(),"instant_unix_ns":1})
-    }
-
-    fn collection() -> Value {
-        json!({"checkpoint_index":1,"state":"removing","instant_unix_ns":2,"planned":["brief.txt",".local/inbox",".local","."],"writable_collected_first":null,"remaining":null,"refusal":null,"component":null,"token":"a".repeat(32),"parent_identity":{"device":1,"inode":2},"home_identity":{"device":1,"inode":3}})
-    }
-
-    /// ´test:unit:harvest-record-requires-present-keys-and-consistent-disposition´
-    #[test]
-    fn harvest_record_requires_present_keys_and_consistent_disposition() {
-        let base = json!({"harvest_agreement":agreement(),"collection":collection()});
-        assert!(harvest_fields(&base).is_ok());
-        let mut missing = base.clone();
-        missing["collection"]
-            .as_object_mut()
-            .expect("object")
-            .remove("remaining");
-        assert_eq!(
-            harvest_fields(&missing).expect_err("missing key").kind,
-            "harvest-record"
-        );
-        let mut contradictory = base.clone();
-        contradictory["collection"]["state"] = json!("collected");
-        assert_eq!(
-            harvest_fields(&contradictory)
-                .expect_err("contradiction")
-                .kind,
-            "harvest-record"
-        );
-        let mut repeated = base.clone();
-        repeated["collection"]["planned"] = json!([".local", ".local", "."]);
-        assert_eq!(
-            harvest_fields(&repeated)
-                .expect_err("repeated removal")
-                .kind,
-            "harvest-record"
-        );
-        let mut wrong_order = base;
-        wrong_order["collection"]["state"] = json!("refused");
-        wrong_order["collection"]["remaining"] = json!([".", ".local"]);
-        wrong_order["collection"]["refusal"] = json!("harvest-collection");
-        wrong_order["collection"]["component"] = json!(".");
-        assert_eq!(
-            harvest_fields(&wrong_order)
-                .expect_err("remaining order")
-                .kind,
-            "harvest-record"
-        );
-    }
-
-    /// ´test:unit:harvest-selects-gate-object-from-preserved-bares´
-    #[test]
-    fn harvest_selects_gate_object_from_preserved_bares() {
-        let one = json!({"bares":[{"name":"tools","object":object()}]});
-        assert_eq!(
-            checkpoint_object(&one, &object()).expect("one object"),
-            object()
-        );
-        let mixed = json!({"bares":[{"name":"tools","object":object()},{"name":"other","object":"b".repeat(40)}]});
-        assert_eq!(
-            checkpoint_object(&mixed, &"b".repeat(40)).expect("selected second source"),
-            "b".repeat(40)
-        );
-        assert_eq!(
-            checkpoint_object(&mixed, &"c".repeat(40))
-                .expect_err("gate object absent")
-                .kind,
-            "harvest-mismatch"
-        );
-        assert_eq!(
-            checkpoint_object(&json!({"bares":[]}), &object())
-                .expect_err("no bare")
-                .kind,
-            "harvest-checkpoint"
-        );
-        let mismatch = compare_object(&object(), &"b".repeat(40)).expect_err("mismatch");
-        assert_eq!(mismatch.kind, "harvest-mismatch");
-        assert!(mismatch.detail.contains(&object()));
-        assert!(mismatch.detail.contains(&"b".repeat(40)));
     }
 
     /// ´test:unit:harvest-interrupted-removal-observes-remaining-components´

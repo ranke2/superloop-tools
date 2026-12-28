@@ -6,6 +6,17 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+use crate::account::caller;
+#[cfg(windows)]
+use crate::error::LaneError;
+#[cfg(windows)]
+use crate::pinned::{hold_executable, path_word, read_private};
+
+/// The one mode that does not rest on the sandbox of Codex itself.
+#[cfg(windows)]
+const UNCONFINED: &str = "danger-full-access";
+
 pub use lane_lifecycle::Backend;
 pub use lane_lifecycle::{
     BudgetMonitor, ClockSample, Config, ContextUse, DEFAULT_POOL_THRESHOLD, LaneResult,
@@ -23,26 +34,203 @@ use lane_lifecycle::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CodexBackend;
 
-fn record_bound_roots(config: &Config, run_dir: &Path) -> Result<(), String> {
-    let mut roots = std::collections::BTreeSet::new();
-    let path = run_dir.join("bound-roots.json");
-    if path.exists() {
-        let prior: serde_json::Value = serde_json::from_slice(
-            &fs::read(&path).map_err(|error| format!("bound-roots-read: {error}"))?,
-        )
-        .map_err(|error| format!("bound-roots-read: {error}"))?;
-        let object = prior.as_object().ok_or("bound-roots-shape")?;
-        if object.len() != 2 || prior["schema"].as_u64() != Some(1) {
-            return Err("bound-roots-shape".into());
-        }
-        for root in prior["roots"].as_array().ok_or("bound-roots-shape")? {
-            let root = root.as_str().ok_or("bound-roots-shape")?;
-            if !Path::new(root).is_absolute() {
-                return Err("bound-roots-shape".into());
-            }
-            roots.insert(root.to_owned());
-        }
+/// Why this host cannot run the parsed step, before anything is read or allocated.
+///
+/// A boxed step starts no Codex here, so its sandbox mode decides nothing. Absent settings
+/// are left to the lifecycle and an unreadable Codex configuration to the record of its
+/// roots, which name them.
+#[cfg(windows)]
+fn host_refusal(config: &Config) -> Option<String> {
+    if CodexBackend.boxed_runtime() {
+        return boxed_client().err().map(|error| error.line());
     }
+    if config.sandbox() != UNCONFINED {
+        return Some(format!(
+            "unmeasured-combination: the effect of the Codex sandbox mode {} on Windows is not measured; only {UNCONFINED} runs",
+            config.sandbox().display()
+        ));
+    }
+    let configured = configured_roots().unwrap_or_default();
+    let workdir = std::path::absolute(config.workdir()).ok();
+    if let Some(refusal) = workdir
+        .into_iter()
+        .chain(configured.into_iter().map(PathBuf::from))
+        .find_map(|root| root_text(&root).err())
+    {
+        return Some(refusal);
+    }
+    let command = lane_lifecycle::execution_settings::command("codex").ok()?;
+    program_refusal(Path::new(command.get_program()))
+}
+
+/// Only a native program receives its arguments as they were given; a batch file
+/// reads them again as commands.
+#[cfg(windows)]
+fn program_refusal(program: &Path) -> Option<String> {
+    let native = program
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    (!native).then(|| {
+        format!(
+            "host-unsupported: codex-lane requires a native Codex program, and {} is no .exe file; name codex.exe in backend_argv.codex, not the npm wrapper codex.cmd",
+            program.display()
+        )
+    })
+}
+
+/// Asks the lifecycle for its own host refusal and never for a step: its settings
+/// check fails, unless the model check already has, and the lifecycle asks both before
+/// it changes or allocates a run.
+// shortcut: `execute` is the only public way to that refusal for a fresh step;
+// replace this type once lane-lifecycle offers the check itself.
+#[cfg(windows)]
+struct HostProbe;
+
+#[cfg(windows)]
+impl Backend for HostProbe {
+    fn name(&self) -> &'static str {
+        CodexBackend.name()
+    }
+
+    fn model_source(&self) -> lane_lifecycle::ModelSource {
+        CodexBackend.model_source()
+    }
+
+    fn isolate_process_group(&self) -> bool {
+        CodexBackend.isolate_process_group()
+    }
+
+    fn execution_evidence(&self) -> Result<Option<serde_json::Value>, String> {
+        Err("a host probe runs no step".into())
+    }
+
+    fn command(&self, _config: &Config, _run_dir: &Path) -> Result<Command, String> {
+        Err("a host probe runs no step".into())
+    }
+
+    fn program(&self) -> Option<OsString> {
+        None
+    }
+
+    fn thread_id(&self, _events: &[u8]) -> Option<String> {
+        None
+    }
+
+    fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+        None
+    }
+
+    fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+        None
+    }
+
+    fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+        None
+    }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn lock_file(&self) -> &'static str {
+        CodexBackend.lock_file()
+    }
+
+    fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), Option<String>> {
+        Err(None)
+    }
+}
+
+/// The property the shared lifecycle lacks on this host for the probed step.
+#[cfg(windows)]
+fn lifecycle_refusal(probe: &LaneResult) -> Option<String> {
+    let diagnostic = std::str::from_utf8(probe.stderr_diagnostic()?).ok()?;
+    let refusal = diagnostic
+        .strip_prefix(HostProbe.name())?
+        .strip_prefix(": ")?;
+    refusal
+        .starts_with("host-unsupported: ")
+        .then(|| refusal.trim_end().to_owned())
+}
+
+/// Why a root of the resumed run's record has no place on this host. The probe's report
+/// names the run directory in one word, and the words of a refusal or a model follow it.
+///
+/// An unreadable or malformed record is left to the step, which names it.
+#[cfg(windows)]
+fn recorded_root_refusal(config: &Config, probe: &LaneResult) -> Option<String> {
+    let run_dir = std::str::from_utf8(probe.report())
+        .ok()?
+        .split_ascii_whitespace()
+        .find_map(|word| word.strip_prefix("dir="))
+        .filter(|directory| config.is_resume() && *directory != "unknown")?;
+    recorded_roots(&Path::new(run_dir).join("bound-roots.json"))
+        .ok()?
+        .iter()
+        .find_map(|root| root_text(Path::new(root)).err())
+}
+
+/// The host refusal of a well-formed invocation with its parsed step. A malformed
+/// one has none here and keeps its usage answer. A step is judged before its
+/// prompt is read, and a resume before its recovery could change the run directory.
+#[cfg(windows)]
+fn invocation_refusal(arguments: &[OsString]) -> Option<(Config, String)> {
+    let config = lane_lifecycle::parse_args(arguments).ok()?;
+    let refusal = host_refusal(&config).or_else(|| {
+        let probe = lane_lifecycle::execute(&HostProbe, &config, b"");
+        recorded_root_refusal(&config, &probe).or_else(|| lifecycle_refusal(&probe))
+    })?;
+    Some((config, refusal))
+}
+
+/// Text of a root in the record; bytes that are not UTF-8 are replaced.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the Windows sibling refuses instead of replacing
+fn root_text(root: &Path) -> Result<String, String> {
+    Ok(root.to_string_lossy().into_owned())
+}
+
+/// Text of a root in the record, as the host resolves it: `bound-roots` compares text,
+/// so it could not place a root behind a link. A path that is not Unicode is refused,
+/// because a replaced name would record another directory.
+#[cfg(windows)]
+fn root_text(root: &Path) -> Result<String, String> {
+    if root.to_str().is_none() {
+        return Err(format!(
+            "name-not-representable: {} is not Unicode",
+            root.display()
+        ));
+    }
+    crate::launch::bound_roots::resolved_spelling(root).ok_or_else(|| {
+        format!(
+            "host-unsupported: codex-lane requires roots that resolve to a path on a drive, and {} does not",
+            root.display()
+        )
+    })
+}
+
+/// Replace the record by a rename from its staged sibling.
+#[cfg(unix)]
+fn publish_bound_roots(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let staged = path.with_file_name(".bound-roots.json.tmp");
+    fs::write(&staged, bytes)?;
+    fs::rename(staged, path)
+}
+
+/// Replace the record through the lifecycle's publication below the held run
+/// directory; a reader that excludes deletion ends it as busy.
+#[cfg(windows)]
+fn publish_bound_roots(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    lane_lifecycle::atomic_write(path, bytes)
+}
+
+/// The writable roots of the Codex configuration, in its spelling.
+fn configured_roots() -> Result<Vec<String>, String> {
+    let mut roots = Vec::new();
     let home = CodexBackend.config_dir();
     if let Some(home) = home {
         let source = match fs::read_to_string(home.join("config.toml")) {
@@ -61,22 +249,53 @@ fn record_bound_roots(config: &Config, run_dir: &Path) -> Result<(), String> {
                 if !Path::new(root).is_absolute() {
                     return Err("bound-roots-config-relative".into());
                 }
-                roots.insert(root.to_owned());
+                roots.push(root.to_owned());
             }
         }
     }
-    roots.insert(
-        std::path::absolute(config.workdir())
-            .map_err(|error| format!("bound-roots-workdir: {error}"))?
-            .to_string_lossy()
-            .into_owned(),
-    );
+    Ok(roots)
+}
+
+/// The roots of an earlier record, in its spelling; a run without a record has none.
+fn recorded_roots(path: &Path) -> Result<Vec<String>, String> {
+    let mut roots = Vec::new();
+    if path.exists() {
+        let prior: serde_json::Value = serde_json::from_slice(
+            &fs::read(path).map_err(|error| format!("bound-roots-read: {error}"))?,
+        )
+        .map_err(|error| format!("bound-roots-read: {error}"))?;
+        let object = prior.as_object().ok_or("bound-roots-shape")?;
+        if object.len() != 2 || prior["schema"].as_u64() != Some(1) {
+            return Err("bound-roots-shape".into());
+        }
+        for root in prior["roots"].as_array().ok_or("bound-roots-shape")? {
+            let root = root.as_str().ok_or("bound-roots-shape")?;
+            if !Path::new(root).is_absolute() {
+                return Err("bound-roots-shape".into());
+            }
+            roots.push(root.to_owned());
+        }
+    }
+    Ok(roots)
+}
+
+fn record_bound_roots(config: &Config, run_dir: &Path) -> Result<(), String> {
+    let mut roots = std::collections::BTreeSet::new();
+    let path = run_dir.join("bound-roots.json");
+    for root in recorded_roots(&path)?
+        .into_iter()
+        .chain(configured_roots()?)
+    {
+        roots.insert(root_text(Path::new(&root))?);
+    }
+    roots.insert(root_text(
+        &std::path::absolute(config.workdir())
+            .map_err(|error| format!("bound-roots-workdir: {error}"))?,
+    )?);
     let record = serde_json::json!({"schema":1,"roots":roots});
     let bytes =
         serde_json::to_vec(&record).map_err(|error| format!("bound-roots-write: {error}"))?;
-    let staged = run_dir.join(".bound-roots.json.tmp");
-    fs::write(&staged, bytes).map_err(|error| format!("bound-roots-write: {error}"))?;
-    fs::rename(staged, path).map_err(|error| format!("bound-roots-write: {error}"))
+    publish_bound_roots(&path, &bytes).map_err(|error| format!("bound-roots-write: {error}"))
 }
 
 fn runtime_command(bytes: &[u8]) -> Result<Command, String> {
@@ -123,9 +342,56 @@ fn runtime_environment(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
     Ok(values)
 }
 
+/// The request client of the run that the entry selected, from the two files that its
+/// launcher wrote.
+///
+/// The caller can set `LANE_BOXED_RUNTIME` and `LANE_RUN_DIR`, and the owner's access rule
+/// admits every program of the owner. So the content decides as well: this very program, as
+/// the client of this very run directory, with that directory as its only variable.
+#[cfg(windows)]
+fn boxed_client() -> Result<Command, LaneError> {
+    let refusal = |reason: String| LaneError::input("runtime-client", reason);
+    let own = std::env::current_exe().map_err(|error| refusal(error.to_string()))?;
+    hold_executable(&own, caller())?;
+    let run_dir = std::env::var_os("LANE_RUN_DIR")
+        .ok_or_else(|| refusal("LANE_RUN_DIR is absent for boxed runtime".into()))?;
+    let run_dir = path_word(Path::new(&run_dir), "runtime-client")?;
+    let read = |name: &str| {
+        let anchor = Path::new(&run_dir);
+        let path = anchor.join("launch").join(name);
+        read_private(anchor, &path, caller(), 0o600, 65_536)
+    };
+    let mut command = runtime_command(&read("runtime.argv")?).map_err(refusal)?;
+    if Path::new(command.get_program()) != own
+        || !command
+            .get_args()
+            .eq(["_container-client", "--run-dir", &run_dir])
+    {
+        return Err(refusal(format!(
+            "runtime.argv does not name {} as the request client of {run_dir}",
+            own.display()
+        )));
+    }
+    let environment = runtime_environment(&read("runtime.env")?).map_err(refusal)?;
+    if environment != [("HOME".to_owned(), run_dir)] {
+        return Err(refusal(
+            "runtime.env does not name the run directory as its only variable".into(),
+        ));
+    }
+    command.env_clear().envs(environment);
+    Ok(command)
+}
+
 impl Backend for CodexBackend {
     fn name(&self) -> &'static str {
         "codex-lane"
+    }
+
+    /// The process unit that holds a Windows step ends with it, so no descendant of
+    /// Codex outlives the step there. A Unix step leaves its descendants running.
+    #[cfg(windows)]
+    fn isolate_process_group(&self) -> bool {
+        true
     }
 
     fn program(&self) -> Option<OsString> {
@@ -168,6 +434,13 @@ impl Backend for CodexBackend {
     }
 
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
+        #[cfg(windows)]
+        if self.boxed_runtime() {
+            return boxed_client().map_err(|error| error.line());
+        } else if let Some(refusal) = host_refusal(config) {
+            return Err(refusal);
+        }
+        #[cfg(unix)]
         if self.boxed_runtime() {
             let run_root = std::env::var_os("LANE_RUN_DIR")
                 .ok_or("LANE_RUN_DIR is absent for boxed runtime")?;
@@ -423,6 +696,10 @@ impl Backend for CodexBackend {
     }
 
     fn lock_file(&self) -> &'static str {
+        // The monitors that share the re-export are closed on Windows.
+        #[cfg(windows)]
+        return superloop_cli_common::bound_roots::CODEX_LOCK_FILE;
+        #[cfg(unix)]
         crate::driver::monitor_lock::CODEX_LOCK_FILE
     }
 
@@ -493,17 +770,36 @@ pub(crate) fn resolve_series(
     choose_series(cache, family)
 }
 
-fn read_catalogue(home: &Path) -> Result<Catalogue, (&'static str, String)> {
+/// Open one file of the client's home for reading, never through a link in its place and
+/// without waiting for a writer.
+#[cfg(unix)]
+fn open_home_file(home: &Path, name: &str) -> Result<File, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let path = home.join("models_cache.json");
-    let refusal = |reason: &str| catalogue_error(&format!("{}: {reason}", path.display()));
-    let file = std::fs::OpenOptions::new()
+    File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|error| refusal(&error.to_string()))?;
+        .open(home.join(name))
+        .map_err(|error| error.to_string())
+}
+
+/// Open one file of the client's home for reading, below its held folder. The descent
+/// refuses a link in every component and any object but a file.
+#[cfg(windows)]
+fn open_home_file(home: &Path, name: &str) -> Result<File, String> {
+    use superloop_cli_common::platform::dir::{Access, Dir};
+
+    Dir::open_root_with(home, Access::Traverse)
+        .and_then(|held| held.open_file(Path::new(name), Access::Read))
+        .map_err(|error| crate::host_refusal::detail(&error))
+}
+
+fn read_catalogue(home: &Path) -> Result<Catalogue, (&'static str, String)> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    const CATALOGUE: &str = "models_cache.json";
+    let path = home.join(CATALOGUE);
+    let refusal = |reason: &str| catalogue_error(&format!("{}: {reason}", path.display()));
+    let file = open_home_file(home, CATALOGUE).map_err(|error| refusal(&error))?;
     let metadata = file
         .metadata()
         .map_err(|error| refusal(&error.to_string()))?;
@@ -593,23 +889,41 @@ fn publish_newer(home: &Path, reading: &Reading, bytes: &[u8]) {
     }
 }
 
-fn snapshot(home: &Path) -> Reading {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+/// Whether an open file is the caller's own private snapshot: a regular file of one name
+/// and bounded size, by its owner, mode and link count.
+#[cfg(unix)]
+fn private_snapshot(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
 
-    let Ok(file) = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(home.join(READING))
-    else {
-        return Reading::default();
-    };
-    if !file.metadata().is_ok_and(|meta| {
+    file.metadata().is_ok_and(|meta| {
         meta.is_file()
             && meta.uid() == nix::unistd::Uid::effective().as_raw()
             && meta.mode() & 0o777 == 0o600
             && meta.nlink() == 1
             && meta.len() <= 65536
-    }) {
+    })
+}
+
+/// Whether an open file is the caller's own private snapshot: a regular file of one name
+/// and bounded size, whose complete access rule is the owner's alone.
+#[cfg(windows)]
+fn private_snapshot(file: &File) -> bool {
+    use std::os::windows::io::AsHandle as _;
+
+    use superloop_cli_common::platform::{access::verify_exact, dir::link_count};
+
+    file.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= 65536)
+        && crate::pinned::private_policy(caller(), 0o600)
+            .is_ok_and(|policy| verify_exact(file.as_handle(), &policy).is_ok())
+        && link_count(file.as_handle()).is_ok_and(|names| names == 1)
+}
+
+fn snapshot(home: &Path) -> Reading {
+    let Ok(file) = open_home_file(home, READING) else {
+        return Reading::default();
+    };
+    if !private_snapshot(&file) {
         return Reading::default();
     }
     let mut reading: Reading = serde_json::from_reader(file.take(65536)).unwrap_or_default();
@@ -703,9 +1017,35 @@ fn valid_stamp(stamp: &str) -> bool {
             })
 }
 
+/// Fill the buffer from a position of the file, or fail at its end.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+/// Fill the buffer from a position of the file, or fail at its end. One read of this host
+/// may return less than it was asked for, and it moves the file's own position.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::FileExt as _;
+
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                buffer = &mut buffer[count..];
+                offset += count as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn last_turn(file: &File, start: u64) -> Option<Reading> {
     use std::fmt::Write as _;
-    use std::os::unix::fs::FileExt as _;
 
     let now = current_stamp();
     let mut lower = lane_lifecycle::iso8601_utc(start / 1000);
@@ -719,7 +1059,7 @@ fn last_turn(file: &File, start: u64) -> Option<Reading> {
     'scan: for _ in 0..16 {
         let size = usize::try_from(end.min(65536)).ok()?;
         end -= size as u64;
-        file.read_exact_at(&mut block[..size], end).ok()?;
+        read_exact_at(file, &mut block[..size], end).ok()?;
         for &byte in block[..size].iter().rev() {
             if byte != b'\n' {
                 pending.push(byte);
@@ -997,7 +1337,7 @@ mod tests {
         );
         file.set_len(length - 1).expect("remove newline");
         let mut tail = vec![0; 1024];
-        std::os::unix::fs::FileExt::read_exact_at(&file, &mut tail, length - 1025).expect("tail");
+        super::read_exact_at(&file, &mut tail, length - 1025).expect("tail");
         let last = tail
             .iter()
             .rposition(|byte| *byte == b'\n')
@@ -1029,7 +1369,7 @@ mod tests {
         assert!(super::snapshot(home.path()).windows.is_empty());
         let record = tempfile::tempfile().expect("future record");
         let mut bytes = vec![0; 4096];
-        std::os::unix::fs::FileExt::read_exact_at(
+        super::read_exact_at(
             &file,
             &mut bytes,
             file.metadata().expect("length").len() - 4096,
@@ -1063,6 +1403,91 @@ mod tests {
         assert_eq!(CodexBackend.terminal_result(events), None);
         assert_eq!(CodexBackend.terminal_result(interrupted.as_bytes()), None);
         assert_eq!(CodexBackend.terminal_result(b""), None);
+    }
+
+    /// ´test:unit:windows-codex-home-files-are-read-without-links-and-by-their-rule´
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_home_files_are_read_without_links_and_by_their_rule() {
+        use crate::pinned::fixtures::{file, folder, junction, private, shared};
+
+        let fixture = tempfile::tempdir().expect("home");
+        let home = fixture.path();
+        let refused = |part: &str| {
+            let (kind, detail) = super::read_catalogue(home)
+                .err()
+                .expect("refused catalogue");
+            assert_eq!(kind, "model-catalogue");
+            assert!(detail.contains(part), "{detail}");
+        };
+        refused("no object has this name");
+        let cache = home.join("models_cache.json");
+        std::fs::create_dir(&cache).expect("folder in place of the catalogue");
+        refused("or the reverse");
+        std::fs::remove_dir(&cache).expect("removed folder");
+        junction(&cache, &folder(home, "elsewhere", &private()));
+        refused("is a link");
+        std::fs::remove_dir(&cache).expect("removed link");
+        let large = std::fs::File::create(&cache).expect("large catalogue");
+        large.set_len(4 * 1024 * 1024 + 1).expect("size");
+        refused("file exceeds 4 MiB");
+
+        let row = serde_json::json!({"windows":[{"window_minutes":300,"used_percent":1.0,
+            "observed_at":"2024-01-01T00:00:00.000Z","resets_at":1}]});
+        let bytes = row.to_string();
+        let windows = || super::snapshot(home).windows.len();
+        let path = file(home, super::READING, &private(), bytes.as_bytes());
+        assert_eq!(windows(), 1);
+        let second = home.join("second");
+        std::fs::hard_link(&path, &second).expect("second name");
+        assert_eq!(windows(), 0);
+        std::fs::remove_file(&second).expect("one name");
+        assert_eq!(windows(), 1);
+        std::fs::write(&path, format!("{bytes}{}", " ".repeat(65536))).expect("large snapshot");
+        assert_eq!(windows(), 0);
+        std::fs::remove_file(&path).expect("removed snapshot");
+        file(home, super::READING, &shared(), bytes.as_bytes());
+        assert_eq!(windows(), 0);
+    }
+
+    /// ´test:unit:windows-codex-program-is-a-native-executable´
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_program_is_a_native_executable() {
+        use std::path::Path;
+
+        for native in [r"C:\Werkzeuge für Codex\codex.exe", r"C:\tools\CODEX.EXE"] {
+            assert_eq!(super::program_refusal(Path::new(native)), None);
+        }
+        for other in [
+            "codex.cmd",
+            "codex.bat",
+            "codex.ps1",
+            "codex",
+            "codex.exe.cmd",
+        ] {
+            let program = Path::new(r"C:\npm").join(other);
+            let refusal = super::program_refusal(&program).expect("refused program");
+            assert!(refusal.starts_with("host-unsupported: "), "{refusal}");
+            assert!(refusal.contains(other), "{refusal}");
+        }
+    }
+
+    /// ´test:unit:windows-bound-root-names-are-never-replaced´
+    #[cfg(windows)]
+    #[test]
+    fn windows_bound_root_names_are_never_replaced() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+        use std::path::Path;
+
+        assert_eq!(
+            super::root_text(Path::new(r"C:\Läufe eins")).as_deref(),
+            Ok(r"C:\Läufe eins")
+        );
+        let unpaired = OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]);
+        let refusal = super::root_text(Path::new(&unpaired)).expect_err("unpaired surrogate");
+        assert!(refusal.starts_with("name-not-representable: "), "{refusal}");
     }
 }
 

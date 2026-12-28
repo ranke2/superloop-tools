@@ -1,7 +1,15 @@
 //! Digest-bound, resumable historical record conversion. No live reader accepts older shapes.
 
 use super::*;
+#[cfg(windows)]
+use crate::door_node::lock_loop_config;
+#[cfg(unix)]
+use crate::install::lock_loop_config;
 use sha2::{Digest as _, Sha256};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, DirError};
+#[cfg(windows)]
+use superloop_cli_common::platform::identity::Principal;
 
 const JOURNAL: &str = "door-rewrite.json";
 pub(super) const PLAN_LIMIT: usize = 256 * 1_048_576;
@@ -175,22 +183,18 @@ impl Store {
             .state_path
             .parent()
             .ok_or_else(|| problem("requests-rebuild-idle", "configuration directory absent"))?;
-        let _configuration = crate::install::lock_loop_config(config, false)?;
+        let _configuration = lock_loop_config(config, false)?;
         let settings = crate::settings::Settings::read(&config.join("workers.toml"))?;
         let socket = settings
             .socket_dir
             .ok_or_else(|| problem("requests-rebuild-idle", "socket directory absent"))?;
-        let door = crate::home::pin_parent(&socket.join("door"), self.owner)?;
-        // Same directory flock as the service and rewrite, taken before the
+        let door = crate::home::pin_parent(&socket.join("door"), crate::account::caller())?;
+        // Same door lock as the service and rewrite, taken before the
         // store lock as the service takes them. Refusing while the service
         // runs keeps this whole-store scan from holding the store lock under
         // live requests; a live service waits only behind its own rebuild
         // after an index loss.
-        let _stopped = nix::fcntl::Flock::lock(
-            File::from(door),
-            nix::fcntl::FlockArg::LockExclusiveNonblock,
-        )
-        .map_err(|(_, error)| {
+        let _stopped = crate::held::hold_idle_door(door).map_err(|error| {
             problem(
                 "requests-rebuild-idle",
                 format!("stop the door service: {error}"),
@@ -259,44 +263,17 @@ impl Store {
 
     fn rebuild_learned_from_custody(&self) -> Result<Value, LaneError> {
         let _phase = super::hold::phase(super::hold::Phase::Learned);
-        let mut directory = Dir::openat(
-            &self.runs,
-            ".",
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
-            FileMode::empty(),
-        )
-        .map_err(|e| problem("requests-learned-index", e.to_string()))?;
         let mut index = json!({"schema":1,"groups":{}});
         let mut seen = BTreeMap::new();
         // Index rebuild explicitly scans retired custody too. Its common
         // projection must cover those runs, not only the live door inventory.
         let collection = self.channel_history_rows()?;
         let projection = collection.as_ref().map(Self::channel_projection_index);
-        for entry in directory.iter() {
-            let entry = entry.map_err(|e| problem("requests-learned-index", e.to_string()))?;
-            let Ok(name) = entry.file_name().to_str() else {
+        // Listed after the helper's answer, so that no listed name waits for it.
+        for name in self.custody_names("requests-learned-index")? {
+            let Some(bytes) = self.request_custody(&name, "requests-learned-index")? else {
                 continue;
             };
-            if !name.starts_with(".launch-") && !name.starts_with(".retired-") {
-                continue;
-            }
-            // Retirement also archives reservation/report files beside custody.
-            // Match rewrite_plan's no-follow directory/owner filter before open.
-            let stat =
-                nix::sys::stat::fstatat(&self.runs, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
-                    .map_err(|e| problem("requests-learned-index", e.to_string()))?;
-            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-                || stat.st_uid != self.owner
-            {
-                continue;
-            }
-            let custody = open_child(&self.runs, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)?;
-            let Some(bytes) = read_leaf(&custody, RUN_FILE, self.owner, MAX_RUN_BYTES)? else {
-                continue;
-            };
-            // Retired driver directories retain their mode but hold no requests.
-            // Only request custody must satisfy the private-directory contract.
-            checked_dir(&custody, self.owner)?;
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| problem("requests-learned-index", e.to_string()))?;
             let run = value["run"]
@@ -306,10 +283,7 @@ impl Store {
             let (_, mut rows) = decode_run(Some(&bytes), run)?;
             self.channel_project_indexed(&mut rows, projection.as_ref())?;
             for row in rows {
-                if row.value()["loop"] != self.loop_name
-                    || row.value()["worker_uid"] == self.owner
-                    || row.value()["worker_uid"] == self.loop_uid
-                {
+                if row.value()["loop"] != self.loop_name || self.names_no_worker(&row) {
                     return Err(problem("requests-learned-index", "request grant differs"));
                 }
                 let fingerprint = digest(row.value().to_string().as_bytes());
@@ -328,44 +302,120 @@ impl Store {
         Ok(index)
     }
 
-    fn rewrite_plan(&self) -> Result<Value, LaneError> {
+    /// List the names of live and retired run custody.
+    #[cfg(unix)]
+    fn custody_names(&self, kind: &'static str) -> Result<Vec<String>, LaneError> {
         let mut directory = Dir::openat(
             &self.runs,
             ".",
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
             FileMode::empty(),
         )
-        .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
+        .map_err(|e| problem(kind, e.to_string()))?;
         let mut names = Vec::new();
         for entry in directory.iter() {
-            let entry = entry.map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
-            let Ok(name) = entry.file_name().to_str() else {
-                continue;
-            };
-            if name.starts_with(".launch-") || name.starts_with(".retired-") {
+            let entry = entry.map_err(|e| problem(kind, e.to_string()))?;
+            if let Ok(name) = entry.file_name().to_str()
+                && custody_name(name)
+            {
                 names.push(name.to_owned());
             }
         }
+        Ok(names)
+    }
+
+    /// List the names of live and retired run custody, as the host stores them.
+    #[cfg(windows)]
+    fn custody_names(&self, kind: &'static str) -> Result<Vec<String>, LaneError> {
+        let entries = self
+            .runs_dir()
+            .read_dir()
+            .map_err(|error| problem(kind, held::host_error(error).to_string()))?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| entry.name.to_str())
+            .filter(|name| custody_name(name))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Read the requests of one custody entry. An entry without any is `None`.
+    ///
+    /// Retirement also archives reservation and report files beside custody, so a
+    /// no-follow directory and owner filter precedes the open. Retired driver
+    /// directories retain their mode but hold no requests: only request custody must
+    /// satisfy the private-directory contract.
+    #[cfg(unix)]
+    fn request_custody(
+        &self,
+        name: &str,
+        kind: &'static str,
+    ) -> Result<Option<Vec<u8>>, LaneError> {
+        let stat =
+            nix::sys::stat::fstatat(&self.runs, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+                .map_err(|e| problem(kind, e.to_string()))?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
+            || stat.st_uid != self.owner
+        {
+            return Ok(None);
+        }
+        let custody = self.open_custody(name)?;
+        let bytes = read_leaf(&custody, RUN_FILE, self.owner, MAX_RUN_BYTES)?;
+        if bytes.is_some() {
+            checked_dir(&custody, self.owner)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Read the requests of one custody entry. An entry without any is `None`.
+    ///
+    /// Files, links and folders of another owner hold no request custody. The open
+    /// itself tells them apart, so nothing changes between the question and the read. A
+    /// folder that holds requests must carry the owner's rule alone.
+    #[cfg(windows)]
+    fn request_custody(
+        &self,
+        name: &str,
+        kind: &'static str,
+    ) -> Result<Option<Vec<u8>>, LaneError> {
+        let refused = |error: std::io::Error| problem(kind, format!("{name}: {error}"));
+        let custody = match self.runs_dir().open_dir(Path::new(name), Access::Read) {
+            Err(DirError::KindMismatch | DirError::LinkRefused(_)) => return Ok(None),
+            opened => opened.map_err(|error| refused(held::dir_error(error)))?,
+        };
+        let owner = Principal::owner_of(custody.as_handle())
+            .map_err(|error| refused(held::host_error(error)))?;
+        if owner != self.owner {
+            return Ok(None);
+        }
+        let bytes = read_leaf(&custody, RUN_FILE, self.owner(), MAX_RUN_BYTES)?;
+        if bytes.is_some() {
+            checked_dir(&custody, self.owner())?;
+        }
+        Ok(bytes)
+    }
+
+    /// Open one custody entry that a plan names. The caller checks its owner and mode.
+    #[cfg(unix)]
+    fn open_custody(&self, name: &str) -> Result<HeldDir, LaneError> {
+        open_child(&self.runs, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)
+    }
+
+    /// Open one custody entry that a plan names, with its owner and rule checked.
+    #[cfg(windows)]
+    fn open_custody(&self, name: &str) -> Result<HeldDir, LaneError> {
+        held::open_child(self.runs_dir(), name, self.owner())
+            .map_err(|error| problem("requests-record-refusal", format!("{name}: {error}")))
+    }
+
+    fn rewrite_plan(&self) -> Result<Value, LaneError> {
+        let mut names = self.custody_names("requests-rewrite-refusal")?;
         names.sort();
         let mut files = Vec::new();
         for name in names {
-            let stat = nix::sys::stat::fstatat(
-                &self.runs,
-                name.as_str(),
-                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-            )
-            .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
-            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-                || stat.st_uid != self.owner
-            {
-                continue;
-            }
-            let custody = open_child(&self.runs, &name, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)?;
-            let Some(bytes) = read_leaf(&custody, RUN_FILE, self.owner, MAX_RUN_BYTES)? else {
+            let Some(bytes) = self.request_custody(&name, "requests-rewrite-refusal")? else {
                 continue;
             };
-            // Like rebuild, skip retired driver directories without request custody.
-            checked_dir(&custody, self.owner)?;
             let before: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
             let after = convert(&before, &name)?;
@@ -400,7 +450,7 @@ impl Store {
         cap: u64,
     ) -> Result<Value, LaneError> {
         let _lock = self.write_lock("rewrite_with_channel_cap")?;
-        let saved = read_leaf(&self.state, JOURNAL, self.owner, PLAN_LIMIT)?;
+        let saved = read_leaf(self.state_dir(), JOURNAL, self.owner(), PLAN_LIMIT)?;
         let mut journal: Value = saved
             .as_deref()
             .map(serde_json::from_slice)
@@ -510,9 +560,9 @@ impl Store {
             let name = file["custody"]
                 .as_str()
                 .ok_or_else(|| problem("requests-rewrite-refusal", "custody absent"))?;
-            let custody = open_child(&self.runs, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)?;
-            checked_dir(&custody, self.owner)?;
-            let current = read_leaf(&custody, RUN_FILE, self.owner, MAX_RUN_BYTES)?
+            let custody = self.open_custody(name)?;
+            checked_dir(&custody, self.owner())?;
+            let current = read_leaf(&custody, RUN_FILE, self.owner(), MAX_RUN_BYTES)?
                 .ok_or_else(|| problem("requests-rewrite-refusal", "record disappeared"))?;
             let target = serde_json::to_vec(&file["after"])
                 .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
@@ -530,19 +580,19 @@ impl Store {
         self.rewrite_channel_check(&plan["channel"])?;
         journal = json!({"schema":1,"phase":"pending","digest":plan_digest,"plan":plan});
         replace_leaf(
-            &self.state,
+            self.state_dir(),
             JOURNAL,
             &serde_json::to_vec(&journal)
                 .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?,
-            self.owner,
+            self.owner(),
             PLAN_LIMIT,
         )?;
         for file in files {
             let name = file["custody"].as_str().unwrap_or_default();
-            let custody = open_child(&self.runs, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)?;
+            let custody = self.open_custody(name)?;
             let target = serde_json::to_vec(&file["after"])
                 .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?;
-            replace_leaf(&custody, RUN_FILE, &target, self.owner, MAX_RUN_BYTES)?;
+            replace_leaf(&custody, RUN_FILE, &target, self.owner(), MAX_RUN_BYTES)?;
         }
         self.rewrite_channel_apply(&plan["channel"], channel_input)?;
         self.repair_shapes(&self.all_runs(None)?)?;
@@ -558,11 +608,11 @@ impl Store {
         self.write_learned(&learned)?;
         journal["phase"] = json!("complete");
         replace_leaf(
-            &self.state,
+            self.state_dir(),
             JOURNAL,
             &serde_json::to_vec(&journal)
                 .map_err(|e| problem("requests-rewrite-refusal", e.to_string()))?,
-            self.owner,
+            self.owner(),
             PLAN_LIMIT,
         )?;
         Ok(
@@ -570,6 +620,10 @@ impl Store {
             "changed":changed,"fixed_schema_pair":{"predecessors":[3,4,5],"target":6}}),
         )
     }
+}
+
+fn custody_name(name: &str) -> bool {
+    name.starts_with(".launch-") || name.starts_with(".retired-")
 }
 
 fn changed_records(plan: &Value) -> usize {
@@ -597,7 +651,11 @@ fn changed_records(plan: &Value) -> usize {
             .unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[path = "rewrite_windows_tests.rs"]
+pub(super) mod windows_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::tests::Fixture;
     use super::*;

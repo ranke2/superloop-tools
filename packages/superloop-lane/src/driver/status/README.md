@@ -56,6 +56,30 @@ The diagnostic verdict vocabulary is `running`, `completed`, `failed`, and `stal
 
 Runtime, validation, and panic failures return status 1 with fixed classed evidence followed by `RUN-REPORT exit=1 wall=SECONDSs verdict=FAILED` on standard output; standard error is reserved for usage or a publication failure that prevents the owned report stream from completing.
 
+## Windows hosts · `sec:lanewatch:windows-hosts`
+
+Reports, event evidence, monitor records, output bytes and statuses are those of Linux. The boot reading comes from the host clock that includes sleep, which is also the clock of the record's `boot` field.
+
+The recorded driver is observed by its identifier and, where the lock records one, by its creation time, which must match exactly. An observation that the host refuses counts as present, never as ended. A process that started more than two seconds after the lock was written is not the recorded one, so a reused identifier neither revives an ended run nor makes its monitor record govern.
+
+This host offers the diagnostic neither the descendants of a process nor a count of its connections. Behind a live driver it reads only the bytes that the child recorded in the lock moves across one second. Moved bytes prove a producer, and the line reads `GENERATING … established=unmeasured io_delta=<bytes>`. Without them a producer that waits for the network and one that has stalled look alike, so the diagnostic prints no evidence and refuses with status 2:
+
+```text
+host-unsupported: driver status requires connection evidence of the recorded producer
+```
+
+A lock file that exists and cannot be read, or does not hold a driver identifier, may belong to a live driver: another program can hold it closed to readers, and a starting driver creates it before writing it. Unless another lock names a live driver, a silent run with such a lock is refused with status 2 as well, where Linux counts the lock as absent. The refusal lasts as long as the lock stays unreadable:
+
+```text
+host-unsupported: driver status requires a readable driver lock
+```
+
+An ended driver leaves no producer, because its process unit ends with it, and a silent run is then `STALLED` as on Linux.
+
+For a run of a registered loop, standard error reports each workspace grant that an ended driver left open, as `claude-workspace-grant: stale {"loop":…,"path":…}` with the loop's name in place of its uid, and an unsafe marker as a `claude-workspace-grant` refusal. A Claude run also carries `claude-provider-lease: unmeasured`, because a private lease has no reader on this host. The user root is the profile folder; `HOME` is not read.
+
+The host can delay the modification time of a file that a producer still holds open. Such an event age reads too high, which leads to the monitor record and the liveness readings and never to a fresher verdict.
+
 ## Reference divergences · `sec:lanewatch:reference-divergences`
 
 - The shell emits no diagnostic-owned terminal report; the governed Rust observation appends the declared report after shell-compatible evidence.

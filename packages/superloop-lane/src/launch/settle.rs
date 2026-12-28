@@ -1,18 +1,22 @@
 //! Retry evidence settlement for a driver that has already ended.
 
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use super::launch_environment;
 use super::{
-    helper_identity, helper_parent_identity, launch_environment, launcher_identity, lock_mailbox,
-    lock_run_preparation, observer_identity, read_reservation, reservation_path, rounds,
+    helper_identity, helper_parent_identity, launcher_identity, lock_mailbox, lock_run_preparation,
+    observer_identity, read_reservation, reservation_path, rounds,
 };
+use crate::account::{Account, caller};
 use crate::container_helper::{ProcessPresence, process_presence};
 use crate::error::LaneError;
+use crate::held::HeldDir;
 use crate::{build, home, valid_run_name};
 
 #[derive(Debug)]
@@ -68,6 +72,7 @@ fn usage() -> LaneError {
     )
 }
 
+#[cfg(unix)]
 fn private_words(request: &SettleRequest, owner_home: &Path) -> Result<Vec<String>, LaneError> {
     let mut words = vec![
         "_settle-evidence".into(),
@@ -100,6 +105,7 @@ pub fn run(owner_home: &Path, request: &SettleRequest) -> Result<Value, LaneErro
 /// # Errors
 ///
 /// Refuses changed evidence, a live driver, or report publication.
+#[cfg(unix)]
 pub fn run_with_failure_report(
     owner_home: &Path,
     request: &SettleRequest,
@@ -114,6 +120,7 @@ pub fn run_with_failure_report(
 ///
 /// # Errors
 /// Refuses changed evidence, live processes, invalid custody or report publication.
+#[cfg(unix)]
 #[doc(hidden)]
 pub fn run_with_host_root(
     owner_home: &Path,
@@ -202,6 +209,83 @@ pub fn run_with_host_root(
     }
     report["wall_seconds"] = json!(started.elapsed().as_secs_f64());
     Ok(report)
+}
+
+/// Run settlement in the calling process, which owns the record and the round, and hand
+/// an unsaved recovered report to the caller if publication refuses.
+///
+/// # Errors
+///
+/// Refuses changed evidence, a live driver, a run unit that is held or cannot be read, or
+/// report publication.
+#[cfg(windows)]
+pub fn run_with_failure_report(
+    owner_home: &Path,
+    request: &SettleRequest,
+    on_failure: &mut dyn FnMut(&Value),
+) -> Result<Value, LaneError> {
+    let started = Instant::now();
+    let (mut plan, settings) =
+        crate::load_plan_for_record(owner_home, &request.loop_name, &request.run)?;
+    let root = settings
+        .runs_root
+        .as_deref()
+        .ok_or_else(|| LaneError::input("settle-record", "runs root is absent"))?;
+    let _lease = lock_run_preparation(root, &request.run, caller())?;
+    let record = read_reservation(&reservation_path(root, &request.run))?
+        .ok_or_else(|| LaneError::input("settle-record", "reservation is absent"))?;
+    // The evidence readers take the vendor from the plan, which the settings do not name.
+    // The paths of the plan stay those of the settings, and the record must repeat them.
+    plan.document = record["plan"].clone();
+    if super::reaping::recovery_verdict(&record).is_ok()
+        && !super::reaping::run_unit_absent(&record)?
+    {
+        return Err(LaneError::input(
+            "settle-live-refusal",
+            "run unit is still present",
+        ));
+    }
+    let mut report = private_recover_core(&plan, owner_home, request, caller(), process_presence)?;
+    if !request.dry_run {
+        let settled = read_reservation(&reservation_path(root, &request.run))?
+            .ok_or_else(|| LaneError::input("settle-record", "settled reservation is absent"))?;
+        publish_settled_report(
+            &plan,
+            root,
+            &home::pin_parent(root, caller())?,
+            request,
+            &settled,
+            &report,
+            started.elapsed().as_secs_f64(),
+            on_failure,
+        )?;
+    }
+    report["wall_seconds"] = json!(started.elapsed().as_secs_f64());
+    Ok(report)
+}
+
+/// The record member that names the worker of a run.
+#[cfg(unix)]
+pub(super) const WORKER_FIELD: &str = "worker_uid";
+/// The record member that names the worker of a run by its container profile.
+#[cfg(windows)]
+pub(super) const WORKER_FIELD: &str = "worker_profile";
+
+/// Whether a record names another worker than its plan.
+#[cfg(unix)]
+pub(super) fn worker_differs(record: &Value) -> bool {
+    record["worker_uid"] != record["plan"]["worker_uid"]
+}
+
+/// Whether a record names another worker than the profile of its loop and run. A plan
+/// names no worker on this host, because the profile follows from both names.
+#[cfg(windows)]
+pub(super) fn worker_differs(record: &Value) -> bool {
+    let (Some(loop_name), Some(run)) = (record["loop"].as_str(), record["run"].as_str()) else {
+        return true;
+    };
+    crate::engine::run_profile(loop_name, run)
+        .map_or(true, |profile| record[WORKER_FIELD] != profile.as_str())
 }
 
 pub(super) type RecoveryIdentities = [(&'static str, Option<(u32, u64)>); 5];
@@ -346,7 +430,7 @@ fn preview(
     loop_name: &str,
     run: &str,
     step: &str,
-    owner_uid: u32,
+    owner_uid: Account,
     presence: impl FnMut(u32, u64) -> ProcessPresence,
 ) -> Result<SettlementPreview, LaneError> {
     let root = plan
@@ -360,7 +444,7 @@ fn preview(
         || record["run"] != run
         || record["plan"]["home"] != json!(plan.home)
         || record["plan"]["driver_dir"] != json!(plan.driver_dir)
-        || record["worker_uid"] != record["plan"]["worker_uid"]
+        || worker_differs(&record)
     {
         return Err(LaneError::input(
             "settle-record",
@@ -368,7 +452,7 @@ fn preview(
         ));
     }
     recovery_basis(&record, step, presence)?;
-    super::verify_settlement_driver_dir(&plan.driver_dir, crate::plan::loop_uid(&plan.document)?)?;
+    super::verify_settlement_driver_dir(&plan.driver_dir, round_owner(plan)?)?;
     let rounds = record["rounds"]
         .as_array()
         .ok_or_else(|| LaneError::input("settle-record", "round list is absent"))?;
@@ -437,18 +521,62 @@ fn optional_driver_report(
     }
 }
 
+/// The account that writes the rounds of a plan.
+#[cfg(unix)]
+fn round_owner(plan: &crate::plan::Plan) -> Result<Account, LaneError> {
+    crate::plan::loop_uid(&plan.document)
+}
+
+/// The role that writes the rounds of a plan: the owner, as whom the driver runs.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "the Unix sibling reads the plan")]
+const fn round_owner(_plan: &crate::plan::Plan) -> Result<Account, LaneError> {
+    Ok(caller())
+}
+
+/// Whether a round's reply file is absent. The descriptor is opened without reading.
+#[cfg(unix)]
+fn reply_absent(held: &HeldDir, name: &str) -> Result<bool, LaneError> {
+    match nix::fcntl::openat2(
+        held,
+        name,
+        nix::fcntl::OpenHow::new()
+            .flags(
+                nix::fcntl::OFlag::O_PATH
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+            )
+            .resolve(
+                nix::fcntl::ResolveFlag::RESOLVE_BENEATH
+                    | nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS,
+            ),
+    ) {
+        Err(nix::errno::Errno::ENOENT) => Ok(true),
+        Err(error) => Err(LaneError::input("readback", error.to_string())),
+        Ok(_) => Ok(false),
+    }
+}
+
+/// Whether a round's reply file is absent. A link or a folder of that name is present.
+#[cfg(windows)]
+fn reply_absent(held: &HeldDir, name: &str) -> Result<bool, LaneError> {
+    crate::held::exists_no_follow(held, name)
+        .map(|present| !present)
+        .map_err(|error| LaneError::input("readback", error.to_string()))
+}
+
 fn settlement_readback(
     plan: &crate::plan::Plan,
     loop_name: &str,
     run: &str,
     persist: bool,
-    owner: u32,
+    owner: Account,
     record: &Value,
 ) -> Result<Value, LaneError> {
     if record["mail_replies"].as_array().is_some_and(|bindings| {
         bindings
             .iter()
-            .any(|binding| binding["worker_uid"] != record["worker_uid"])
+            .any(|binding| binding[WORKER_FIELD] != record[WORKER_FIELD])
     }) {
         return Err(LaneError::input(
             "readback",
@@ -460,79 +588,65 @@ fn settlement_readback(
             .as_str()
             .ok_or_else(|| LaneError::input("settle-record", "active round is absent"))?;
         super::letters::valid_step(step)?;
+        #[cfg(unix)]
         let loop_uid = super::recorded_loop_uid(record)?;
+        #[cfg(windows)]
+        let loop_uid = round_owner(plan)?;
         let root = plan
             .driver_dir
             .parent()
             .ok_or_else(|| LaneError::input("readback", "runs root absent"))?;
         let held = home::pin_loop_round(root, &plan.driver_dir, owner, loop_uid)?;
         let name = format!("reply-{step}.txt");
-        match nix::fcntl::openat2(
-            &held,
-            name.as_str(),
-            nix::fcntl::OpenHow::new()
-                .flags(
-                    nix::fcntl::OFlag::O_PATH
-                        | nix::fcntl::OFlag::O_NOFOLLOW
-                        | nix::fcntl::OFlag::O_CLOEXEC,
-                )
-                .resolve(
-                    nix::fcntl::ResolveFlag::RESOLVE_BENEATH
-                        | nix::fcntl::ResolveFlag::RESOLVE_NO_SYMLINKS,
-                ),
-        ) {
-            Err(nix::errno::Errno::ENOENT) => {
-                let prior_reply = record["rounds"]
+        if reply_absent(&held, &name)? {
+            let prior_reply = record["rounds"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .is_some_and(|row| !row["reply"].is_null());
+            let evidence = plan
+                .driver_dir
+                .join(format!("readback-evidence-{step}.json"));
+            if prior_reply
+                || !matches!(std::fs::symlink_metadata(evidence), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(LaneError::input(
+                    "readback",
+                    "reply disappeared after evidence was recorded",
+                ));
+            }
+            if completed_failed_round(record) {
+                let round = record["rounds"]
                     .as_array()
                     .and_then(|rows| rows.last())
-                    .is_some_and(|row| !row["reply"].is_null());
-                let evidence = plan
-                    .driver_dir
-                    .join(format!("readback-evidence-{step}.json"));
-                if prior_reply
-                    || !matches!(std::fs::symlink_metadata(evidence), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                {
+                    .ok_or_else(|| LaneError::input("settle-record", "last round is absent"))?;
+                let report = rounds::recovery_report_line(plan, record, round)?;
+                let successful = record["driver_end"]["successful"] == true;
+                if !report.split_whitespace().any(|word| {
+                    if successful {
+                        word == "verdict=ok"
+                    } else {
+                        matches!(word, "verdict=FAILED" | "verdict=RATE-LIMITED")
+                    }
+                }) {
                     return Err(LaneError::input(
                         "readback",
-                        "reply disappeared after evidence was recorded",
+                        "absent reply requires a matching completed driver verdict",
                     ));
                 }
-                if completed_failed_round(record) {
-                    let round = record["rounds"]
-                        .as_array()
-                        .and_then(|rows| rows.last())
-                        .ok_or_else(|| LaneError::input("settle-record", "last round is absent"))?;
-                    let report = rounds::recovery_report_line(plan, record, round)?;
-                    let successful = record["driver_end"]["successful"] == true;
-                    if !report.split_whitespace().any(|word| {
-                        if successful {
-                            word == "verdict=ok"
-                        } else {
-                            matches!(word, "verdict=FAILED" | "verdict=RATE-LIMITED")
-                        }
-                    }) {
-                        return Err(LaneError::input(
-                            "readback",
-                            "absent reply requires a matching completed driver verdict",
-                        ));
-                    }
-                }
-                return Ok(Value::Null);
             }
-            Err(error) => return Err(LaneError::input("readback", error.to_string())),
-            Ok(_) => {}
+            return Ok(Value::Null);
         }
     }
     super::record_readback_with_owner(plan, loop_name, run, persist, owner)
 }
 
 fn replaceable_report(
-    runs: &OwnedFd,
+    runs: &HeldDir,
     plan: &crate::plan::Plan,
     record: &Value,
     run: &str,
     step: Option<&str>,
-    owner: u32,
+    owner: Account,
 ) -> Result<Value, LaneError> {
     if !super::report::present(runs, run, step, owner)
         .map_err(|error| LaneError::input("launch-report", error.line()))?
@@ -630,7 +744,7 @@ fn record_attempt(
     let root = path
         .parent()
         .ok_or_else(|| LaneError::input("settle-record", "reservation parent is absent"))?;
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, caller())?;
     let mut record = read_reservation(path)?
         .ok_or_else(|| LaneError::input("settle-record", "reservation is absent"))?;
     let round = record["rounds"]
@@ -715,7 +829,7 @@ fn recovered_report(
 fn publish_settled_report(
     plan: &crate::plan::Plan,
     root: &Path,
-    runs: &OwnedFd,
+    runs: &HeldDir,
     request: &SettleRequest,
     settled: &Value,
     private: &Value,
@@ -732,12 +846,7 @@ fn publish_settled_report(
     }
     let retained = &settled["reaping_recovery"]["previous_report"];
     let prior = if retained.is_null() && private["report_archive"].is_object() {
-        super::report::read_bound(
-            runs,
-            &request.run,
-            step.as_deref(),
-            Uid::effective().as_raw(),
-        )?
+        super::report::read_bound(runs, &request.run, step.as_deref(), caller())?
     } else {
         retained.clone()
     };
@@ -782,6 +891,7 @@ fn publish_settled_report(
 /// # Errors
 ///
 /// Refuses live or settled rounds, missing evidence, and a preview changed before writing.
+#[cfg(unix)]
 pub fn private_recover(owner_home: &Path, request: &SettleRequest) -> Result<Value, LaneError> {
     if !Uid::effective().is_root() {
         return Err(LaneError::input(
@@ -798,7 +908,7 @@ fn journal_recovered_report(
     plan: &crate::plan::Plan,
     path: &Path,
     request: &SettleRequest,
-    owner_uid: u32,
+    owner_uid: Account,
     record: &Value,
 ) -> Result<(), LaneError> {
     let runs = home::pin_parent(
@@ -834,7 +944,7 @@ fn private_recover_core(
     plan: &crate::plan::Plan,
     owner_home: &Path,
     request: &SettleRequest,
-    owner_uid: u32,
+    owner_uid: Account,
     presence: impl FnMut(u32, u64) -> ProcessPresence,
 ) -> Result<Value, LaneError> {
     let (path, readback, digest, expected_reconciliation, report_path, report_archive) = preview(
@@ -918,7 +1028,8 @@ fn private_recover_core(
             } else {
                 json!(rounds::settled_round_end(&settled)?)
             };
-            let settlement = json!({"schema":1,"command":"settle-evidence","driver_dir":plan.driver_dir,"owner_uid":crate::plan::loop_uid(&plan.document)?,"mode":"0700","paths_changed":0,"letter_reconciliation":letter_reconciliation,"readback":readback,"ended_by":ended_by});
+            let mut settlement = json!({"schema":1,"command":"settle-evidence","driver_dir":plan.driver_dir,"paths_changed":0,"letter_reconciliation":letter_reconciliation,"readback":readback,"ended_by":ended_by});
+            describe_round_custody(plan, &mut settlement)?;
             Ok(
                 json!({"schema":1,"command":"settle","dry_run":false,"loop":request.loop_name,"run":request.run,"round":request.step,"report_path":report_path,"report_archive":report_archive,"phase":"settled","preview_sha256":digest,"settlement":settlement,"changed":1}),
             )
@@ -938,12 +1049,34 @@ fn private_recover_core(
     }
 }
 
+/// Name the account and the mode of the round directory in the settlement.
+#[cfg(unix)]
+fn describe_round_custody(
+    plan: &crate::plan::Plan,
+    settlement: &mut Value,
+) -> Result<(), LaneError> {
+    settlement["owner_uid"] = json!(round_owner(plan)?);
+    settlement["mode"] = json!("0700");
+    Ok(())
+}
+
+/// Name the role that writes the round directory. No identity is recorded.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "the Unix sibling reads the plan")]
+fn describe_round_custody(
+    _plan: &crate::plan::Plan,
+    settlement: &mut Value,
+) -> Result<(), LaneError> {
+    settlement["owner_role"] = json!("owner");
+    Ok(())
+}
+
 fn finish_recovered_round(
     plan: &crate::plan::Plan,
     path: &Path,
     request: &SettleRequest,
     reply: &Value,
-    owner: u32,
+    owner: Account,
 ) -> Result<(), LaneError> {
     let root = path
         .parent()
@@ -1001,8 +1134,106 @@ fn finish_recovered_round(
     super::publish_reservation(path, &record)
 }
 
+#[cfg(all(test, windows))]
+#[path = "settle_windows_tests.rs"]
+mod windows_tests;
+
 #[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    pub(super) fn failed_record(worker_uid: u32) -> Value {
+        json!({"schema":1,"phase":"failed","active_round":"work","worker_uid":worker_uid,"driver_entry_pid":crate::dead_pid::DEAD_LOCK_PID,"driver_entry_start":1,"driver_end":{"state":"completed"},"helper_end":{"state":"completed"},"observation_end":"completed","observer_state":"not-started","observer_end":{"state":"not-started","socket":{"state":"not-applicable"}},"settlement_uncertain":false,"reaping":{"state":"verified-empty","container_payload":{"state":"absent"}},"readback_end":"settle-evidence: old refusal","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"work","phase":"failed"}]})
+    }
+
+    /// ´test:unit:settle-rejects-live-driver-and-already-settled-round´
+    #[test]
+    fn settle_rejects_live_driver_and_already_settled_round() {
+        for worker in [3000_u32, 3001] {
+            let record = failed_record(worker);
+            assert_eq!(
+                recovery_basis(&record, "work", |_, _| ProcessPresence::Present)
+                    .expect_err("live driver")
+                    .kind,
+                "settle-live-refusal"
+            );
+            let mut settled = record.clone();
+            settled["phase"] = json!("settled");
+            settled["rounds"][0]["phase"] = json!("settled");
+            assert_eq!(
+                recovery_basis(&settled, "work", |_, _| ProcessPresence::Absent)
+                    .expect_err("already settled")
+                    .kind,
+                "settle-state-refusal"
+            );
+            let mut incomplete = record;
+            incomplete["observation_end"] = json!("refused");
+            assert_eq!(
+                recovery_basis(&incomplete, "work", |_, _| ProcessPresence::Absent)
+                    .expect_err("other failed evidence")
+                    .kind,
+                "settle-state-refusal"
+            );
+            incomplete["observation_end"] = json!("completed");
+            for (field, value) in [
+                ("settlement_uncertain", json!(true)),
+                ("observer_state", json!("failed")),
+                (
+                    "observer_end",
+                    json!({"state":"not-started","socket":{"state":"uncertain"}}),
+                ),
+            ] {
+                let mut changed = incomplete.clone();
+                changed[field] = value;
+                assert_eq!(
+                    recovery_basis(&changed, "work", |_, _| ProcessPresence::Absent)
+                        .expect_err("observer is not settled")
+                        .kind,
+                    "settle-state-refusal"
+                );
+            }
+            let mut observed = incomplete;
+            observed["observer_state"] = json!("ended");
+            observed["observer_end"] = json!({"state":"stopped","socket":{"state":"removed"}});
+            recovery_basis(&observed, "work", |_, _| ProcessPresence::Absent)
+                .expect("stopped observer and removed socket");
+            observed["observer_end"]["socket"]["state"] = json!("pending");
+            assert_eq!(
+                recovery_basis(&observed, "work", |_, _| ProcessPresence::Absent)
+                    .expect_err("observer socket is pending")
+                    .kind,
+                "settle-state-refusal"
+            );
+        }
+    }
+
+    /// ´test:unit:settle-requires-named-round-and-preview-digest´
+    #[test]
+    fn settle_requires_named_round_and_preview_digest() {
+        let words = ["alpha", "R", "--round", "work", "--dry-run"].map(str::to_owned);
+        assert!(SettleRequest::parse(&words).expect("preview").dry_run);
+        let changing = ["alpha", "R", "--round", "work"].map(str::to_owned);
+        assert_eq!(
+            SettleRequest::parse(&changing)
+                .expect_err("missing digest")
+                .kind,
+            "settle-usage"
+        );
+        let wrong = ["alpha", "R", "--round", "other", "--dry-run"].map(str::to_owned);
+        assert_eq!(
+            recovery_basis(&failed_record(3001), &wrong[3], |_, _| {
+                ProcessPresence::Absent
+            })
+            .expect_err("wrong round")
+            .kind,
+            "settle-state-refusal"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
+    use super::shared_tests::failed_record;
     use super::*;
     use std::fs::File;
     use std::io::Write as _;
@@ -3959,10 +4190,6 @@ printf '{{"thread_id":null}}\n'
         rounds::check_identity(&plan, &completed).expect("normal thread continuity resumes");
     }
 
-    fn failed_record(worker_uid: u32) -> Value {
-        json!({"schema":1,"phase":"failed","active_round":"work","worker_uid":worker_uid,"driver_entry_pid":crate::dead_pid::DEAD_LOCK_PID,"driver_entry_start":1,"driver_end":{"state":"completed"},"helper_end":{"state":"completed"},"observation_end":"completed","observer_state":"not-started","observer_end":{"state":"not-started","socket":{"state":"not-applicable"}},"settlement_uncertain":false,"reaping":{"state":"verified-empty","container_payload":{"state":"absent"}},"readback_end":"settle-evidence: old refusal","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"work","phase":"failed"}]})
-    }
-
     fn fail_completed_round(plan: &crate::plan::Plan, record: &mut Value) {
         let root = plan.driver_dir.parent().expect("runs root");
         let path = super::super::reservation_path(root, "R");
@@ -4785,90 +5012,6 @@ esac
         rounds::check_identity(&plan, &saved).expect("recorded thread");
         assert_resume_owes_no_choice(&plan, &saved);
         assert_first_recovered_report(&fixture, &plan, &request, &saved, &settled, &preview);
-    }
-
-    /// ´test:unit:settle-rejects-live-driver-and-already-settled-round´
-    #[test]
-    fn settle_rejects_live_driver_and_already_settled_round() {
-        for worker in [3000_u32, 3001] {
-            let record = failed_record(worker);
-            assert_eq!(
-                recovery_basis(&record, "work", |_, _| ProcessPresence::Present)
-                    .expect_err("live driver")
-                    .kind,
-                "settle-live-refusal"
-            );
-            let mut settled = record.clone();
-            settled["phase"] = json!("settled");
-            settled["rounds"][0]["phase"] = json!("settled");
-            assert_eq!(
-                recovery_basis(&settled, "work", |_, _| ProcessPresence::Absent)
-                    .expect_err("already settled")
-                    .kind,
-                "settle-state-refusal"
-            );
-            let mut incomplete = record;
-            incomplete["observation_end"] = json!("refused");
-            assert_eq!(
-                recovery_basis(&incomplete, "work", |_, _| ProcessPresence::Absent)
-                    .expect_err("other failed evidence")
-                    .kind,
-                "settle-state-refusal"
-            );
-            incomplete["observation_end"] = json!("completed");
-            for (field, value) in [
-                ("settlement_uncertain", json!(true)),
-                ("observer_state", json!("failed")),
-                (
-                    "observer_end",
-                    json!({"state":"not-started","socket":{"state":"uncertain"}}),
-                ),
-            ] {
-                let mut changed = incomplete.clone();
-                changed[field] = value;
-                assert_eq!(
-                    recovery_basis(&changed, "work", |_, _| ProcessPresence::Absent)
-                        .expect_err("observer is not settled")
-                        .kind,
-                    "settle-state-refusal"
-                );
-            }
-            let mut observed = incomplete;
-            observed["observer_state"] = json!("ended");
-            observed["observer_end"] = json!({"state":"stopped","socket":{"state":"removed"}});
-            recovery_basis(&observed, "work", |_, _| ProcessPresence::Absent)
-                .expect("stopped observer and removed socket");
-            observed["observer_end"]["socket"]["state"] = json!("pending");
-            assert_eq!(
-                recovery_basis(&observed, "work", |_, _| ProcessPresence::Absent)
-                    .expect_err("observer socket is pending")
-                    .kind,
-                "settle-state-refusal"
-            );
-        }
-    }
-
-    /// ´test:unit:settle-requires-named-round-and-preview-digest´
-    #[test]
-    fn settle_requires_named_round_and_preview_digest() {
-        let words = ["alpha", "R", "--round", "work", "--dry-run"].map(str::to_owned);
-        assert!(SettleRequest::parse(&words).expect("preview").dry_run);
-        let changing = ["alpha", "R", "--round", "work"].map(str::to_owned);
-        assert_eq!(
-            SettleRequest::parse(&changing)
-                .expect_err("missing digest")
-                .kind,
-            "settle-usage"
-        );
-        let wrong = ["alpha", "R", "--round", "other", "--dry-run"].map(str::to_owned);
-        assert_eq!(
-            recovery_basis(&failed_record(3001), &wrong[3], |_, _| {
-                ProcessPresence::Absent
-            })
-            .expect_err("wrong round")
-            .kind,
-            "settle-state-refusal"
-        );
     }
 
     /// ´test:unit:settle-missing-outbox-refuses-without-creating-evidence´

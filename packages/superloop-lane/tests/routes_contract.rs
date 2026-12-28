@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 

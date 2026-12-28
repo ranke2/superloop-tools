@@ -1,5 +1,7 @@
 //! End-to-end contract tests use only an injected Claude executable and synthetic clocks.
 
+#![cfg(unix)]
+
 mod support;
 
 /// Both installed backend entries answer the reserved query before setup.

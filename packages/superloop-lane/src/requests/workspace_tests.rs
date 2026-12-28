@@ -1,11 +1,17 @@
 //! Reader-before-writer acceptance for workspace custody.
+//!
+//! The tests for Unix alone bind a request to its run. The Windows door refuses that,
+//! because no run record of its host names a worker.
+#[cfg(windows)]
+use super::rewrite::windows_tests::Fixture;
+#[cfg(unix)]
 use super::tests::Fixture;
 use crate::requests::{DoorRecord, Mode, tests::waiting};
 use execute_command::door_record::DoorProjection;
 use execute_command::workspace::{Envelope, Grant, WorkspaceEffect, canonical_digest, learned_key};
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt as _;
+use std::fs;
+use std::path::PathBuf;
 
 fn detail() -> Value {
     let grant=Grant::decode(json!({"schema":1,"loop":"alpha","run":"R","node":"fixture-node","workspace":"/work/R","baseline_env":[["PATH","/usr/bin"]],"resources":{},"shells":["/bin/sh"],"quick_policy_digest":"a".repeat(64),"blacklist_digest":"b".repeat(64),"executor_protocol":1})).unwrap();
@@ -736,7 +742,11 @@ fn workspace_record_seven_is_strict_and_six_is_unchanged() {
     detail["tree_clean"] = json!(true);
     assert!(WorkspaceEffect::decode(detail, "compute", "alpha", "R").is_err());
 }
+/// Custody of two runs beside the folder of a stopped door.
+#[cfg(unix)]
 fn prepared_fixture() -> Fixture {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let fixture = Fixture::new();
     let socket = fixture.home.join("socket");
     let door = socket.join("door");
@@ -750,10 +760,56 @@ fn prepared_fixture() -> Fixture {
     fixture
 }
 
+/// Custody of two runs beside the folder of a stopped door.
+#[cfg(windows)]
+fn prepared_fixture() -> Fixture {
+    use crate::pinned::fixtures::{file, folder, private};
+
+    let fixture = Fixture::new();
+    for run in [".launch-R", ".launch-S"] {
+        folder(&fixture.runs, run, &private());
+    }
+    let root = fixture.runs.parent().expect("fixture root");
+    let socket = folder(root, "socket", &private());
+    folder(&socket, "door", &private());
+    let settings = format!("socket_dir = {}\n", json!(socket));
+    file(
+        &fixture.state,
+        "workers.toml",
+        &private(),
+        settings.as_bytes(),
+    );
+    fixture
+}
+
+#[cfg(windows)]
+impl Fixture {
+    /// A view of the held roots under the floor that a registry row without one declares.
+    fn store(&self) -> super::Store {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_mins(10);
+        let mut store = self.store.for_request(deadline).expect("store view");
+        store.floor = Mode::Audit;
+        store
+    }
+}
+
+/// The folders of the runs and of the loop's request state.
+#[cfg(unix)]
+fn roots(fixture: &Fixture) -> [PathBuf; 2] {
+    ["runs", ".config/loops/alpha"].map(|name| fixture.home.join(name))
+}
+
+/// The folders of the runs and of the loop's request state.
+#[cfg(windows)]
+fn roots(fixture: &Fixture) -> [PathBuf; 2] {
+    [fixture.runs.clone(), fixture.state.clone()]
+}
+
+#[cfg(unix)]
 fn custodied_request(fixture: &Fixture, envelope: &Envelope) -> crate::door::WorkspaceRequest {
     use crate::door::{Registration, Scope};
     let runs = fixture.home.join("runs");
-    let held = File::open(&runs).expect("held runs").into();
+    let held = fs::File::open(&runs).expect("held runs").into();
     let registration = Registration {
         loop_name: "alpha".into(),
         run: "R".into(),
@@ -779,6 +835,7 @@ fn custodied_request(fixture: &Fixture, envelope: &Envelope) -> crate::door::Wor
 }
 
 /// ´test:unit:workspace-caller-files-exact-pending-schema-seven-intent´
+#[cfg(unix)]
 #[test]
 fn workspace_caller_files_exact_pending_schema_seven_intent() {
     let fixture = prepared_fixture();
@@ -1022,6 +1079,7 @@ fn workspace_judgement_input_refused_on_unjudged_intent() {
 }
 
 /// ´test:unit:workspace-unanswered-miss-follows-door-mode´
+#[cfg(unix)]
 #[test]
 fn workspace_unanswered_miss_follows_door_mode() {
     use execute_command::policy::DoorMode;
@@ -1042,6 +1100,7 @@ fn workspace_unanswered_miss_follows_door_mode() {
 }
 
 /// ´test:unit:workspace-agent-input-uses-the-existing-door-call-envelope´
+#[cfg(unix)]
 #[test]
 fn workspace_agent_input_uses_the_existing_door_call_envelope() {
     let fixture = prepared_fixture();
@@ -1061,6 +1120,7 @@ fn workspace_agent_input_uses_the_existing_door_call_envelope() {
 }
 
 /// ´test:unit:workspace-judgement-allowance-refuses-envelope-replays´
+#[cfg(unix)]
 #[test]
 fn workspace_judgement_allowance_refuses_envelope_replays() {
     let fixture = prepared_fixture();
@@ -1112,6 +1172,7 @@ fn workspace_judgement_allowance_refuses_envelope_replays() {
 }
 
 /// ´test:unit:workspace-judgement-allowance-refuses-changed-shell-text´
+#[cfg(unix)]
 #[test]
 fn workspace_judgement_allowance_refuses_changed_shell_text() {
     let fixture = prepared_fixture();
@@ -1139,6 +1200,7 @@ fn workspace_judgement_allowance_refuses_changed_shell_text() {
 }
 
 /// ´test:unit:workspace-judgement-allowance-needs-stored-agent-allow-without-loop-refusal´
+#[cfg(unix)]
 #[test]
 fn workspace_judgement_allowance_needs_stored_agent_allow_without_loop_refusal() {
     let fixture = prepared_fixture();
@@ -1168,6 +1230,7 @@ fn workspace_judgement_allowance_needs_stored_agent_allow_without_loop_refusal()
 }
 
 /// ´test:unit:workspace-learned-allowance-comes-from-the-store-lookup´
+#[cfg(unix)]
 #[test]
 fn workspace_learned_allowance_comes_from_the_store_lookup() {
     let fixture = prepared_fixture();
@@ -1213,6 +1276,7 @@ fn workspace_learned_allowance_comes_from_the_store_lookup() {
 }
 
 /// ´test:unit:workspace-learned-refusal-reaches-door-disposition´
+#[cfg(unix)]
 #[test]
 fn workspace_learned_refusal_reaches_door_disposition() {
     use execute_command::policy::DoorMode;
@@ -1252,6 +1316,7 @@ fn workspace_learned_refusal_reaches_door_disposition() {
 }
 
 /// ´test:unit:workspace-allow-intent-reads-unpublished-request-state´
+#[cfg(unix)]
 #[test]
 fn workspace_allow_intent_reads_unpublished_request_state() {
     let fixture = prepared_fixture();
@@ -1297,7 +1362,8 @@ fn workspace_schema_seven_survives_rewrite_and_index_rebuild() {
         .file(DoorRecord::decode(row.clone()).unwrap())
         .unwrap();
     store.file(waiting("S", "2b", 3000, Mode::Audit)).unwrap();
-    let path = fixture.home.join("runs/.launch-R/door-requests.json");
+    let [runs, state] = roots(&fixture);
+    let path = runs.join(".launch-R/door-requests.json");
     let before = fs::read(&path).unwrap();
     let preview = store.rewrite(None).unwrap();
     assert_eq!(preview["changed"], 0);
@@ -1308,10 +1374,8 @@ fn workspace_schema_seven_survives_rewrite_and_index_rebuild() {
     assert_eq!(store.request("R:1a").unwrap().into_value(), row);
     let status = store.learned_status();
     assert_eq!(status["state"], "current");
-    let index: Value = serde_json::from_slice(
-        &fs::read(fixture.home.join(".config/loops/alpha/door-learned.json")).unwrap(),
-    )
-    .unwrap();
+    let index: Value =
+        serde_json::from_slice(&fs::read(state.join("door-learned.json")).unwrap()).unwrap();
     let key = json!(["compute", "compute-workspace", row["shape_key"]]).to_string();
     assert!(index["groups"][&key].is_object());
     assert!(
@@ -1411,7 +1475,8 @@ fn workspace_preflight_reader_preserves_bounded_wire_evidence() {
     store
         .file(DoorRecord::decode(row.clone()).unwrap())
         .unwrap();
-    let path = fixture.home.join("runs/.launch-R/door-requests.json");
+    let [runs, _] = roots(&fixture);
+    let path = runs.join(".launch-R/door-requests.json");
     let before = fs::read(&path).unwrap();
     let preview = store.rewrite(None).unwrap();
     assert_eq!(preview["changed"], 0);
@@ -1519,6 +1584,7 @@ fn workspace_preflight_reader_bounds_truncated_evidence() {
 }
 
 /// ´test:unit:workspace-claim-checks-own-mode-ground-before-start´
+#[cfg(unix)]
 #[test]
 fn workspace_claim_checks_own_mode_ground_before_start() {
     use crate::requests::modes::ModeTarget;
@@ -1572,6 +1638,7 @@ fn workspace_claim_checks_own_mode_ground_before_start() {
 }
 
 /// ´test:unit:workspace-waiting-claim-moves-state-once-under-the-store-lock´
+#[cfg(unix)]
 #[test]
 fn workspace_waiting_claim_moves_state_once_under_the_store_lock() {
     let fixture = prepared_fixture();
@@ -1591,6 +1658,7 @@ fn workspace_waiting_claim_moves_state_once_under_the_store_lock() {
 }
 
 /// ´test:unit:workspace-claim-reads-owner-label-under-the-lock´
+#[cfg(unix)]
 #[test]
 fn workspace_claim_reads_owner_label_under_the_lock() {
     let fixture = prepared_fixture();
@@ -1635,4 +1703,43 @@ fn workspace_claim_reads_owner_label_under_the_lock() {
             .kind,
         "door-workspace-context-differs"
     );
+}
+
+/// The label of a workspace request answers the lookup for its context alone.
+///
+/// ´test:unit:windows-workspace-label-answers-the-learned-lookup´
+#[cfg(windows)]
+#[test]
+fn windows_workspace_label_answers_the_learned_lookup() {
+    for treatment in ["allow", "refuse"] {
+        let fixture = prepared_fixture();
+        let store = fixture.store();
+        let envelope: Envelope = serde_json::from_value(detail()["envelope"].clone()).unwrap();
+        let shape = |row: &DoorRecord| row.value()["shape_key"].as_str().unwrap().to_owned();
+        let lookup = |shape: &str| store.learned_judgement("compute", "compute-workspace", shape);
+        let recorded = approved_record(&store, "R:1a", &envelope);
+        assert_eq!(recorded.value()["would_do"]["decision"], "allow");
+        let (before, _, _) = lookup(&shape(&recorded)).expect("unanswered lookup");
+        assert_ne!(before["decision"], treatment);
+
+        store
+            .triage(
+                "R",
+                &[json!({"id":"R:1a","action":"adjudicate",
+                    "treatment":treatment,"reason":"fictional reviewed decision"})],
+                "superloop",
+                "2",
+            )
+            .expect("protected label");
+        let (decision, evidence, _) = lookup(&shape(&recorded)).expect("label lookup");
+        assert_eq!(decision["decision"], treatment);
+        assert_eq!(evidence["request_ids"], json!(["R:1a"]));
+
+        let mut other = envelope;
+        other.cwd.push("other".into());
+        let recorded = approved_record(&store, "R:2b", &other);
+        let (decision, evidence, _) = lookup(&shape(&recorded)).expect("other context");
+        assert_ne!(decision["decision"], treatment);
+        assert!(evidence.is_null());
+    }
 }

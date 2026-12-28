@@ -1,14 +1,19 @@
 //! Owner-selected door authority for an existing boxed run.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{LaneError, Path, Value, valid_run_name};
 
 const HISTORY: usize = 64;
+#[cfg(unix)]
 const ROUTE_REMEDY: &str = "a work scope needs the loop's compute route: place door-compute-registration.json beside door-key in the loop configuration as proto:superlooplane:registered-ssh-transport describes, then repeat a dry-run preview";
 
 fn refusal(kind: &'static str, detail: impl Into<String>) -> LaneError {
     LaneError::input(kind, detail)
 }
 
+#[cfg(unix)]
 fn route_refusal(detail: &str) -> LaneError {
     refusal("door-scope-route", format!("{detail}; {ROUTE_REMEDY}"))
 }
@@ -113,6 +118,7 @@ fn history(record: &Value) -> Result<(Vec<Value>, u64), LaneError> {
     Ok((rows, omitted))
 }
 
+#[cfg(unix)]
 fn eligible(
     record: &Value,
     request: &Request,
@@ -199,12 +205,14 @@ fn eligible(
     Ok(())
 }
 
+#[cfg(unix)]
 fn plan(request: &Request, bytes: &[u8], from: &str) -> Value {
     json!({"schema":1,"command":"set-door-scope","loop":request.loop_name,"run":request.run,
         "from":from,"to":request.target.name(),
         "before_sha256":retire::absences::hash(bytes),"before_bytes":bytes.len()})
 }
 
+#[cfg(unix)]
 fn no_pending_rewrite(root: &Path, request: &Request) -> Result<(), LaneError> {
     if let Some(rewrite) =
         census::pending_record_rewrites(root, &request.loop_name, &request.run)?.first()
@@ -224,9 +232,22 @@ fn no_pending_rewrite(root: &Path, request: &Request) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// Refuse the change of a scope that no run has: a Windows plan refuses an installed
+/// door, so no record names a door route that a scope could apply to.
+/// # Errors
+/// Always refuses, before a path is opened.
+#[cfg(windows)]
+pub fn run(_owner_home: &Path, _request: &Request) -> Result<Value, LaneError> {
+    Err(crate::host_refusal::refused(
+        "set-door-scope",
+        "a verified door installation",
+    ))
+}
+
 /// Preview or apply the loop owner's change of one protected run's door scope.
 /// # Errors
 /// Refuses an unsafe run, a conflicting phase, stale digest or oversized record.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)] // One lock scope and publication keep the preview and apply transaction together.
 pub fn run(owner_home: &Path, request: &Request) -> Result<Value, LaneError> {
     let started = Instant::now();
@@ -333,6 +354,7 @@ pub fn run(owner_home: &Path, request: &Request) -> Result<Value, LaneError> {
     )
 }
 
+#[cfg(unix)]
 fn work_prerequisites(request: &Request, config: &Path, owner: u32) -> Result<Value, LaneError> {
     if request.target != crate::door::Scope::Work {
         return Ok(json!([]));
@@ -361,9 +383,85 @@ fn work_prerequisites(request: &Request, config: &Path, owner: u32) -> Result<Va
     ]))
 }
 
+#[cfg(unix)]
 pub(super) fn work_route(config: &Path, loop_name: &str, owner: u32) -> Result<Value, LaneError> {
     let held = File::open(config)
         .map_err(|error| route_refusal(&format!("{}: {error}", config.display())))?;
     crate::door::registered_route(&held, config, loop_name, owner)
         .map_err(|error| route_refusal(&error.line()))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn parse(words: &[&str]) -> Result<Request, LaneError> {
+        Request::parse(&words.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    /// # Panics
+    /// Panics if a malformed request reaches the host refusal, or a well-formed one has
+    /// an effect.
+    /// ´test:unit:windows-door-scope-checks-its-request-and-refuses´
+    #[test]
+    fn windows_door_scope_checks_its_request_and_refuses() {
+        let digest = "a".repeat(64);
+        let upper = "A".repeat(64);
+        for (words, kind) in [
+            (&["alpha", "R"][..], "door-scope-usage"),
+            (&["alpha", "R", "--to", "work"], "door-scope-usage"),
+            (
+                &["alpha", "R", "--to", "work", "--expect-digest", &upper],
+                "door-scope-usage",
+            ),
+            (
+                &["../alpha", "R", "--to", "work", "--dry-run"],
+                "door-scope-loop",
+            ),
+            (
+                &["alpha", r"R\S", "--to", "work", "--dry-run"],
+                "door-scope-run",
+            ),
+            (
+                &["alpha", "R", "--to", "all", "--dry-run"],
+                "door-scope-target",
+            ),
+        ] {
+            let error = parse(words).expect_err("malformed request");
+            assert_eq!((error.status, error.kind), (2, kind), "{words:?}");
+        }
+        let home = tempfile::tempdir().expect("owner home");
+        for words in [
+            &["alpha", "R", "--to", "review", "--dry-run"][..],
+            &["alpha", "R", "--to", "work", "--expect-digest", &digest],
+        ] {
+            let request = parse(words).expect("well-formed request");
+            let error = run(home.path(), &request).expect_err("no door");
+            assert_eq!(error.status, 2);
+            assert_eq!(
+                error.line(),
+                "host-unsupported: set-door-scope requires a verified door installation"
+            );
+        }
+        assert_eq!(std::fs::read_dir(home.path()).expect("home").count(), 0);
+    }
+
+    /// ´test:unit:windows-door-scope-history-refuses-malformed-rows´
+    #[test]
+    fn windows_door_scope_history_refuses_malformed_rows() {
+        let row = json!({"member":"door_scope","from":"review","to":"work","at_unix_ns":1,
+            "command":"set-door-scope","preview_sha256":"a".repeat(64)});
+        let record = json!({"door_scope":"work","door_scope_history":[row]});
+        assert_eq!(current_scope(&record).expect("scope"), "work");
+        assert_eq!(history(&record).expect("history").0.len(), 1);
+        assert_eq!(history(&json!({})).expect("absent history"), (vec![], 0));
+        assert!(current_scope(&json!({"door_scope":"all"})).is_err());
+        let mut changed = record;
+        changed["door_scope_history"][0]["to"] = json!("all");
+        assert!(history(&changed).is_err());
+        let long = json!({"door_scope_history":vec![row; HISTORY + 1]});
+        assert!(history(&long).is_err());
+    }
 }

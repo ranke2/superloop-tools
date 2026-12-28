@@ -1,18 +1,38 @@
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Instant;
 
 use superloop_lane::error::LaneError;
+use superloop_lane::launch;
+#[cfg(unix)]
 use superloop_lane::{
-    build, caller_home, container_helper, home, install, install_door, install_private, launch,
-    load_plan, prepare, repair, requests,
+    build, caller_home, container_helper, home, install, install_door, install_private, load_plan,
+    prepare, repair, requests,
 };
+
+#[cfg(windows)]
+mod main_windows;
 
 const USAGE_TEMPLATE: &str = "usage: superloop-lane {wait LOOP [--timeout 7080s] [--bridge]|waits LOOP [--summary]|later LOOP LANE WORKER STEP 30m|seen LOOP LANE [WORKER] STEP [--confirm-uncertain]|seen LOOP KEY --confirm-uncertain|close LOOP LANE [WORKER] STEP|close LOOP KEY|placement {prepare|inventory|census} ARGS|bound-roots --runs-root DIR PATH [PATH...]|render-routes --registry FILE --loop LOOP --owner-home PATH --output DIR|gateway {register|deregister|status|check-request|migrate-proposals|serve} ARGS|launch --host LOOP RUN HOST-ARGS...|prepare-signin-home --backend codex LOOP [--charter PATH] [--nodes NAMES] [--reconcile {--dry-run|--expect-digest HEX}]|prepare-signin-home --backend claude LOOP [--reconcile|--move-from DIR|--pool-inventory FILE|--pool-rollback-bound FILE] {--dry-run|--expect-digest HEX} [--reopen]|check-signin-home --backend claude --all|check-signin-home --backend codex LOOP [--charter PATH] [--nodes NAMES]|driver {start|resume} --backend {claude|codex|agy} ARGS|driver status RUN|pool-state [--backend codex] LOOP|driver follow RUN [--save-offset]|prepare LOOP [--dry-run]|plan LOOP RUN|make-home LOOP RUN --letter FILE|launch LOOP RUN {--letter FILE|--round STEP} [--budget SECONDS] (per round, default 3600 seconds, not inherited from dispatch) [--fresh-thread|--resume-thread] [--backend {codex|claude}] [--model MODEL] [--effort EFFORT] [--door-scope {work|review}] [--dry-run] [--expect-digest HEX] [--compute-workspace JSON] [--observe] [--proxy-bin FILE]|set-door-scope LOOP RUN --to {work|review} {--dry-run|--expect-digest HEX}|launch LOOP RUN --repin-door {--dry-run|--expect-digest HEX}|read-launch-report LOOP RUN [--round STEP]|rewrite-launch-reports LOOP [--dry-run]|settle LOOP RUN --round STEP {--dry-run|--expect-digest HEX}|checkpoint LOOP RUN [--dry-run]|checkout LOOP RUN --repo REPO --into DIR [--dry-run]|harvest LOOP RUN --gate-object HEX [--dry-run]|mark-imported LOOP RUN --object HEX|bind-mail|bind-reply LOOP RUN --step STEP --delivery UTC_INSTANT|follow LOOP RUN [--round STEP] [--round-only]|rotate LOOP RUN [--dry-run] [--expect-digest HEX] [--force REASON] [--next FILE]|census LOOP [--mail-migration]|census rewrite LOOP RUN {--dry-run|--expect-digest HEX}|census rewrite-replies LOOP {--dry-run|--expect-digest HEX}|pause LOOP|resume LOOP|exercise LOOP [--backend {codex|claude}] [--dry-run]|exercise LOOP --run RUN --case {context-use|harvest|run-identity|home-layout|mounts|rotation|resources|reaping|network|door-shape|door-attribution|door-extensions|door-audit|door-allow|door-enforce|door-agent}|network-evidence LOOP RUN < HOST-OBSERVATION.json|retire LOOP RUN [--confirm-uncertain] [--dry-run|--expect-digest HEX]|retire LOOP RUN --node [--dry-run|--expect-digest HEX]|retire LOOP --generations [--dry-run]|retire rewrite-node LOOP {--dry-run|--expect-digest HEX} [--full-plan]|record-hosts LOOP RUN {--list|--host HOST [--host HOST...]} [--dry-run]|build LOOP --base-image REF --codex-bin FILE --codex-host-bin FILE --codex-version VERSION --codex-sha256 HEX --codex-host-sha256 HEX --codex-source URL [--podman-bin FILE] [--template-dir DIR] [--dry-run]|install [--pilot [--refresh-proxy]] LOOP [--dry-run] [--podman-bin FILE] [--data-dir DIR] [--proxy-bin FILE] [--unit-dir DIR]|install --pilot LOOP --move-proxy {--dry-run|--expect-digest HEX} [--proxy-bin FILE]|register-door-node LOOP --alias ALIAS --node NODE --address ADDRESS --port PORT --user USER --host-key KEY {--dry-run|--expect-digest HEX}|install-door LOOP [--dry-run] [--podman-bin FILE]|workspace-digests LOOP|repair LOOP [--dry-run]|requests {<REQUESTS_USAGE>}|--help|--version}\nexercise LOOP --run RUN --case door-attribution requires a started run before settle\nhost model: fresh Codex requires -m MODEL or -m series:NAME from its local catalogue; resumes accept the recorded model or original spelling, omission, or -m change:MODEL for an explicit replacement\nrepin-door: only boxed runs with a registered door can be re-pinned; otherwise repin-door: this run has no door\nsettle: --expect-digest takes the dry run JSON field preview_sha256 (the recorded preview digest)";
 
 static USAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    USAGE_TEMPLATE.replace("<REQUESTS_USAGE>", requests::commands::REQUESTS_USAGE)
+    let usage = USAGE_TEMPLATE.replace(
+        "<REQUESTS_USAGE>",
+        superloop_lane::shared_names::REQUESTS_USAGE,
+    );
+    // User units run the services on Linux, so only a Windows host has this command.
+    #[cfg(windows)]
+    let usage = usage.replace(
+        "|repair LOOP [",
+        "|supervise {start|status|stop} LOOP|repair LOOP [",
+    );
+    usage
 });
 
 fn print_launch_report(
@@ -50,6 +70,7 @@ fn parse_follow_options(rest: &[String]) -> Result<(Option<&str>, bool), LaneErr
     Ok((round, round_only))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn bind_private_launch_args<'a>(
     args: &'a [String],
@@ -216,6 +237,7 @@ fn bind_private_launch_args<'a>(
     Ok((body, Some(guard)))
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn run(args: &[String]) -> Result<i32, LaneError> {
     if args.first().is_some_and(|word| {
@@ -1055,6 +1077,7 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
     Ok(0)
 }
 
+#[cfg(unix)]
 fn claude_provider_entry(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
     let result = match raw {
         [_, request, _loop_name] if request == "prepare" => {
@@ -1157,6 +1180,7 @@ fn claude_provider_entry(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn claude_provider_error(error: &LaneError, pool_request: bool) -> std::process::ExitCode {
     let (status, report) = claude_provider_error_report(error, pool_request);
     if let Some(report) = report {
@@ -1166,6 +1190,7 @@ fn claude_provider_error(error: &LaneError, pool_request: bool) -> std::process:
     std::process::ExitCode::from(status)
 }
 
+#[cfg(unix)]
 fn claude_provider_error_report(
     error: &LaneError,
     pool_request: bool,
@@ -1188,6 +1213,7 @@ fn claude_provider_error_report(
     (status, report)
 }
 
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     superloop_machine_output::version_or_exit(
         "superloop-lane",
@@ -1264,10 +1290,22 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Answer version and help; every command with an effect refuses by name.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    superloop_machine_output::version_or_exit(
+        "superloop-lane",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("SUPERLOOP_TOOLS_COMMIT"),
+    );
+    main_windows::run()
+}
+
 fn refusal_line(error: &LaneError, wall_seconds: f64) -> String {
     format!("{} wall_seconds={wall_seconds:.6}", error.line())
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     /// # Panics

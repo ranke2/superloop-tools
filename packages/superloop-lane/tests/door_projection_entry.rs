@@ -1,5 +1,7 @@
 //! Exercise the entered access-only receiver without a vendor or live sign-in.
 
+#![cfg(unix)]
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write as _;

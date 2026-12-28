@@ -76,7 +76,7 @@ pub(crate) fn reconcile_run(
     plan: &crate::plan::Plan,
     run: &str,
     _owner_home: &Path,
-    owner_uid: u32,
+    owner_uid: crate::account::Account,
     _publish: bool,
 ) -> Result<(Value, Vec<Value>), LaneError> {
     let root = plan
@@ -108,7 +108,9 @@ pub(crate) fn reconcile_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     /// ´test:unit:stop-declaration-is-bounded-and-explicit´
@@ -140,6 +142,7 @@ mod tests {
     }
 
     /// ´test:unit:legacy-reservation-schema-refuses-without-reading-its-mailbox´
+    #[cfg(unix)]
     #[test]
     fn legacy_reservation_schema_refuses_without_reading_its_mailbox() {
         let root = tempfile::tempdir_in("/tmp").expect("fixture");

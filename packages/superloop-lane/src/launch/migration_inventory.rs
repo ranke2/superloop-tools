@@ -1,5 +1,12 @@
 //! Derive migration sources from protected boxed-run history, never driver listings.
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{BTreeSet, LaneError, Path, Value, json, valid_run_name};
+#[cfg(windows)]
+use crate::host_refusal::{detail, refused};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError, identity};
 
 fn refusal(reason: impl Into<String>) -> LaneError {
     LaneError::input("mail-migration-inventory", reason)
@@ -10,6 +17,7 @@ fn path(value: &Value) -> Result<&Path, LaneError> {
         .map(Path::new)
         .ok_or_else(|| refusal("recorded path is absent"))
 }
+#[cfg(unix)]
 fn observation(path: &Path) -> Result<Value, LaneError> {
     match fs::symlink_metadata(path) {
         Ok(info) => {
@@ -29,6 +37,35 @@ fn observation(path: &Path) -> Result<Value, LaneError> {
         Err(error) => Err(refusal(format!("{}: {error}", path.display()))),
     }
 }
+/// Observe one home without following a link. The identity of the folder takes the place
+/// of device and inode; no account is recorded.
+#[cfg(windows)]
+fn observation(path: &Path) -> Result<Value, LaneError> {
+    use std::os::windows::io::AsHandle as _;
+    match Dir::open_root_with(path, Access::Traverse) {
+        Ok(found) => {
+            let found = identity(found.as_handle())
+                .map_err(|error| refusal(format!("{}: {}", path.display(), detail(&error))))?;
+            Ok(json!({"path":path,"present":true,"file":found.to_string()}))
+        }
+        Err(DirError::NotFound) => Ok(json!({"path":path,"present":false})),
+        Err(DirError::KindMismatch | DirError::LinkRefused(_)) => Err(refusal(format!(
+            "{} is not a real home directory",
+            path.display()
+        ))),
+        Err(error) => Err(refusal(format!("{}: {}", path.display(), detail(&error)))),
+    }
+}
+/// Refuse a retired home. Its name on Linux carries the inode as witness of the rename,
+/// and no retirement on this host defines a name.
+#[cfg(windows)]
+fn retained_home(_home: &Path, _run: &str, _pair: &Value) -> Result<Value, LaneError> {
+    Err(refused(
+        "mail migration inventory",
+        "a retirement that names the retired home",
+    ))
+}
+#[cfg(unix)]
 fn retained_home(home: &Path, run: &str, pair: &Value) -> Result<Value, LaneError> {
     let target = path(&pair["target"])?;
     let observed = observation(target)?;
@@ -171,6 +208,7 @@ mod tests {
     use super::*;
     /// ´claim:superlooplane:migration-inventory-retains-every-home-generation-and-excludes-driver-evidence´
     /// ´test:unit:migration-inventory-retains-every-home-generation-and-excludes-driver-evidence´
+    #[cfg(unix)]
     #[test]
     fn migration_inventory_retains_every_home_generation_and_excludes_driver_evidence() {
         let fixture = tempfile::tempdir().expect("fixture");
@@ -212,5 +250,39 @@ mod tests {
             row(owner, &root, "alpha", &root.join("record"), &active).expect("active evidence")["reconciliation_refusals"],
             json!([])
         );
+    }
+
+    /// ´test:unit:windows-migration-inventory-names-present-absent-and-linked-homes´
+    #[cfg(windows)]
+    #[test]
+    fn windows_migration_inventory_names_present_absent_and_linked_homes() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let owner = fixture.path();
+        let root = owner.join("runs");
+        let parent = owner.join(".cache/tmp");
+        std::fs::create_dir_all(&parent).expect("cache");
+        let home = parent.join("lane-alpha-r");
+        let mut record =
+            json!({"run":"r","phase":"settled","plan":{"home":home,"driver_dir":root.join("r")}});
+        let observe = |record: &Value| row(owner, &root, "alpha", &root.join("record"), record);
+        assert_eq!(
+            observe(&record).expect("absent home")["homes"][0]["present"],
+            false
+        );
+        std::fs::create_dir(&home).expect("home");
+        let found = observe(&record).expect("present home");
+        assert_eq!(found["homes"][0]["present"], true);
+        assert!(found["homes"][0]["file"].is_string());
+        std::fs::remove_dir(&home).expect("remove home");
+        crate::pinned::fixtures::junction(&home, owner);
+        assert_eq!(
+            observe(&record).expect_err("a link").kind,
+            "mail-migration-inventory"
+        );
+        record["phase"] = json!("retired");
+        record["current_retirement"] =
+            json!({"planned_paths":[{"source":home,"target":parent.join(".retired-r-1-1-1")}]});
+        let error = observe(&record).expect_err("a retired home");
+        assert_eq!((error.status, error.kind), (2, "host-unsupported"));
     }
 }

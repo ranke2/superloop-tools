@@ -1,6 +1,13 @@
 //! Durable driver commands kept separate from the box command grammar.
 
 #[path = "../../../lane-lifecycle/src/monitor_lock.rs"]
+#[cfg_attr(
+    windows,
+    allow(
+        unused_imports,
+        reason = "only the backend drivers use the single lock names"
+    )
+)]
 pub(crate) mod monitor_lock;
 
 pub mod agy;
@@ -78,15 +85,18 @@ fn establish_priority(runs_root: Option<&Path>) {
 }
 
 /// Dispatch one public driver command without changing the box command grammar.
+///
+/// The action, the backend option and the resume thread are checked alike on
+/// both platforms; the action itself runs or refuses per platform.
 pub fn command(arguments: &[OsString]) -> ExitCode {
     let Some((action, rest)) = arguments.split_first() else {
         return usage();
     };
     if action == "status" {
-        return status::command(rest.to_vec());
+        return status_command(rest);
     }
     if action == "follow" {
-        return follow::command(rest.to_vec());
+        return follow_command(rest);
     }
     if action != "start" && action != "resume" {
         return usage();
@@ -98,19 +108,46 @@ pub fn command(arguments: &[OsString]) -> ExitCode {
         return usage();
     }
     if action == "resume"
-        && !arguments.iter().any(|word| {
-            use std::os::unix::ffi::OsStrExt as _;
-            word.as_bytes().starts_with(b"-r")
-        })
+        && !arguments
+            .iter()
+            .any(|word| word.as_encoded_bytes().starts_with(b"-r"))
     {
         return usage();
     }
-    match backend.to_str() {
-        Some("claude") => claude::command(arguments.to_vec()),
-        Some("codex") => codex::command(arguments.to_vec()),
-        Some("agy") => agy::command(arguments.to_vec()),
-        _ => usage(),
+    let backend = match backend.to_str() {
+        Some("claude") => Backend::Claude,
+        Some("codex") => Backend::Codex,
+        Some("agy") => Backend::Agy,
+        _ => return usage(),
+    };
+    backend_command(backend, arguments)
+}
+
+/// A backend named by a well-formed `start` or `resume`.
+#[derive(Clone, Copy)]
+enum Backend {
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Run the selected backend driver, which reads the action from its operands.
+fn backend_command(backend: Backend, arguments: &[OsString]) -> ExitCode {
+    match backend {
+        Backend::Claude => claude::command(arguments.to_vec()),
+        Backend::Codex => codex::command(arguments.to_vec()),
+        Backend::Agy => agy::command(arguments.to_vec()),
     }
+}
+
+/// Report a recorded driver from its process evidence.
+fn status_command(arguments: &[OsString]) -> ExitCode {
+    status::command(arguments.to_vec())
+}
+
+/// Follow the evidence of a run directory.
+fn follow_command(arguments: &[OsString]) -> ExitCode {
+    follow::command(arguments.to_vec())
 }
 
 fn usage() -> ExitCode {
@@ -124,6 +161,7 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use std::fs;

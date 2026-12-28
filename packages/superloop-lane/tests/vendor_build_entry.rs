@@ -1,5 +1,7 @@
 //! Vendor image fixtures enter through the production lane executable.
 
+#![cfg(unix)]
+
 #[path = "support/vendor_fixture.rs"]
 mod vendor_fixture;
 use serde_json::{Value, json};

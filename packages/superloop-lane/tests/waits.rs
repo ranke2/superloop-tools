@@ -1,4 +1,5 @@
 //! Public host waits against real driver output, using the existing Codex oracle.
+#![cfg(unix)]
 
 #[path = "driver_codex/support/mod.rs"]
 #[allow(dead_code)]

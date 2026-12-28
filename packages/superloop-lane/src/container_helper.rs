@@ -1,33 +1,61 @@
 //! The namespace owner's fixed container start and bounded stream channel.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 use crate::build;
+#[cfg(unix)]
+use crate::caller_home;
 use crate::error::LaneError;
+#[cfg(unix)]
 use crate::launch::{
     check_mount_roots, check_pins, image_check_with_environment, private_podman_environment,
-    publish_reservation, read_reservation, reservation_path,
 };
+use crate::launch::{publish_reservation, read_reservation, reservation_path};
+#[cfg(unix)]
 use crate::plan::protected_identifier_path;
+#[cfg(unix)]
 use crate::runtime_admission::RuntimeAdmission;
 use crate::settings::BoxBackend;
-use crate::{caller_home, valid_run_name};
+use crate::valid_run_name;
+
+#[cfg(windows)]
+#[path = "container_helper_windows.rs"]
+mod helper_host;
+#[cfg(windows)]
+pub(crate) use crate::launch::process_presence;
+#[cfg(windows)]
+pub use helper_host::{client, command};
 
 const PROMPT_LIMIT: usize = 1_048_576;
 const STREAM_LIMIT: usize = 67_108_864;
@@ -89,6 +117,7 @@ impl CapacityCapture {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn resume_box_vector(
     backend: BoxBackend,
     vector: &[String],
@@ -106,6 +135,7 @@ pub(crate) fn resume_box_vector(
     }
 }
 
+#[cfg(unix)]
 fn resume_claude_vector(vector: &[String], thread: &str) -> Result<Vec<String>, LaneError> {
     let program = vector
         .iter()
@@ -127,6 +157,7 @@ fn resume_claude_vector(vector: &[String], thread: &str) -> Result<Vec<String>, 
     Ok(resumed)
 }
 
+#[cfg(unix)]
 fn resume_codex_vector(vector: &[String], thread: &str) -> Result<Vec<String>, LaneError> {
     let exec = vector
         .iter()
@@ -185,7 +216,12 @@ pub(crate) fn requested_thread(run_dir: &Path, prompt: &[u8]) -> Result<Option<S
     let prompt = std::str::from_utf8(prompt)
         .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
     let prompt = prompt.trim_end_matches('\n');
+    #[cfg(unix)]
     if prompt == crate::FIRST_DISPATCH_PROMPT {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    if helper_host::is_first_prompt(run_dir, prompt)? {
         return Ok(None);
     }
     let (inbox_name, step) = prompt
@@ -210,31 +246,7 @@ pub(crate) fn requested_thread(run_dir: &Path, prompt: &[u8]) -> Result<Option<S
             .ok_or_else(|| LaneError::input("round-thread", "mail suffix absent"))?,
     )
     .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
-    let path = run_dir.join(format!("round-launch-{step}.json"));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|error| {
-            LaneError::input("round-thread", format!("{}: {error}", path.display()))
-        })?;
-    let meta = file
-        .metadata()
-        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
-    let parent = std::fs::symlink_metadata(run_dir)
-        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
-    validate_request_identity(
-        meta.is_file(),
-        meta.len(),
-        meta.uid(),
-        meta.mode(),
-        parent.uid(),
-        Uid::effective().as_raw(),
-    )?;
-    let mut bytes = Vec::new();
-    file.take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
+    let bytes = round_request(run_dir, step)?;
     let request: Value = serde_json::from_slice(&bytes)
         .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
     if request["step"] != step
@@ -261,6 +273,54 @@ pub(crate) fn requested_thread(run_dir: &Path, prompt: &[u8]) -> Result<Option<S
     Ok(Some(thread.to_owned()))
 }
 
+/// Read the request of a round, which only the owner can access and which has one name.
+#[cfg(windows)]
+fn round_request(run_dir: &Path, step: &str) -> Result<Vec<u8>, LaneError> {
+    use superloop_cli_common::platform::dir::Access;
+
+    let refusal = |reason: String| LaneError::input("round-thread", reason);
+    let owner = crate::account::caller();
+    let name = format!("round-launch-{step}.json");
+    let file = crate::home::pin_parent(run_dir, owner)
+        .map_err(|error| refusal(error.detail))?
+        .open_file(Path::new(&name), Access::Read)
+        .map_err(|error| refusal(format!("{name}: {}", crate::host_refusal::detail(&error))))?;
+    let policy = crate::pinned::private_policy(owner, 0o600)?;
+    crate::pinned::read_held(file, Path::new(&name), &policy, 4096)
+        .map_err(|error| refusal(error.detail))
+}
+
+#[cfg(unix)]
+fn round_request(run_dir: &Path, step: &str) -> Result<Vec<u8>, LaneError> {
+    let path = run_dir.join(format!("round-launch-{step}.json"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|error| {
+            LaneError::input("round-thread", format!("{}: {error}", path.display()))
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
+    let parent = std::fs::symlink_metadata(run_dir)
+        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
+    validate_request_identity(
+        meta.is_file(),
+        meta.len(),
+        meta.uid(),
+        meta.mode(),
+        parent.uid(),
+        Uid::effective().as_raw(),
+    )?;
+    let mut bytes = Vec::new();
+    file.take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LaneError::input("round-thread", error.to_string()))?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
 fn validate_request_identity(
     regular: bool,
     bytes: u64,
@@ -283,15 +343,28 @@ fn validate_request_identity(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn command_for_request(
     vector: &[String],
     record: &Value,
     requested: Option<&str>,
 ) -> Result<Vec<String>, LaneError> {
     let backend = BoxBackend::from_plan(&record["plan"])?;
+    continued_thread(record, requested)?.map_or_else(
+        || Ok(vector.to_vec()),
+        |thread| resume_box_vector(backend, vector, thread),
+    )
+}
+
+/// The thread that the active round continues, if it continues one. A request must agree
+/// with the reservation.
+fn continued_thread<'a>(
+    record: &'a Value,
+    requested: Option<&str>,
+) -> Result<Option<&'a str>, LaneError> {
     let step = record["active_round"].as_str();
     if requested.is_none() && crate::launch::rounds::fresh_thread_round(record) {
-        return Ok(vector.to_vec());
+        return Ok(None);
     }
     if step == Some("dispatch") || step.is_none() {
         if requested.is_some() {
@@ -300,7 +373,7 @@ pub(crate) fn command_for_request(
                 "first round request names a thread",
             ));
         }
-        return Ok(vector.to_vec());
+        return Ok(None);
     }
     let saved = record["thread_id"]
         .as_str()
@@ -314,7 +387,7 @@ pub(crate) fn command_for_request(
             ),
         ));
     }
-    resume_box_vector(backend, vector, saved)
+    Ok(Some(saved))
 }
 
 fn decode_round_request(bytes: Vec<u8>) -> Result<(Option<String>, Vec<u8>), LaneError> {
@@ -411,6 +484,7 @@ fn finish_attempt_workers(
         .collect()
 }
 
+#[cfg(unix)]
 fn reap_started_child(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -484,7 +558,7 @@ fn record_attempt_wall(
     let run = record["run"]
         .as_str()
         .ok_or_else(|| LaneError::input("helper-pin", "run is absent"))?;
-    let _mailbox = crate::launch::lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = crate::launch::lock_mailbox(root, run, crate::account::caller())?;
     let mut current = read_reservation(reservation)?
         .ok_or_else(|| LaneError::input("helper-pin", "reservation is absent"))?;
     if current["active_round"] != record["active_round"] {
@@ -531,6 +605,7 @@ fn codex_capacity_event(bytes: &[u8]) -> bool {
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn socket_path(run_dir: &Path) -> Result<PathBuf, LaneError> {
     let root = run_dir
         .parent()
@@ -545,6 +620,7 @@ pub(crate) fn socket_path(run_dir: &Path) -> Result<PathBuf, LaneError> {
     Ok(root.join(format!(".container-{run}.sock")))
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 struct ClientSocketIdentity {
     root_dev: u64,
@@ -552,6 +628,7 @@ struct ClientSocketIdentity {
     socket_name: String,
 }
 
+#[cfg(unix)]
 impl ClientSocketIdentity {
     fn from_environment() -> Result<Self, LaneError> {
         let field = |name: &str| {
@@ -571,6 +648,7 @@ impl ClientSocketIdentity {
     }
 }
 
+#[cfg(unix)]
 fn open_client_runs_root_with(
     root_path: &Path,
     ancestor_stat: impl FnOnce(&Path) -> Result<(u32, u32), LaneError>,
@@ -611,6 +689,7 @@ fn open_client_runs_root_with(
     .map_err(|error| LaneError::input("helper-socket", format!("runs root: {error}")))
 }
 
+#[cfg(unix)]
 fn attested_client_socket(
     run_dir: &Path,
     identity: &ClientSocketIdentity,
@@ -668,6 +747,7 @@ fn attested_client_socket(
     Ok(slot)
 }
 
+#[cfg(unix)]
 pub(crate) fn control_socket_path(run_dir: &Path) -> Result<PathBuf, LaneError> {
     let root = run_dir
         .parent()
@@ -679,6 +759,7 @@ pub(crate) fn control_socket_path(run_dir: &Path) -> Result<PathBuf, LaneError> 
     Ok(root.join(format!(".control-{run}.sock")))
 }
 
+#[cfg(unix)]
 fn control_loop(
     listener: &UnixListener,
     cancelled: &AtomicBool,
@@ -687,6 +768,7 @@ fn control_loop(
     control_loop_observed(listener, cancelled, owner_uid, || {})
 }
 
+#[cfg(unix)]
 fn control_loop_observed(
     listener: &UnixListener,
     cancelled: &AtomicBool,
@@ -713,6 +795,7 @@ fn control_loop_observed(
     Ok(())
 }
 
+#[cfg(unix)]
 fn answer_control(
     stream: &mut UnixStream,
     cancelled: &AtomicBool,
@@ -741,6 +824,7 @@ fn answer_control(
 
 pub(crate) const QUEUED_CONTROL_WARNING: &str = "helper-control queued peer: ";
 
+#[cfg(unix)]
 fn drain_control(
     listener: &UnixListener,
     cancelled: &AtomicBool,
@@ -772,6 +856,7 @@ fn drain_control(
     first.map_or(Ok(()), Err)
 }
 
+#[cfg(unix)]
 fn next_client(
     listener: &UnixListener,
     cancelled: &AtomicBool,
@@ -780,6 +865,7 @@ fn next_client(
     next_client_with(listener, cancelled, launcher, &process_presence)
 }
 
+#[cfg(unix)]
 fn next_client_with(
     listener: &UnixListener,
     cancelled: &AtomicBool,
@@ -802,6 +888,7 @@ fn next_client_with(
     Ok(None)
 }
 
+#[cfg(unix)]
 struct PinnedRequest {
     argv: Vec<String>,
     environment: BTreeMap<String, String>,
@@ -821,7 +908,7 @@ fn launcher_alive(identity: LauncherIdentity) -> bool {
     process_alive(identity.pid, identity.start)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_words(path: &Path) -> Result<Vec<String>, LaneError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut bytes = Vec::new();
@@ -852,6 +939,7 @@ fn read_words(path: &Path) -> Result<Vec<String>, LaneError> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn verify_vector(saved: &[String], expected: &[String]) -> Result<(), LaneError> {
     if saved != expected {
         return Err(LaneError::input(
@@ -862,7 +950,7 @@ fn verify_vector(saved: &[String], expected: &[String]) -> Result<(), LaneError>
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_pinned_request(
     owner_home: &Path,
     runs_root: &Path,
@@ -880,11 +968,12 @@ pub(crate) fn fixture_pinned_request(
     .map(|request| request.record)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_reserved_program_attempt(home: &Path, run: &Path) {
     tests::reserved_program_attempt(home, run);
 }
 
+#[cfg(unix)]
 fn pinned_request_admitted(
     owner_home: &Path,
     loop_name: &str,
@@ -907,6 +996,7 @@ fn pinned_request_admitted(
     pinned_request_record(owner_home, loop_name, run, podman, record, admission)
 }
 
+#[cfg(unix)]
 fn pinned_request_record(
     owner_home: &Path,
     loop_name: &str,
@@ -998,7 +1088,7 @@ pub(crate) fn prospective_round(
             "budget must be 1 through 10800 seconds",
         ));
     }
-    let (run, root, _protected_root) = run_location(run_dir, Uid::effective().as_raw())?;
+    let (run, root, _protected_root) = run_location(run_dir, crate::account::caller())?;
     let record = read_reservation(&reservation_path(root, &run))?
         .ok_or_else(|| LaneError::input("helper-pin", "reservation absent"))?;
     if record["phase"] != "settled"
@@ -1015,6 +1105,7 @@ pub(crate) fn prospective_round(
 }
 
 /// Check the prospective record after its runtime program has received custody.
+#[cfg(unix)]
 pub(crate) fn preflight_round(
     run_dir: &Path,
     mut record: Value,
@@ -1054,6 +1145,7 @@ pub(crate) fn preflight_round(
         "helper_started":false,"credential_published":false,"changed":false}))
 }
 
+#[cfg(unix)]
 fn attempt_vector(
     base: &[String],
     driver_dir: &Path,
@@ -1103,6 +1195,7 @@ fn attempt_vector(
     Ok(vector)
 }
 
+#[cfg(unix)]
 fn frame(stream: &Arc<Mutex<UnixStream>>, channel: u8, bytes: &[u8]) -> std::io::Result<()> {
     let mut writer = stream
         .lock()
@@ -1113,6 +1206,7 @@ fn frame(stream: &Arc<Mutex<UnixStream>>, channel: u8, bytes: &[u8]) -> std::io:
     writer.write_all(bytes)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn forward(
     mut pipe: impl std::io::Read,
@@ -1159,7 +1253,7 @@ fn start_after_reservation<T>(
         .as_str()
         .ok_or_else(|| LaneError::input("helper-pin", "run is absent"))?;
     {
-        let _mailbox = crate::launch::lock_mailbox(root, run, Uid::effective().as_raw())?;
+        let _mailbox = crate::launch::lock_mailbox(root, run, crate::account::caller())?;
         let mut current = read_reservation(reservation)?
             .ok_or_else(|| LaneError::input("helper-pin", "reservation is absent"))?;
         if current["loop"] != record["loop"]
@@ -1179,6 +1273,7 @@ fn start_after_reservation<T>(
     start()
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn client_disconnected(stream: &UnixStream) -> bool {
     let mut byte = [0_u8];
@@ -1204,6 +1299,7 @@ fn client_disconnected(stream: &UnixStream) -> bool {
     false
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_attempt(
     stream: &mut UnixStream,
@@ -1239,6 +1335,7 @@ fn run_attempt(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_attempt_with(
     stream: &mut UnixStream,
@@ -1714,6 +1811,7 @@ fn measured_driver_end(reservation: &Path, initial: &Value) -> Result<Option<Val
     }
 }
 
+#[cfg(unix)]
 fn stop_container(
     program: &str,
     vector: &[String],
@@ -1749,6 +1847,7 @@ fn stop_container(
     Ok(())
 }
 
+#[cfg(unix)]
 fn listed_container_id(
     program: &str,
     name: &str,
@@ -1798,6 +1897,7 @@ fn listed_container_id(
     Ok(selected)
 }
 
+#[cfg(unix)]
 fn remove_container(
     program: &str,
     vector: &[String],
@@ -1876,12 +1976,14 @@ fn remove_container(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn run_identity(
     run_dir: &Path,
 ) -> Result<(PathBuf, String, String, PathBuf), LaneError> {
     run_identity_at(&caller_home()?, run_dir, Uid::effective().as_raw())
 }
 
+#[cfg(unix)]
 fn run_identity_at(
     owner_home: &Path,
     run_dir: &Path,
@@ -1896,6 +1998,7 @@ fn run_identity_at(
     Ok((home, scope, run, program))
 }
 
+#[cfg(unix)]
 fn run_identity_at_admitted(
     owner_home: &Path,
     run_dir: &Path,
@@ -1912,8 +2015,8 @@ fn run_identity_at_admitted(
 
 fn run_location(
     run_dir: &Path,
-    namespace_owner: u32,
-) -> Result<(String, &Path, std::os::fd::OwnedFd), LaneError> {
+    namespace_owner: crate::account::Account,
+) -> Result<(String, &Path, crate::held::HeldDir), LaneError> {
     let invalid = || {
         LaneError::input(
             "helper-pin",
@@ -1944,6 +2047,7 @@ fn run_location(
 }
 
 /// Check identity against the prospective reservation without reading its predecessor.
+#[cfg(unix)]
 pub(crate) fn run_identity_record(
     run_dir: &Path,
     record: &Value,
@@ -1957,6 +2061,7 @@ pub(crate) fn run_identity_record(
     )
 }
 
+#[cfg(unix)]
 fn run_identity_record_at(
     owner_home: &Path,
     run_dir: &Path,
@@ -1997,6 +2102,7 @@ fn run_identity_record_at(
     Ok((owner_home.to_path_buf(), loop_name, run, program))
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn peer_credentials(stream: &UnixStream) -> Result<libc::ucred, LaneError> {
     let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
@@ -2023,6 +2129,7 @@ fn peer_credentials(stream: &UnixStream) -> Result<libc::ucred, LaneError> {
     Ok(credential)
 }
 
+#[cfg(unix)]
 fn process_info(pid: u32) -> Result<(u32, u64, u8), LaneError> {
     let path = format!("/proc/{pid}/stat");
     let mut bytes = Vec::new();
@@ -2058,6 +2165,7 @@ fn process_info(pid: u32) -> Result<(u32, u64, u8), LaneError> {
     Ok((parent, start, state))
 }
 
+#[cfg(unix)]
 pub(crate) fn process_start(pid: u32) -> Result<u64, LaneError> {
     process_info(pid).map(|(_, start, _)| start)
 }
@@ -2073,6 +2181,7 @@ pub(crate) enum ProcessPresence {
     Unknown,
 }
 
+#[cfg(unix)]
 pub(crate) fn process_presence(pid: u32, start: u64) -> ProcessPresence {
     process_presence_from_observation(
         start,
@@ -2094,6 +2203,7 @@ pub(crate) const fn process_presence_from_observation(
     }
 }
 
+#[cfg(unix)]
 fn in_driver_session(peer_pid: u32, entry_pid: u32, entry_start: u64) -> Result<bool, LaneError> {
     if process_start(entry_pid)? != entry_start {
         return Ok(false);
@@ -2112,6 +2222,7 @@ fn in_driver_session(peer_pid: u32, entry_pid: u32, entry_start: u64) -> Result<
     Ok(false)
 }
 
+#[cfg(unix)]
 fn authorize_peer(stream: &UnixStream, loop_uid: u32, reservation: &Path) -> Result<(), LaneError> {
     let peer = peer_credentials(stream)?;
     if peer.uid != loop_uid || peer.pid <= 0 {
@@ -2151,6 +2262,7 @@ fn authorize_peer(stream: &UnixStream, loop_uid: u32, reservation: &Path) -> Res
 }
 
 /// Publish the round's credential before exposing the helper's ready socket.
+#[cfg(unix)]
 pub(crate) fn publish_round_credential_admitted(
     owner_home: &Path,
     loop_name: &str,
@@ -2192,29 +2304,33 @@ pub(crate) fn publish_round_credential_admitted(
 }
 
 // Only custody capture constructs this token; activation moves its admission into the guard.
+#[cfg(unix)]
 enum RuntimeAdmissionThread {
     Gate,
     #[cfg(test)]
     Fixture(crate::runtime_admission::fixture::FixtureThreadPart),
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct CapturePermit(());
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct ActivationPermit(());
 
 /// The authority thread holds home and configuration custody and only two credential executables.
+#[cfg(unix)]
 pub(crate) struct CredentialThreadCustody {
     admission: RuntimeAdmissionThread,
     home: crate::home::PrivateHomeSnapshot,
     configuration: Option<crate::runtime_entry::PlanConfiguration>,
     programs: Option<BTreeMap<PathBuf, Arc<loop_home::anchor::Anchor>>>,
 }
+#[cfg(unix)]
 pub(crate) struct CredentialThreadGuard {
     admission: RuntimeAdmission,
     _configuration: crate::runtime_entry::ConfigurationGuard,
     _programs: Option<crate::container_entry::ExecutableGuard>,
     _home: crate::home::PrivateHomeGuard,
 }
+#[cfg(unix)]
 impl CredentialThreadCustody {
     pub(crate) fn capture_admitted(
         backend: BoxBackend,
@@ -2253,6 +2369,7 @@ impl CredentialThreadCustody {
 }
 
 /// Spawn credential authority with its held home, configuration and selected programs.
+#[cfg(unix)]
 pub(crate) fn spawn_credential_authority_admitted(
     refresh_home: PathBuf,
     refresh_loop: String,
@@ -2278,7 +2395,7 @@ pub(crate) fn spawn_credential_authority_admitted(
 }
 
 /// Use the private pass wait in an in-crate namespace transaction.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_authority_with_wait<W>(
     paths: (&Path, &Path, &Path),
     cancelled: Arc<AtomicBool>,
@@ -2305,15 +2422,19 @@ where
 }
 
 // Service liveness must not outlast its authority, including an activation refusal.
+#[cfg(unix)]
 struct CredentialAuthorityCancellation(Arc<AtomicBool>);
+#[cfg(unix)]
 impl Drop for CredentialAuthorityCancellation {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
 }
 
+#[cfg(unix)]
 const CREDENTIAL_REFRESH_INTERVAL_SECONDS: u64 = 30;
 
+#[cfg(unix)]
 fn wait_credential_authority_period(cancelled: &AtomicBool) {
     for _ in 0..CREDENTIAL_REFRESH_INTERVAL_SECONDS {
         if cancelled.load(Ordering::Acquire) {
@@ -2326,6 +2447,7 @@ fn wait_credential_authority_period(cancelled: &AtomicBool) {
 /// Run the service authority with an explicit internal refresh endpoint.
 /// Codex uses the fixed vendor endpoint; its tests inject loopback before thread capture.
 /// Claude uses its owner program and does not use this endpoint.
+#[cfg(unix)]
 fn spawn_credential_authority_at<W>(
     refresh_home: PathBuf,
     refresh_loop: String,
@@ -2393,6 +2515,7 @@ where
 
 // Keep the selected credential capability check in the same transaction as the
 // helper PID, round receipt and reservation publication.
+#[cfg(unix)]
 fn publish_helper_identity_admitted(
     owner_home: &Path,
     loop_name: &str,
@@ -2431,6 +2554,7 @@ fn publish_helper_identity_admitted(
 
 // The listener's descriptor is not the pathname inode on Linux. Retain the
 // held-directory slot's identity after bind; never unlink a replacement slot.
+#[cfg(unix)]
 struct ServiceSocket {
     slot: crate::SocketSlot,
     listener: UnixListener,
@@ -2438,6 +2562,7 @@ struct ServiceSocket {
     kind: &'static str,
 }
 
+#[cfg(unix)]
 impl ServiceSocket {
     fn bind(
         slot: crate::SocketSlot,
@@ -2492,7 +2617,7 @@ impl ServiceSocket {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServiceSetupFailure {
     RequestMode,
@@ -2503,8 +2628,10 @@ enum ServiceSetupFailure {
     ControllerSpawn,
 }
 
+#[cfg(unix)]
 type AuthorityStart = Result<JoinHandle<Result<(), LaneError>>, LaneError>;
 
+#[cfg(unix)]
 struct ServiceResources {
     socket: Option<ServiceSocket>,
     control: Option<ServiceSocket>,
@@ -2518,6 +2645,7 @@ struct ServiceResources {
     control_accepted: Option<std::sync::mpsc::Sender<()>>,
 }
 
+#[cfg(unix)]
 impl ServiceResources {
     fn new() -> Self {
         Self {
@@ -2703,6 +2831,7 @@ impl ServiceResources {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ServiceResources {
     fn drop(&mut self) {
         // Explicit finish reports errors. Unwind cleanup consumes every resource
@@ -2716,20 +2845,24 @@ impl Drop for ServiceResources {
 /// # Errors
 ///
 /// Refuses a changed saved request, a foreign peer, or a failed bounded child.
+#[cfg(unix)]
 pub fn serve(run_dir: &Path) -> Result<(), LaneError> {
     serve_with_core_limit(|| serve_admitted(run_dir, &RuntimeAdmission::Gate))
 }
 
+#[cfg(unix)]
 fn limit_helper_core() -> Result<(), LaneError> {
     nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
         .map_err(|error| LaneError::operation("helper-core-limit", error.to_string()))
 }
 
+#[cfg(unix)]
 fn serve_with_core_limit<T>(action: impl FnOnce() -> Result<T, LaneError>) -> Result<T, LaneError> {
     limit_helper_core()?;
     action()
 }
 
+#[cfg(unix)]
 fn serve_admitted(run_dir: &Path, admission: &RuntimeAdmission) -> Result<(), LaneError> {
     if !Uid::effective().is_root() {
         return Err(LaneError::input(
@@ -2740,7 +2873,7 @@ fn serve_admitted(run_dir: &Path, admission: &RuntimeAdmission) -> Result<(), La
     serve_admitted_at(&caller_home()?, run_dir, admission)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fixture_serve_admitted_at(
     owner_home: &Path,
     run_dir: &Path,
@@ -2749,6 +2882,7 @@ pub(crate) fn fixture_serve_admitted_at(
     serve_with_core_limit(|| serve_admitted_at(owner_home, run_dir, admission))
 }
 
+#[cfg(unix)]
 fn serve_admitted_at(
     owner_home: &Path,
     run_dir: &Path,
@@ -2851,6 +2985,7 @@ fn serve_admitted_at(
     finish_with_projection_withdrawal(result, &initial.record, backend)
 }
 
+#[cfg(unix)]
 fn finish_with_projection_withdrawal(
     result: Result<(), LaneError>,
     record: &Value,
@@ -2877,6 +3012,7 @@ fn finish_with_projection_withdrawal(
     }
 }
 
+#[cfg(unix)]
 fn serve_attempts(
     resources: &ServiceResources,
     identity: (&Path, &str, &str, &Path),
@@ -2964,6 +3100,7 @@ fn serve_attempts(
 /// # Errors
 ///
 /// Refuses an oversized prompt, malformed frame, or missing final status.
+#[cfg(unix)]
 pub fn client(run_dir: &Path) -> Result<i32, LaneError> {
     let identity = ClientSocketIdentity::from_environment()?;
     let slot = attested_client_socket(run_dir, &identity, 0, Uid::effective().as_raw())?;
@@ -3052,14 +3189,166 @@ pub fn client(run_dir: &Path) -> Result<i32, LaneError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl CredentialThreadGuard {
-    pub(crate) fn fixture_admission(&self) -> &RuntimeAdmission {
+    pub(crate) const fn fixture_admission(&self) -> &RuntimeAdmission {
         &self.admission
     }
 }
 
 #[cfg(test)]
+mod shared_tests {
+    use serde_json::json;
+
+    use super::capacity_event;
+    use crate::settings::BoxBackend;
+
+    /// ´test:unit:boxed-selected-session-capture-and-capacity-boundary´
+    #[test]
+    fn boxed_selected_session_capture_and_capacity_boundary() {
+        // Reuse the recorded Claude init and rejected-quota events in the driver tests.
+        let init = br#"{"type":"system","subtype":"init","cwd":"/x","session_id":"22222222-2222-4222-8222-222222222222","tools":[],"mcp_servers":[],"model":"claude-haiku-4-5-20251001","permissionMode":"auto"}"#;
+        let quota = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1789820400,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1789820400},"seven_day":{"utilization":0.28,"resetsAt":1790301600}}},"uuid":"33333333-3333-4333-8333-333333333333","session_id":"22222222-2222-4222-8222-222222222222"}"#;
+        let codex = b"{\"type\":\"thread.started\",\"thread_id\":\"codex-thread\"}\n";
+        let capacity = b"{\"type\":\"error\",\"message\":\"The model is at capacity\"}\n";
+        let mut claude = super::CapacityCapture::new(BoxBackend::Claude);
+        claude.push(codex);
+        assert!(claude.thread.is_none());
+        for chunk in init.chunks(7) {
+            claude.push(chunk);
+        }
+        assert!(
+            claude.thread.is_none(),
+            "an incomplete line is not evidence"
+        );
+        claude.push(b"\n");
+        assert_eq!(
+            claude.thread.as_deref(),
+            Some("22222222-2222-4222-8222-222222222222")
+        );
+        claude.push(quota.as_bytes());
+        claude.push(b"\n");
+        claude.push(capacity);
+        assert!(!super::capacity_event(BoxBackend::Claude, &claude.tail));
+        let mut codex_capture = super::CapacityCapture::new(BoxBackend::Codex);
+        codex_capture.push(init);
+        codex_capture.push(b"\n");
+        assert!(codex_capture.thread.is_none());
+        codex_capture.push(codex);
+        assert_eq!(codex_capture.thread.as_deref(), Some("codex-thread"));
+        assert!(super::capacity_event(BoxBackend::Codex, capacity));
+    }
+
+    /// # Panics
+    /// Panics only if fixture setup or the asserted attempt-wall contract fails.
+    ///
+    /// ´test:unit:host-launch-guard-covers-all-helper-attempts-and-margin´
+    #[test]
+    fn host_launch_guard_covers_all_helper_attempts_and_margin() {
+        for (plan, expected) in [
+            (json!({}), 115_500),
+            (json!({"attempt_wall_seconds":7}), 328),
+        ] {
+            let record = json!({"active_round":"review","rounds":[
+                {"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1},
+                {"reply_designation":{"state":"unmeasured"},"step":"review","budget_seconds":7200}
+            ],"plan":plan});
+            let attempt = super::attempt_wall_bound(&record).expect("attempt wall");
+            let host = super::host_launch_bound(&record).expect("host guard");
+            assert_eq!(host, expected);
+            assert!(host > attempt);
+            assert_eq!(
+                host,
+                u64::from(super::MAX_ATTEMPTS) * attempt + super::HOST_LAUNCH_MARGIN_SECONDS
+            );
+        }
+        let record = json!({"active_round":"dispatch","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1}],"plan":{"attempt_wall_seconds":u64::MAX}});
+        assert_eq!(
+            super::host_launch_bound(&record)
+                .expect_err("unrepresentable guard")
+                .kind,
+            "launch-wall"
+        );
+    }
+
+    /// # Panics
+    /// Panics only if fixture setup or the asserted attempt-wall contract fails.
+    ///
+    /// ´test:unit:attempt-wall-follows-active-budget-and-explicit-plan´
+    #[test]
+    fn attempt_wall_follows_active_budget_and_explicit_plan() {
+        for (budget, expected) in [
+            (1, 4),
+            (3499, 13_996),
+            (3500, 14_000),
+            (3501, 14_004),
+            (3600, 14_400),
+            (3601, 14_404),
+            (7200, 28_800),
+            (u64::MAX / 4, u64::MAX - 3),
+            (u64::MAX, u64::MAX),
+        ] {
+            let mut record = json!({"active_round":"review","rounds":[
+                {"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":2},
+                {"reply_designation":{"state":"unmeasured"},"step":"review","budget_seconds":budget},
+                {"reply_designation":{"state":"unmeasured"},"step":"later","budget_seconds":3}
+            ],"plan":{}});
+            assert_eq!(
+                super::attempt_wall_bound(&record).expect("budget bound"),
+                expected,
+                "budget {budget}"
+            );
+            record["plan"]["attempt_wall_seconds"] = json!(7);
+            assert_eq!(
+                super::attempt_wall_bound(&record).expect("explicit bound"),
+                7
+            );
+            record["rounds"][1]["budget_seconds"] = serde_json::Value::Null;
+            assert_eq!(
+                super::attempt_wall_bound(&record)
+                    .expect_err("budget required despite override")
+                    .kind,
+                "attempt-budget"
+            );
+        }
+        for wall in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            serde_json::Value::Null,
+        ] {
+            let record = json!({"active_round":"dispatch","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1}],"plan":{"attempt_wall_seconds":wall}});
+            assert_eq!(
+                super::attempt_wall_bound(&record)
+                    .expect_err("invalid explicit bound")
+                    .kind,
+                "attempt-wall"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics only if fixture setup fails or the asserted retry contract is violated.
+    /// ´test:unit:capacity-capture-discards-oversized-fragments-without-losing-later-events´
+    #[test]
+    fn capacity_capture_discards_oversized_fragments_without_losing_later_events() {
+        let mut capture = super::CapacityCapture::new(BoxBackend::Codex);
+        capture.push(b"{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}\n");
+        let padding = vec![b'x'; super::FRAME_LIMIT];
+        for _ in 0..300 {
+            capture.push(&padding);
+            assert!(capture.tail.len() <= super::CAPACITY_EVIDENCE_LIMIT);
+        }
+        capture.push(b"{\"type\":\"error\",\"message\":\"model at capacity\"}\n");
+        assert!(!capacity_event(capture.backend, &capture.tail));
+        capture.push(b"{\"type\":\"error\",\"message\":\"model at capacity\"}\n");
+        assert!(capacity_event(capture.backend, &capture.tail));
+        assert_eq!(capture.thread.as_deref(), Some("thread-1"));
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::RuntimeAdmission::Gate;
     const TEST_CONTAINER_ID: &str =
@@ -3753,42 +4042,6 @@ mod tests {
         assert_eq!(fixture.evidence()["thread_id_source"], "captured");
     }
 
-    /// ´test:unit:boxed-selected-session-capture-and-capacity-boundary´
-    #[test]
-    fn boxed_selected_session_capture_and_capacity_boundary() {
-        // Reuse the recorded Claude init and rejected-quota events in the driver tests.
-        let init = br#"{"type":"system","subtype":"init","cwd":"/x","session_id":"22222222-2222-4222-8222-222222222222","tools":[],"mcp_servers":[],"model":"claude-haiku-4-5-20251001","permissionMode":"auto"}"#;
-        let quota = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1789820400,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1789820400},"seven_day":{"utilization":0.28,"resetsAt":1790301600}}},"uuid":"33333333-3333-4333-8333-333333333333","session_id":"22222222-2222-4222-8222-222222222222"}"#;
-        let codex = b"{\"type\":\"thread.started\",\"thread_id\":\"codex-thread\"}\n";
-        let capacity = b"{\"type\":\"error\",\"message\":\"The model is at capacity\"}\n";
-        let mut claude = super::CapacityCapture::new(BoxBackend::Claude);
-        claude.push(codex);
-        assert!(claude.thread.is_none());
-        for chunk in init.chunks(7) {
-            claude.push(chunk);
-        }
-        assert!(
-            claude.thread.is_none(),
-            "an incomplete line is not evidence"
-        );
-        claude.push(b"\n");
-        assert_eq!(
-            claude.thread.as_deref(),
-            Some("22222222-2222-4222-8222-222222222222")
-        );
-        claude.push(quota.as_bytes());
-        claude.push(b"\n");
-        claude.push(capacity);
-        assert!(!super::capacity_event(BoxBackend::Claude, &claude.tail));
-        let mut codex_capture = super::CapacityCapture::new(BoxBackend::Codex);
-        codex_capture.push(init);
-        codex_capture.push(b"\n");
-        assert!(codex_capture.thread.is_none());
-        codex_capture.push(codex);
-        assert_eq!(codex_capture.thread.as_deref(), Some("codex-thread"));
-        assert!(super::capacity_event(BoxBackend::Codex, capacity));
-    }
-
     /// ´test:unit:round-client-refuses-request-owned-by-another-uid´
     #[test]
     fn round_client_refuses_request_owned_by_another_uid() {
@@ -3827,95 +4080,6 @@ mod tests {
             &json!({"plan":{"backend":"codex"},"schema":1,"phase":"preparing","loop":"alpha","run":"R","worker_uid":3000,"active_round":"dispatch","rounds":[{"step":"dispatch","budget_seconds":3600,"reply_designation":{"state":"unmeasured"}}]}),
         )
         .expect("protected attempt reservation");
-    }
-
-    /// # Panics
-    /// Panics only if fixture setup or the asserted attempt-wall contract fails.
-    ///
-    /// ´test:unit:host-launch-guard-covers-all-helper-attempts-and-margin´
-    #[test]
-    fn host_launch_guard_covers_all_helper_attempts_and_margin() {
-        for (plan, expected) in [
-            (json!({}), 115_500),
-            (json!({"attempt_wall_seconds":7}), 328),
-        ] {
-            let record = json!({"active_round":"review","rounds":[
-                {"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1},
-                {"reply_designation":{"state":"unmeasured"},"step":"review","budget_seconds":7200}
-            ],"plan":plan});
-            let attempt = super::attempt_wall_bound(&record).expect("attempt wall");
-            let host = super::host_launch_bound(&record).expect("host guard");
-            assert_eq!(host, expected);
-            assert!(host > attempt);
-            assert_eq!(
-                host,
-                u64::from(super::MAX_ATTEMPTS) * attempt + super::HOST_LAUNCH_MARGIN_SECONDS
-            );
-        }
-        let record = json!({"active_round":"dispatch","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1}],"plan":{"attempt_wall_seconds":u64::MAX}});
-        assert_eq!(
-            super::host_launch_bound(&record)
-                .expect_err("unrepresentable guard")
-                .kind,
-            "launch-wall"
-        );
-    }
-
-    /// # Panics
-    /// Panics only if fixture setup or the asserted attempt-wall contract fails.
-    ///
-    /// ´test:unit:attempt-wall-follows-active-budget-and-explicit-plan´
-    #[test]
-    fn attempt_wall_follows_active_budget_and_explicit_plan() {
-        for (budget, expected) in [
-            (1, 4),
-            (3499, 13_996),
-            (3500, 14_000),
-            (3501, 14_004),
-            (3600, 14_400),
-            (3601, 14_404),
-            (7200, 28_800),
-            (u64::MAX / 4, u64::MAX - 3),
-            (u64::MAX, u64::MAX),
-        ] {
-            let mut record = json!({"active_round":"review","rounds":[
-                {"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":2},
-                {"reply_designation":{"state":"unmeasured"},"step":"review","budget_seconds":budget},
-                {"reply_designation":{"state":"unmeasured"},"step":"later","budget_seconds":3}
-            ],"plan":{}});
-            assert_eq!(
-                super::attempt_wall_bound(&record).expect("budget bound"),
-                expected,
-                "budget {budget}"
-            );
-            record["plan"]["attempt_wall_seconds"] = json!(7);
-            assert_eq!(
-                super::attempt_wall_bound(&record).expect("explicit bound"),
-                7
-            );
-            record["rounds"][1]["budget_seconds"] = serde_json::Value::Null;
-            assert_eq!(
-                super::attempt_wall_bound(&record)
-                    .expect_err("budget required despite override")
-                    .kind,
-                "attempt-budget"
-            );
-        }
-        for wall in [
-            json!(0),
-            json!(-1),
-            json!(1.5),
-            json!("1"),
-            serde_json::Value::Null,
-        ] {
-            let record = json!({"active_round":"dispatch","rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","budget_seconds":1}],"plan":{"attempt_wall_seconds":wall}});
-            assert_eq!(
-                super::attempt_wall_bound(&record)
-                    .expect_err("invalid explicit bound")
-                    .kind,
-                "attempt-wall"
-            );
-        }
     }
 
     /// ´test:unit:attempt-without-active-budget-refuses-before-spawn´
@@ -5788,25 +5952,6 @@ exit 0
                     .expect("driver evidence"),
             );
         }
-    }
-
-    /// # Panics
-    /// Panics only if fixture setup fails or the asserted retry contract is violated.
-    /// ´test:unit:capacity-capture-discards-oversized-fragments-without-losing-later-events´
-    #[test]
-    fn capacity_capture_discards_oversized_fragments_without_losing_later_events() {
-        let mut capture = super::CapacityCapture::new(BoxBackend::Codex);
-        capture.push(b"{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}\n");
-        let padding = vec![b'x'; super::FRAME_LIMIT];
-        for _ in 0..300 {
-            capture.push(&padding);
-            assert!(capture.tail.len() <= super::CAPACITY_EVIDENCE_LIMIT);
-        }
-        capture.push(b"{\"type\":\"error\",\"message\":\"model at capacity\"}\n");
-        assert!(!capacity_event(capture.backend, &capture.tail));
-        capture.push(b"{\"type\":\"error\",\"message\":\"model at capacity\"}\n");
-        assert!(capacity_event(capture.backend, &capture.tail));
-        assert_eq!(capture.thread.as_deref(), Some("thread-1"));
     }
 
     /// A vendor rejection without a start event retains the requested identity, never fresh.

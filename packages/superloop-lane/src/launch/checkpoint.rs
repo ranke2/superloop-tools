@@ -1,11 +1,48 @@
 //! Preserve settled mailboxes and local Git objects under the run's driver custody.
 
+#[cfg(unix)]
+use super::recorded_loop_uid as loop_party;
+use super::settle::final_round_ready;
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    LaneError, MAX_RESERVATION_BYTES, Path, PathBuf, Value, json, publish_reservation,
+    read_reservation, reservation_path, valid_run_name,
+};
+use crate::held::HeldDir;
+#[cfg(unix)]
+use crate::home::{pin_loop_round_at, pin_parent};
+#[cfg(unix)]
 use std::ffi::CStr;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, IntoRawFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+#[path = "checkpoint_windows.rs"]
+mod host;
+#[cfg(windows)]
+pub use host::run;
+#[cfg(windows)]
+pub(super) use host::{
+    Party, checkpoint_locks, digest, directory_names, loop_party, party, pin_loop_round_at,
+    pin_parent, recorded_identity,
+};
+#[cfg(windows)]
+use host::{
+    bare_config, checked, checked_source, child, git_from_bare, holds_external_path,
+    make_directory, optional_child, optional_text, recorded_file, recorded_worker, residue_at,
+    walk,
+};
+
+/// Whose objects a directory holds: the user number.
+#[cfg(unix)]
+type Party<'a> = u32;
 
 const MAX_FILES: usize = 4096;
 const MAX_DEPTH: usize = 32;
@@ -138,10 +175,12 @@ fn refused(kind: &'static str, path: &Path, detail: impl std::fmt::Display) -> L
     LaneError::input(kind, format!("{}: {detail}", path.display()))
 }
 
+#[cfg(unix)]
 fn stat(fd: &OwnedFd, path: &Path) -> Result<nix::sys::stat::FileStat, LaneError> {
     fstat(fd).map_err(|error| refused("checkpoint-path", path, error))
 }
 
+#[cfg(unix)]
 fn checked(
     fd: &OwnedFd,
     path: &Path,
@@ -152,6 +191,7 @@ fn checked(
     checked_mode(fd, path, owner, directory, mode, false)
 }
 
+#[cfg(unix)]
 fn checked_source(
     fd: &OwnedFd,
     path: &Path,
@@ -161,6 +201,7 @@ fn checked_source(
     checked_mode(fd, path, owner, true, mode, true)
 }
 
+#[cfg(unix)]
 fn checked_mode(
     fd: &OwnedFd,
     path: &Path,
@@ -205,6 +246,7 @@ fn checked_mode(
     Ok(())
 }
 
+#[cfg(unix)]
 fn child(parent: &OwnedFd, name: &str, path: &Path) -> Result<OwnedFd, LaneError> {
     openat2(
         parent,
@@ -216,6 +258,7 @@ fn child(parent: &OwnedFd, name: &str, path: &Path) -> Result<OwnedFd, LaneError
     .map_err(|error| refused("checkpoint-path", path, error))
 }
 
+#[cfg(unix)]
 fn optional_child(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<OwnedFd>, LaneError> {
     match openat2(
         parent,
@@ -230,6 +273,7 @@ fn optional_child(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Ow
     }
 }
 
+#[cfg(unix)]
 fn probe_child(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<OwnedFd>, LaneError> {
     match openat2(
         parent,
@@ -244,6 +288,7 @@ fn probe_child(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owned
     }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub(super) fn directory_names(fd: &OwnedFd, path: &Path) -> Result<Vec<String>, LaneError> {
     // SAFETY: fdopendir owns the duplicate; each name is copied before readdir advances.
@@ -291,6 +336,7 @@ pub(super) fn directory_names(fd: &OwnedFd, path: &Path) -> Result<Vec<String>, 
     }
 }
 
+#[cfg(unix)]
 fn make_directory(
     parent: &OwnedFd,
     name: &str,
@@ -306,6 +352,7 @@ fn make_directory(
     Ok(fd)
 }
 
+#[cfg(unix)]
 pub(super) fn digest(fd: &OwnedFd, path: &Path) -> Result<String, LaneError> {
     let mut command = Command::new("/usr/bin/sha256sum");
     command
@@ -368,6 +415,7 @@ pub(super) fn digest(fd: &OwnedFd, path: &Path) -> Result<String, LaneError> {
     Ok(hash.to_owned())
 }
 
+#[cfg(unix)]
 fn copy_file(
     source: &OwnedFd,
     target: &OwnedFd,
@@ -432,6 +480,7 @@ fn copy_file(
     Ok((copied_size, copied_digest))
 }
 
+#[cfg(unix)]
 fn walk(
     source: &OwnedFd,
     target: Option<&OwnedFd>,
@@ -502,11 +551,33 @@ fn walk(
     Ok(())
 }
 
+/// Read a file that may be absent, or its beginning when it is longer than the limit.
+#[cfg(unix)]
+fn optional_text(
+    parent: &OwnedFd,
+    name: &str,
+    path: &Path,
+    owner: u32,
+    limit: u64,
+) -> Result<Option<String>, LaneError> {
+    optional_child(parent, name, path)?
+        .map(|reference| {
+            checked(&reference, path, owner, false, None)?;
+            let mut value = String::new();
+            File::from(reference)
+                .take(limit)
+                .read_to_string(&mut value)
+                .map_err(|error| refused("checkpoint-ref", path, error))?;
+            Ok(value)
+        })
+        .transpose()
+}
+
 fn read_ref(
-    bare: &OwnedFd,
+    bare: &HeldDir,
     run: &str,
     path: &Path,
-    worker: u32,
+    worker: Party<'_>,
 ) -> Result<Option<String>, LaneError> {
     let refs = child(bare, "refs", &path.join("refs"))?;
     checked_source(&refs, &path.join("refs"), worker, None)?;
@@ -516,30 +587,14 @@ fn read_ref(
     let loose = if let Some(lane) = lane {
         checked_source(&lane, &path.join("refs/heads/lane"), worker, None)?;
         let ref_path = path.join("refs/heads/lane").join(run);
-        optional_child(&lane, run, &ref_path)?
-            .map(|reference| {
-                checked(&reference, &ref_path, worker, false, None)?;
-                let mut value = String::new();
-                File::from(reference)
-                    .take(129)
-                    .read_to_string(&mut value)
-                    .map_err(|error| refused("checkpoint-ref", &ref_path, error))?;
-                Ok::<String, LaneError>(value)
-            })
-            .transpose()?
+        optional_text(&lane, run, &ref_path, worker, 129)?
     } else {
         None
     };
     let packed = if loose.is_none() {
         let packed_path = path.join("packed-refs");
-        optional_child(bare, "packed-refs", &packed_path)?
-            .map(|reference| {
-                checked(&reference, &packed_path, worker, false, None)?;
-                let mut value = String::new();
-                File::from(reference)
-                    .take(1_048_577)
-                    .read_to_string(&mut value)
-                    .map_err(|error| refused("checkpoint-ref", &packed_path, error))?;
+        optional_text(bare, "packed-refs", &packed_path, worker, 1_048_577)?
+            .map(|value| {
                 if value.len() > 1_048_576 {
                     return Err(refused(
                         "checkpoint-ref",
@@ -594,10 +649,10 @@ fn refuse_withdrawn_ref(
 }
 
 fn checkpoint_ref(
-    bare: &OwnedFd,
+    bare: &HeldDir,
     run: &str,
     path: &Path,
-    worker: u32,
+    worker: Party<'_>,
     checkpoints: &[Value],
     repo: &str,
 ) -> Result<Option<String>, LaneError> {
@@ -637,6 +692,7 @@ fn refuse_missing_previous_bares(
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn git_from_bare(bare: &OwnedFd, args: &[&str]) -> std::io::Result<std::process::Output> {
     let raw = bare.as_raw_fd();
@@ -683,21 +739,28 @@ fn git_from_bare(bare: &OwnedFd, args: &[&str]) -> std::io::Result<std::process:
     })
 }
 
-fn verify_bare(
-    bare: &OwnedFd,
-    path: &Path,
-    run: &str,
-    expected: Option<&str>,
-    loop_uid: u32,
-) -> Result<(), LaneError> {
-    let config_path = path.join("config");
-    let config = child(bare, "config", &config_path)?;
-    checked(&config, &config_path, loop_uid, false, Some(0o600))?;
+/// Read the private settings of a preserved bare, or one byte more than their limit.
+#[cfg(unix)]
+fn bare_config(bare: &OwnedFd, config_path: &Path, loop_uid: u32) -> Result<Vec<u8>, LaneError> {
+    let config = child(bare, "config", config_path)?;
+    checked(&config, config_path, loop_uid, false, Some(0o600))?;
     let mut bytes = Vec::new();
     File::from(config)
         .take(65_537)
         .read_to_end(&mut bytes)
-        .map_err(|error| refused("checkpoint-bare", &config_path, error))?;
+        .map_err(|error| refused("checkpoint-bare", config_path, error))?;
+    Ok(bytes)
+}
+
+fn verify_bare(
+    bare: &HeldDir,
+    path: &Path,
+    run: &str,
+    expected: Option<&str>,
+    loop_uid: Party<'_>,
+) -> Result<(), LaneError> {
+    let config_path = path.join("config");
+    let bytes = bare_config(bare, &config_path, loop_uid)?;
     if bytes.len() > 65_536 {
         return Err(refused(
             "checkpoint-bare",
@@ -763,7 +826,7 @@ fn verify_bare(
 /// Recheck the recorded preservation through held descriptors before an external checkout.
 #[derive(Debug)]
 pub(super) struct VerifiedBare {
-    pub fd: OwnedFd,
+    pub fd: HeldDir,
     pub path: PathBuf,
 }
 
@@ -794,7 +857,7 @@ pub(super) fn seed_descends(
 }
 
 pub(super) fn verify_seed_ref(
-    bare: &OwnedFd,
+    bare: &HeldDir,
     path: &Path,
     name: &str,
     run: &str,
@@ -838,14 +901,14 @@ pub(super) fn verify_seed_ref(
 /// Refuses missing, linked, changed, or incomplete preserved content.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn verify_preserved_copy(
-    run_fd: &OwnedFd,
+    run_fd: &HeldDir,
     driver_dir: &Path,
     index: u64,
     files: &[Value],
     repo: &str,
     run: &str,
     expected: &str,
-    loop_uid: u32,
+    loop_uid: Party<'_>,
 ) -> Result<VerifiedBare, LaneError> {
     verify_preserved_copy_state(
         run_fd,
@@ -859,16 +922,58 @@ pub(super) fn verify_preserved_copy(
     )
 }
 
+/// Open a recorded file through every directory that leads to it.
+#[cfg(unix)]
+fn recorded_file(
+    snapshot: &OwnedFd,
+    snapshot_path: &Path,
+    relative: &str,
+    loop_uid: u32,
+) -> Result<(OwnedFd, PathBuf), LaneError> {
+    let mut components = Path::new(relative).components().peekable();
+    if components.peek().is_none() {
+        return Err(refused(
+            "checkout-checkpoint",
+            snapshot_path,
+            "file path is empty",
+        ));
+    }
+    let mut current = nix::unistd::dup(snapshot)
+        .map_err(|error| refused("checkout-checkpoint", snapshot_path, error))?;
+    let mut path = snapshot_path.to_path_buf();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(refused(
+                "checkout-checkpoint",
+                snapshot_path,
+                "file path has a dotted component",
+            ));
+        };
+        let word = name.to_str().ok_or_else(|| {
+            refused(
+                "checkout-checkpoint",
+                snapshot_path,
+                "file path is not UTF-8",
+            )
+        })?;
+        path.push(name);
+        let next = child(&current, word, &path)?;
+        checked(&next, &path, loop_uid, components.peek().is_some(), None)?;
+        current = next;
+    }
+    Ok((current, path))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn verify_preserved_copy_state(
-    run_fd: &OwnedFd,
+    run_fd: &HeldDir,
     driver_dir: &Path,
     index: u64,
     files: &[Value],
     repo: &str,
     run: &str,
     expected: Option<&str>,
-    loop_uid: u32,
+    loop_uid: Party<'_>,
 ) -> Result<VerifiedBare, LaneError> {
     let preserved_path = driver_dir.join("preserved");
     let preserved = child(run_fd, "preserved", &preserved_path)?;
@@ -909,37 +1014,7 @@ pub(super) fn verify_preserved_copy_state(
                 "file path is malformed",
             )
         })?;
-        let mut components = Path::new(relative).components().peekable();
-        if components.peek().is_none() {
-            return Err(refused(
-                "checkout-checkpoint",
-                &snapshot_path,
-                "file path is empty",
-            ));
-        }
-        let mut current = nix::unistd::dup(&snapshot)
-            .map_err(|error| refused("checkout-checkpoint", &snapshot_path, error))?;
-        let mut path = snapshot_path.clone();
-        while let Some(component) = components.next() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(refused(
-                    "checkout-checkpoint",
-                    &snapshot_path,
-                    "file path has a dotted component",
-                ));
-            };
-            let word = name.to_str().ok_or_else(|| {
-                refused(
-                    "checkout-checkpoint",
-                    &snapshot_path,
-                    "file path is not UTF-8",
-                )
-            })?;
-            path.push(name);
-            let next = child(&current, word, &path)?;
-            checked(&next, &path, loop_uid, components.peek().is_some(), None)?;
-            current = next;
-        }
+        let (current, path) = recorded_file(&snapshot, &snapshot_path, relative, loop_uid)?;
         let expected_digest = saved["sha256"]
             .as_str()
             .ok_or_else(|| refused("checkout-checkpoint", &path, "file digest is absent"))?;
@@ -972,6 +1047,7 @@ fn instant() -> Result<u128, LaneError> {
         .map_err(|error| LaneError::operation("checkpoint-clock", error.to_string()))
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) fn random_token() -> Result<String, LaneError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1006,6 +1082,7 @@ pub(crate) fn random_token() -> Result<String, LaneError> {
     Ok(token)
 }
 
+#[cfg(unix)]
 pub(super) fn existing_checkpoint_lock(
     root: &Path,
     run: &str,
@@ -1042,6 +1119,7 @@ pub(super) fn existing_checkpoint_lock(
         .map_err(|(_file, error)| refused("checkpoint-round", &path, error))
 }
 
+#[cfg(unix)]
 pub(super) fn checkpoint_locks(
     root: &Path,
     run: &str,
@@ -1059,6 +1137,7 @@ pub(super) fn checkpoint_locks(
     }
 }
 
+#[cfg(unix)]
 pub(super) fn checkpoint_locks_at(
     root: &OwnedFd,
     run: &str,
@@ -1141,6 +1220,17 @@ fn append_attempt(
     Ok(())
 }
 
+/// Whether a value has the form in which seeding records its source.
+#[cfg(unix)]
+fn recorded_identity(identity: &Value) -> bool {
+    identity.as_object().is_some_and(|fields| {
+        fields.len() == 5
+            && ["device", "inode", "uid", "gid", "mode"]
+                .iter()
+                .all(|key| fields.get(*key).and_then(Value::as_u64).is_some())
+    })
+}
+
 fn declared_sources(record: &Value) -> Result<Vec<Value>, LaneError> {
     record["declared_sources"]
         .as_array()
@@ -1159,12 +1249,8 @@ fn declared_sources(record: &Value) -> Result<Vec<Value>, LaneError> {
                     && if source["seed"].is_null() {
                         source["source_identity"].is_null() && source["seeded_at_unix_ns"].is_null()
                     } else {
-                        source["source_identity"].as_object().is_some_and(|fields| {
-                            fields.len() == 5
-                                && ["device", "inode", "uid", "gid", "mode"]
-                                    .iter()
-                                    .all(|key| fields.get(*key).and_then(Value::as_u64).is_some())
-                        }) && source["seeded_at_unix_ns"].as_u64().is_some()
+                        recorded_identity(&source["source_identity"])
+                            && source["seeded_at_unix_ns"].as_u64().is_some()
                     }
             })
         })
@@ -1313,6 +1399,7 @@ fn valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+#[cfg(unix)]
 fn residue_at(
     run_fd: &OwnedFd,
     driver_dir: &Path,
@@ -1349,9 +1436,9 @@ fn residue_at(
 
 fn pending_preview(
     record: &Value,
-    run_fd: &OwnedFd,
+    run_fd: &HeldDir,
     driver_dir: &Path,
-    loop_uid: u32,
+    loop_uid: Party<'_>,
 ) -> Result<Option<Value>, LaneError> {
     pending_marker(record)?
         .map(|marker| {
@@ -1394,6 +1481,7 @@ fn record_failure(
     publish_reservation(reservation, &failed)
 }
 
+#[cfg(unix)]
 fn recover_private_failure(
     root: &Path,
     run: &str,
@@ -1506,6 +1594,7 @@ fn recover_private_failure(
 /// # Errors
 ///
 /// Refuses unsafe roots or a failed private checkpoint.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn run(owner_home: &Path, request: &CheckpointRequest) -> Result<Value, LaneError> {
     let (plan, settings) =
@@ -1615,6 +1704,7 @@ pub fn run(owner_home: &Path, request: &CheckpointRequest) -> Result<Value, Lane
 /// # Errors
 ///
 /// Refuses a live round, unsafe source, absent ref, failed copy or unreachable object.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn private_run(owner_home: &Path, request: &CheckpointRequest) -> Result<Value, LaneError> {
     if !Uid::effective().is_root() {
@@ -1643,12 +1733,31 @@ pub fn private_run(owner_home: &Path, request: &CheckpointRequest) -> Result<Val
     private_run_with_plan(plan, root, request, 0)
 }
 
+/// The user of the run's worker, whom the plan names from here on.
+#[cfg(unix)]
+fn recorded_worker(record: &Value, plan: &mut crate::plan::Plan) -> Result<u32, LaneError> {
+    let worker = record["worker_uid"]
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(|| LaneError::input("checkpoint-record", "worker UID is absent"))?;
+    plan.select_worker_uid(worker)?;
+    Ok(worker)
+}
+
+/// Whether the walked files of a source include this path, which leads Git elsewhere.
+#[cfg(unix)]
+fn holds_external_path(_bare: &OwnedFd, recorded: &Path, files: &[Value]) -> bool {
+    files
+        .iter()
+        .any(|file| file["path"].as_str() == recorded.to_str())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn private_run_with_plan(
     mut plan: crate::plan::Plan,
     root: &Path,
     request: &CheckpointRequest,
-    namespace_owner: u32,
+    namespace_owner: Party<'_>,
 ) -> Result<Value, LaneError> {
     let reservation = reservation_path(root, &request.run);
     let (_lease, _mailbox) =
@@ -1658,13 +1767,15 @@ pub(super) fn private_run_with_plan(
     if record["loop"] != request.loop_name
         || record["run"] != request.run
         || record["phase"] != "settled"
-        || !super::settle::final_round_ready(&record)
+        || !final_round_ready(&record)
     {
         return Err(LaneError::input(
             "checkpoint-round",
             "run has no settled final round",
         ));
     }
+    #[cfg(windows)]
+    host::refuse_started_collection(&record)?;
     let pending = pending_marker(&record)?;
     if pending.is_some() && !request.dry_run {
         return Err(LaneError::input(
@@ -1686,11 +1797,7 @@ pub(super) fn private_run_with_plan(
             "checkpoint count exceeds reservation bound",
         ));
     }
-    let worker = record["worker_uid"]
-        .as_u64()
-        .and_then(|uid| u32::try_from(uid).ok())
-        .ok_or_else(|| LaneError::input("checkpoint-record", "worker UID is absent"))?;
-    plan.select_worker_uid(worker)?;
+    let worker = recorded_worker(&record, &mut plan)?;
     if record["plan"]["home"] != plan.home.display().to_string()
         || record["plan"]["driver_dir"] != plan.driver_dir.display().to_string()
     {
@@ -1699,9 +1806,9 @@ pub(super) fn private_run_with_plan(
             "recorded paths differ from run",
         ));
     }
-    let loop_uid = super::recorded_loop_uid(&record)?;
-    let held_root = home::pin_parent(root, namespace_owner)?;
-    let run_fd = home::pin_loop_round_at(&held_root, root, &plan.driver_dir, loop_uid)?;
+    let loop_uid = loop_party(&record)?;
+    let held_root = pin_parent(root, namespace_owner)?;
+    let run_fd = pin_loop_round_at(&held_root, root, &plan.driver_dir, loop_uid)?;
     checked(&run_fd, &plan.driver_dir, loop_uid, true, Some(0o700))?;
     if pending.is_some() {
         let preview = pending_preview(&record, &run_fd, &plan.driver_dir, loop_uid)?;
@@ -1709,7 +1816,7 @@ pub(super) fn private_run_with_plan(
             json!({"schema":1,"command":"checkpoint","loop":request.loop_name,"run":request.run,"dry_run":true,"pending":preview}),
         );
     }
-    let home_parent = home::pin_parent(
+    let home_parent = pin_parent(
         plan.home
             .parent()
             .ok_or_else(|| LaneError::input("checkpoint-path", "home parent is absent"))?,
@@ -1898,10 +2005,7 @@ pub(super) fn private_run_with_plan(
                         "objects/info/http-alternates",
                     ] {
                         let name = PathBuf::from("sources").join(&bare_name).join(forbidden);
-                        if files
-                            .iter()
-                            .any(|file| file["path"].as_str() == name.to_str())
-                        {
+                        if holds_external_path(&bare, &name, &files) {
                             return Err(refused(
                                 "checkpoint-bare",
                                 &bare_path.join(forbidden),
@@ -2007,7 +2111,7 @@ pub(super) fn private_run_with_plan(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{
         CheckpointRequest, PendingMarker, ResidueObservation, append_attempt, bare_ref_row,
@@ -2389,7 +2493,7 @@ mod tests {
         }
     }
 
-    fn observation(present: bool) -> ResidueObservation {
+    const fn observation(present: bool) -> ResidueObservation {
         ResidueObservation {
             present: Some(present),
             valid: true,

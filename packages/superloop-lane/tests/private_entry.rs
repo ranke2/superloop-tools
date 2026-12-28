@@ -1,5 +1,7 @@
 //! Exercise private command forms through the installed binary entry, including descriptor binding.
 
+#![cfg(unix)]
+
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 

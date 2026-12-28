@@ -70,11 +70,20 @@ struct Hold {
     cpu_ms: Option<u64>,
 }
 
+/// Processor time of the calling thread, from its own kernel clock.
+#[cfg(unix)]
 fn thread_cpu() -> Option<Duration> {
     let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
     let seconds = u64::try_from(time.tv_sec()).ok()?;
     let nanoseconds = u32::try_from(time.tv_nsec()).ok()?;
     (nanoseconds < 1_000_000_000).then(|| Duration::new(seconds, nanoseconds))
+}
+
+/// Processor time of the calling thread. The platform layer offers no per-thread
+/// reading, so the line reports `null`, its word for an unavailable reading.
+#[cfg(windows)]
+const fn thread_cpu() -> Option<Duration> {
+    None
 }
 
 fn millis(value: Duration) -> u64 {
@@ -504,6 +513,24 @@ mod tests {
         assert!(value["helper_cpu_ms"].is_null());
     }
 
+    /// Wall time passes during the hold, so a zero or a wall-clock stand-in for
+    /// the missing reading would appear as a number.
+    /// ´test:unit:windows-exclusive-hold-reports-thread-cpu-as-unavailable´
+    #[cfg(windows)]
+    #[test]
+    fn windows_exclusive_hold_reports_thread_cpu_as_unavailable() {
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert!(value["hold_ms"].as_u64().unwrap() >= 20);
+        assert_eq!(value["owner_thread_cpu_ms"], serde_json::Value::Null);
+    }
+
     /// ´test:unit:exclusive-hold-counts-digest-owner-submissions´
     #[test]
     fn exclusive_hold_counts_digest_owner_submissions() {
@@ -533,6 +560,7 @@ mod tests {
     }
 
     /// ´test:unit:exclusive-hold-counts-each-production-leaf-read´
+    #[cfg(unix)]
     #[test]
     fn exclusive_hold_counts_each_production_leaf_read() {
         use std::os::fd::OwnedFd;
@@ -558,6 +586,32 @@ mod tests {
                 .unwrap(),
             b"seven!"
         );
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert_eq!(value["read_bytes"], 12);
+    }
+
+    /// Two reads count, an absent record and a refused one do not.
+    /// ´test:unit:windows-exclusive-hold-counts-each-production-leaf-read´
+    #[cfg(windows)]
+    #[test]
+    fn windows_exclusive_hold_counts_each_production_leaf_read() {
+        use crate::pinned::fixtures;
+
+        let directory = tempfile::tempdir().unwrap();
+        fixtures::file(directory.path(), "record", &fixtures::private(), b"seven!");
+        let parent = crate::held::HeldDir::open_root(directory.path()).unwrap();
+        let owner = crate::held::current_owner().unwrap();
+        let read = |name, limit| super::super::read_leaf(&parent, name, &owner, limit);
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        assert_eq!(read("record", 64).unwrap().unwrap(), b"seven!");
+        assert_eq!(read("record", 6).unwrap().unwrap(), b"seven!");
+        assert_eq!(read("absent", 64).unwrap(), None);
+        read("record", 5).unwrap_err();
         guard.releasing();
         let line = guard.line.as_ref().unwrap();
         let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();

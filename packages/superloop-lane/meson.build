@@ -19,31 +19,56 @@ pkg_superloop_lane_rust = files(
   'src/signin_home/repair.rs',
   'src/signin_home/claude.rs',
   'src/signin_home/claude_fs.rs',
+  'src/signin_home/claude_fs_windows.rs',
   'src/signin_home/claude_move.rs',
   'src/signin_home/claude_pool_import.rs',
+  'src/signin_home/claude_pool_import_windows.rs',
   'src/signin_home/claude_rewrite.rs',
   'src/signin_home/claude_scan.rs',
+  'src/signin_home/claude_windows.rs',
+  'src/signin_home/ssh_text.rs',
+  'src/signin_home/upkeep_windows.rs',
+  'src/signin_home/windows.rs',
   'src/credential/pool_placement.rs',
   'tests/claude_pool_import_mapped.sh',
   'tests/claude_pool_rollback_mapped.sh',
   'tests/claude_pool_mapped.rs',
   'src/worker_launch.rs',
   'src/gateway_dispatch.rs',
+  'src/program_start.rs',
   'tests/private_dispatch.rs',
+  'tests/windows_dispatch.rs',
   'tests/signin_home_contract.rs',
   'src/requests/channel.rs',
   'src/requests/view_tests.rs',
   'src/requests/channel_client.rs',
+  'src/requests/channel_client_windows_tests.rs',
   'src/requests/channel_commands.rs',
   'src/requests/test_helper.rs',
+  'src/account.rs',
+  'src/engine.rs',
+  'src/engine_gate.rs',
   'src/error.rs',
+  'src/host_refusal.rs',
+  'src/held.rs',
+  'src/door_peer.rs',
+  'src/route_child.rs',
+  'src/main_windows.rs',
+  'src/shared_names.rs',
   'src/fixture_exec.rs',
   'tests/support/registry_entry.rs',
   'src/home.rs',
+  'src/home_windows.rs',
+  'src/box_entry_windows.rs',
   'src/build.rs',
+  'src/build_windows.rs',
+  'src/tool_folder_windows.rs',
+  'src/tool_folder_windows_tests.rs',
   'src/build_payload.rs',
   'src/claude_image_probe.py',
   'src/container_helper.rs',
+  'src/container_helper_windows.rs',
+  'src/container_helper_windows_tests.rs',
   'src/container_entry.rs',
   'src/runtime_admission.rs',
   'src/runtime_admission/fixture.rs',
@@ -61,6 +86,9 @@ pkg_superloop_lane_rust = files(
   'tests/support/resume_host_scope.rs',
   'src/door.rs',
   'src/door/startup_tests.rs',
+  'src/door/windows_tests.rs',
+  'src/door/service_windows.rs',
+  'src/door/service_windows_tests.rs',
   'src/door/concurrent_tests.rs',
   'src/door_sign_in_private.py',
   'tests/door_projection_entry.rs',
@@ -77,7 +105,13 @@ pkg_superloop_lane_rust = files(
   'src/door/route_tests.rs',
   'tests/node_entry_main.rs',
   'src/install.rs',
+  'src/install/form.rs',
+  'src/install_windows.rs',
+  'src/install_windows_tests.rs',
   'src/install_door.rs',
+  'src/install_door/form.rs',
+  'src/install_door_windows.rs',
+  'src/install_door_windows_tests.rs',
   'src/door_node.rs',
   'src/install_private.rs',
   'src/launch.rs',
@@ -90,6 +124,8 @@ pkg_superloop_lane_rust = files(
   'src/launch/census_reply_rewrite.rs',
   'src/launch/door_scope.rs',
   'src/launch/checkpoint.rs',
+  'src/launch/checkpoint_windows.rs',
+  'src/launch/checkpoint_windows_tests.rs',
   'src/launch/checkout.rs',
   'src/launch/driver_report.rs',
   'src/launch/exercise.rs',
@@ -106,18 +142,24 @@ pkg_superloop_lane_rust = files(
   'src/launch/exercise_mounts.rs',
   'src/launch/follow.rs',
   'src/launch/harvest.rs',
+  'src/launch/harvest_windows.rs',
+  'src/launch/harvest_windows_tests.rs',
   'src/launch/imports.rs',
   'src/launch/letters.rs',
   'src/launch/matrix.rs',
   'src/launch/network_evidence.rs',
   'src/launch/reader_entry.rs',
   'src/launch/reaping.rs',
+  'src/launch/reaping_windows.rs',
+  'src/launch/reaping_windows_tests.rs',
   'src/launch/repin_door.rs',
   'src/launch/repin_door_tests.rs',
   'src/launch/reply_entry.rs',
   'src/launch/report.rs',
   'src/launch/report/tests.rs',
   'src/launch/reservation_census.rs',
+  'src/launch/reservation_windows.rs',
+  'src/launch/reservation_windows_tests.rs',
   'src/launch/retire.rs',
   'src/launch/retire_proof.rs',
   'src/launch/retire_absences.rs',
@@ -125,23 +167,40 @@ pkg_superloop_lane_rust = files(
   'src/launch/retire_node.rs',
   'src/launch/retire_node_rewrite.rs',
   'src/launch/retire_node_tests.rs',
+  'src/launch/retire_windows.rs',
+  'src/launch/retire_windows_tests.rs',
   'src/launch/rotation.rs',
+  'src/launch/rotation_windows.rs',
+  'src/launch/rotation_windows_tests.rs',
   'src/launch/rounds.rs',
+  'src/launch/rounds_windows.rs',
+  'src/launch/rounds_windows_tests.rs',
   'src/launch/workspace.rs',
   'src/launch/settle.rs',
+  'src/launch/settle_windows_tests.rs',
+  'src/launch/start_windows.rs',
+  'src/launch/start_windows_tests.rs',
   'src/launch/steering.rs',
   'src/launch/seed.rs',
+  'src/launch/seed_windows.rs',
   'src/lib.rs',
   'src/main.rs',
   'src/plan.rs',
+  'src/plan_windows.rs',
+  'src/plan_confined.rs',
   'src/pinned.rs',
+  'src/pinned_windows.rs',
   'src/prepare.rs',
   'src/repair.rs',
   'src/requests.rs',
+  'src/supervise.rs',
+  'src/supervise/windows.rs',
+  'src/supervise/windows_tests.rs',
   'src/requests/conversion_report.rs',
   'src/requests/conversion_record.rs',
   'src/requests/commands.rs',
   'src/requests/provision.rs',
+  'src/requests/provision_windows_tests.rs',
   'src/requests/modes.rs',
   'src/requests/command.rs',
   'src/requests/store.rs',
@@ -151,10 +210,13 @@ pkg_superloop_lane_rust = files(
   'src/requests/store/view.rs',
   'src/requests/store/snapshot.rs',
   'src/requests/store/publication_tests.rs',
+  'src/requests/store/windows_tests.rs',
   'src/requests/judgement.rs',
   'src/requests/rewrite.rs',
+  'src/requests/rewrite_windows_tests.rs',
   'src/door/agent.rs',
   'src/door/agent/usage.rs',
+  'src/door/agent/windows.rs',
   'src/door/agent_exercise.rs',
   'src/door/agent_probes.rs',
   'src/door/config.rs',
@@ -164,8 +226,15 @@ pkg_superloop_lane_rust = files(
   'src/settings.rs',
   'src/sign_in.rs',
   'src/credential.rs',
+  'src/credential_windows.rs',
+  'src/credential_windows/claude.rs',
+  'src/credential_windows/claude_tests.rs',
+  'src/credential_windows/door.rs',
+  'src/credential/form.rs',
+  'src/credential/tests_windows.rs',
   'src/credential/tests/transaction.rs',
   'src/vendor_proxy.rs',
+  'src/vendor_proxy_windows.rs',
   'src/vendor_net.rs',
   'src/bin/door-ssh.rs',
   'src/bin/door-service.rs',
@@ -185,6 +254,19 @@ pkg_superloop_lane_rust = files(
   'tests/support/vendor_fixture.rs',
   'tests/support/entry.rs',
   'tests/support/temporary_root.rs',
+  'tests/support/windows_refusal.rs',
+  'tests/windows_bound_roots.rs',
+  'tests/windows_census.rs',
+  'tests/windows_refusals.rs',
+  'tests/windows_signin_home.rs',
+  'tests/windows_supervise.rs',
+  'tests/windows_install.rs',
+  'tests/windows_lane_flow.rs',
+  'tests/windows_pool_state.rs',
+  'tests/windows_door_entry.rs',
+  'tests/windows_requests_entry.rs',
+  'tests/windows_vendor_proxy_entry.rs',
+  'tests/windows_vendor_container.rs',
   'tests/install_door_entry.rs',
   'tests/census_entry.rs',
   'tests/requests_entry.rs',
@@ -197,6 +279,7 @@ pkg_superloop_lane_rust = files(
 pkg_superloop_lane_prose = files(
   'README.md',
   'data/worker-AGENTS.md',
+  'data/worker-AGENTS-confined.md',
 )
 
 pkg_superloop_lane_toml = files('data/codex-config.toml')
@@ -280,29 +363,39 @@ pkg_superloop_lane_rust += files(
   'src/driver/agy/entry.rs',
   'src/driver/agy/home.rs',
   'src/driver/agy/mod.rs',
+  'src/driver/agy/windows.rs',
   'src/driver/claude/entry.rs',
   'src/driver/claude/home.rs',
   'src/driver/claude/mod.rs',
+  'src/driver/claude/windows.rs',
   'src/driver/claude/workspace.rs',
+  'src/driver/claude/workspace_windows.rs',
   'src/driver/codex/entry.rs',
   'src/driver/codex/mod.rs',
   'src/driver/follow/entry.rs',
   'src/driver/follow/mod.rs',
   'src/driver/follow/tests/mod.rs',
+  'src/driver/follow/tests/windows.rs',
   'src/driver/mod.rs',
   'src/driver/status/entry.rs',
   'src/driver/status/mod.rs',
   'src/driver/status/tests/mod.rs',
+  'src/driver/status/windows.rs',
   'tests/driver_agy/subprocess_contract.rs',
+  'tests/driver_agy_windows.rs',
   'tests/driver_claude/subprocess_contract.rs',
   'tests/driver_claude/support/mod.rs',
+  'tests/driver_claude_windows.rs',
   'tests/driver_codex/subprocess_contract.rs',
   'tests/driver_codex/support/mod.rs',
   'tests/driver_codex/timing.rs',
+  'tests/driver_codex_windows.rs',
   'tests/driver_follow/subprocess_contract.rs',
   'tests/driver_follow/support/mod.rs',
+  'tests/driver_follow_windows.rs',
   'tests/driver_status/subprocess_contract.rs',
   'tests/driver_status/support/mod.rs',
+  'tests/driver_status_windows.rs',
 )
 
 pkg_superloop_lane_prose += files(
@@ -328,6 +421,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lane/tests/bound_roots_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-lane\")#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Assert bound-roots usage refusal keeps raw arguments out of diagnostics","binding":"CARGO_BIN_EXE_superloop-lane"}
 {"kind":"call","site":"packages/superloop-lane/tests/bound_roots_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-lane\")#3","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Assert bound-roots refuses terminal stdout before scanning","binding":"CARGO_BIN_EXE_superloop-lane"}
 {"kind":"call","site":"packages/superloop-lane/src/door/workspace_adapter.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the lane unit test with fixture identity and private protocol descriptors to test the real node serving code","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/src/door/workspace_adapter.rs:std :: env :: current_exe () . expect (\"test executable\")#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the same test binary as the descendant of a Windows route, which holds a file lock until the route unit ends","binding":"current_exe"}
 {"kind":"call","site":"packages/superloop-lane/src/door/workspace_adapter.rs:\"/bin/sh\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"test-executable","contract":"Stand in for a missing node entry and require the typed compute tool refusal"}
 {"kind":"call","site":"packages/superloop-lane/src/door/workspace_adapter.rs:\"/bin/sh\"#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"test-executable","contract":"Stand in for a stalled node route and require the bounded incomplete result"}
 {"kind":"call","site":"packages/superloop-lane/src/door/workspace_adapter.rs:\"/bin/sh\"#3","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"test-executable","contract":"Hold a local stand-in route open to verify the interrupted call is bounded and reaped"}
@@ -391,6 +485,9 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lane/src/home.rs:\"git\"#3","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
 {"kind":"call","site":"packages/superloop-lane/src/home.rs:\"git\"#4","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
 {"kind":"call","site":"packages/superloop-lane/src/home.rs:\"git\"#5","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
+{"kind":"call","site":"packages/superloop-lane/src/home_windows.rs:\"git\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/checkout.rs:\"git\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
+{"kind":"delegated-call","identity":"lane-windows-checkout-git","caller":"superloop-lane","callee":"external:git.exe","selector":"folder.join(\"git.exe\")","lookup":"configured-external","execution_host":"Windows owner host","path":"packages/superloop-lane/src/launch/checkout.rs","anchor":".map(|folder| folder.join(\"git.exe\"))","contract":"Fill an external checkout and seed or check a bare repository through git from an absolute folder of PATH in a kill unit, after the check of who can replace the program, with a fixed environment and a deadline"}
 {"kind":"call","site":"packages/superloop-lane/src/install.rs:\"sh\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"sh\"","callee":"external:sh","lookup":"public-command","contract":"POSIX shell command execution with the supplied arguments, streams and exit status"}
 {"kind":"call","site":"packages/superloop-lane/src/launch/checkout.rs:\"/usr/bin/git\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/usr/bin/git\"","callee":"external:/usr/bin/git","lookup":"configured-external","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
 {"kind":"call","site":"packages/superloop-lane/src/launch/checkout.rs:\"/usr/bin/git\"#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/usr/bin/git\"","callee":"external:/usr/bin/git","lookup":"configured-external","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
@@ -479,6 +576,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lane/src/launch.rs:& request . podman_bin#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& request . podman_bin","callee":"external:container-engine","lookup":"configured-external","setting":"request.podman_bin","contract":"Podman runs the lane container helper with its exact helper argv, descriptor transfer, driver directory, owner home and runs root"}
 {"kind":"call","site":"packages/superloop-lane/src/plan.rs:entry_bin#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"entry_bin","callee":"bin/superloop","lookup":"configured-external","setting":"workers.toml entry_bin","contract":"Configured entry registry LOOP returns bounded registry JSON before planning; timeout terminates and reaps the child group"}
 {"kind":"call","site":"packages/superloop-lane/src/requests/channel_client.rs:& self . helper#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& self . helper","callee":"libexec/requests-helper","lookup":"private-exact-path","setting":"SUPERLOOP_LANE_REQUESTS_HELPER","contract":"Collection commands and pure registry snapshot validation through exact helper arguments with bounded stdin, response streams and exit status"}
+{"kind":"call","site":"packages/superloop-lane/src/requests/channel_client_windows_tests.rs:& descendant . program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& descendant . program","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection and an explicit role as the descendant of a stand-in helper, which holds a file until the helper's unit ends"}
 {"kind":"call","site":"packages/superloop-lane/src/tests/launch.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection and explicit environment markers for process isolation"}
 {"kind":"call","site":"packages/superloop-lane/tests/door_signal_entry.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection and explicit environment markers for process isolation"}
 {"kind":"call","site":"packages/superloop-lane/src/build.rs:& spec . program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& spec . program","callee":"external:lane-build-command-plan","lookup":"configured-external","setting":"CommandSpec.program","contract":"Execute owner-pinned build or version-probe program with exact argv, cleared environment and process-group cleanup"}
@@ -488,7 +586,6 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lane/src/workspace_node_tests.rs:\"/usr/bin/sleep\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/usr/bin/sleep\"","callee":"external:/usr/bin/sleep","lookup":"test-executable","contract":"Keep a sibling process alive after the workspace command ends to prove its exec does not retain the node entry output pipes"}
 {"kind":"call","site":"packages/superloop-lane/src/workspace_executor.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"external:admitted-workspace-program","lookup":"configured-external","setting":"authenticated workspace execution envelope","contract":"Execute the admitted exact argv or named shell in the retained workspace cwd with explicit declared environment, process-group deadline and child measurements; no current caller"}
 {"kind":"call","site":"packages/superloop-lane/src/door/transport.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"external:/usr/bin/ssh","lookup":"configured-external","setting":"transport command template","contract":"SSH with explicit no-config mode, registered key/host and exact remote command framing"}
-{"kind":"call","site":"packages/superloop-lane/src/door/transport.rs:template . get_program ()#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"template . get_program ()","callee":"external:/usr/bin/ssh","lookup":"configured-external","setting":"transport command template","contract":"SSH with explicit no-config mode, registered key/host and exact remote command framing"}
 {"kind":"call","site":"packages/superloop-lane/src/door/transport.rs:& script#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& script","callee":"fixture:superloop-lane:exec-races","lookup":"test-executable","setting":"fixture script","contract":"Test SSH fixture execution while an executable writer is held and released"}
 {"kind":"call","site":"packages/superloop-lane/src/door/transport.rs:& script#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& script","callee":"fixture:superloop-lane:exec-races","lookup":"test-executable","setting":"fixture script","contract":"Test SSH fixture execution while an executable writer is held and released"}
 {"kind":"call","site":"packages/superloop-lane/src/door/transport.rs:& decoded [0]#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& decoded [0]","callee":"fixture:superloop-lane:workspace-shell-oracle","lookup":"test-executable","setting":"fixture script","contract":"Compare a simple leading environment assignment sent as argv with the same command interpreted by the shell"}
@@ -522,16 +619,16 @@ dependency_ledger += ['''
 {"kind":"payload","path":"packages/superloop-lane/src/launch/exercise_mounts_probe.py","form":"python","sha256":"563a8b8fae5993a1cb35ec24f29a50e38435cc7a4324cdaaf60b70c0d3e00b34","owner":"superloop-lane","interpreter":"Python 3 standard library","execution_host":"recorded worker box","version_authority":"packages/superloop-lane/Cargo.toml","contract":"Measure the declared mount accessibility from inside the box","calls":[]}
 {"kind":"payload","path":"packages/superloop-lane/src/launch/exercise_network_probe.py","form":"python","sha256":"f2dbf96dd05f4fe7db8016e2a0a2cd727095e332d24c8ba88fa8d2b4ba7c184d","owner":"superloop-lane","interpreter":"Python 3 standard library","execution_host":"recorded worker box","version_authority":"packages/superloop-lane/Cargo.toml","contract":"Measure direct routes and vendor and door socket reachability","calls":[{"callee":"libexec/door-ssh","selector":"/home/worker/.local/libexec/superloop/ssh","anchor":"subprocess.run(","contract":"Pinned worker stub receives the probe request and returns bounded transport evidence","lookup":"private-exact-path","execution_host":"recorded worker box"}]}
 {"kind":"call","site":"packages/superloop-lane/src/fixture_exec.rs:executable . as_ptr () , executable . as_ptr () , c\"-c\" . as_ptr () , c\":\" . as_ptr () , std :: ptr :: null ::< nix :: libc :: c_char > () ,#1","caller":"superloop-lane","owner":"LOOPHOME","selector":"executable . as_ptr () , executable . as_ptr () , c\"-c\" . as_ptr () , c\":\" . as_ptr () , std :: ptr :: null ::< nix :: libc :: c_char > () ,","callee":"external:/bin/sh","lookup":"test-executable","contract":"Fork/exec fixture executes /bin/sh -c : after its descriptor handoff; no production command is run"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#1","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"public-command","contract":"Resolve the required env executable during configuration and refuse if unavailable","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#1","sha256":"380ca9ebdf1ec3d6a7ec58324dec34aea32bd7c133eba43b1b9d7de45aa77c78","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#2","sha256":"edb7d643a37808fa2dbd0a2e8868423873b75625ea8b7ddf4b7f7f4d3d824886","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#3","sha256":"0e008b9401fd1901d74e0fcd12daf6af0c241722ffe92f7e55be10ce7b4d123d","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#4","sha256":"264bf431f99a91261863f3017d7a40625cc75a96fee9669c0562562a225896b2","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#5","sha256":"0da4c6b6f93cacc9ecbf8359164cece455e55f7cbd5b7c5fc78c67932c56286d","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#2","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#3","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#4","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#5","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#1","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"public-command","contract":"Resolve the required env executable during configuration and refuse if unavailable","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#1","sha256":"380ca9ebdf1ec3d6a7ec58324dec34aea32bd7c133eba43b1b9d7de45aa77c78","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#2","sha256":"edb7d643a37808fa2dbd0a2e8868423873b75625ea8b7ddf4b7f7f4d3d824886","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#3","sha256":"0e008b9401fd1901d74e0fcd12daf6af0c241722ffe92f7e55be10ce7b4d123d","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#4","sha256":"264bf431f99a91261863f3017d7a40625cc75a96fee9669c0562562a225896b2","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:custom_target#5","sha256":"0da4c6b6f93cacc9ecbf8359164cece455e55f7cbd5b7c5fc78c67932c56286d","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#2","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#3","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#4","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:find_program#5","caller":"meson:superloop-lane","owner":"superloop-lane","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c"}
 {"kind":"call","site":"packages/superloop-lane/src/door.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the exact lock fixture in an isolated test process so unrelated forks cannot extend its file-description locks","binding":"current_exe"}
 {"kind":"call","site":"packages/superloop-lane/tests/driver_claude/subprocess_contract.rs:\"/bin/sh\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"configured-external","contract":"POSIX shell command execution with the supplied arguments, streams and exit status"}
 {"kind":"call","site":"packages/superloop-lane/tests/driver_claude/support/mod.rs:driver#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"driver","callee":"bin/superloop-lane","lookup":"test-executable","setting":"CARGO_BIN_EXE_superloop-lane or its copied fixture","contract":"Run the driver with isolated home, runs root and configured fake backend"}
@@ -547,7 +644,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lane/tests/driver_codex/subprocess_contract.rs:\"kill\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"kill\"","callee":"external:kill","lookup":"public-command","contract":"Send TERM to the fixture driver at a controlled suspended-resume boundary and verify the accepted attempt and outcome"}
 {"kind":"call","site":"packages/superloop-lane/tests/driver_codex/subprocess_contract.rs:\"kill\"#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"kill\"","callee":"external:kill","lookup":"public-command","contract":"Send TERM to the fixture driver at an observed capacity boundary and verify the recorded interrupted retry outcome"}
 {"kind":"call","site":"packages/superloop-lane/tests/driver_codex/subprocess_contract.rs:env ! (\"CARGO_BIN_EXE_superloop-lane\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lane"}
-{"kind":"call","site":"packages/superloop-lane/src/driver/codex/mod.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"external:codex-runtime-argv","lookup":"configured-external","setting":"run-directory runtime.argv","contract":"Run the validated NUL-delimited backend argv and environment published for this run"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/codex/mod.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"external:codex-runtime-argv","lookup":"configured-external","setting":"run-directory runtime.argv","contract":"Run the validated NUL-delimited backend argv and environment published for this run; on Windows only the running program itself as the request client of its run"}
 {"kind":"call","site":"packages/superloop-lane/tests/driver_codex/support/mod.rs:driver#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"driver","callee":"bin/superloop-lane","lookup":"test-executable","setting":"CARGO_BIN_EXE_superloop-lane or its copied fixture","contract":"Run the driver with isolated home, runs root and configured fake backend"}
 {"kind":"payload","path":"packages/superloop-lane/tests/driver_codex/reference/codex-lane.sh","form":"shell","sha256":"6d53417e96c414d8ef5346ac7b5412f64cc556d643c4e9b61eec285333e2a0b3","owner":"superloop-lane","interpreter":"/usr/bin/env bash","execution_host":"install host","version_authority":"packages/superloop-lane/Cargo.toml","contract":"Retained reference implementation used to capture the owning package parity fixtures; not installed","calls":[{"callee":"external:dirname","selector":"dirname","anchor":"dirname","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:cat","selector":"cat","anchor":"cat","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:rm","selector":"rm","anchor":"rm","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:date","selector":"date","anchor":"date","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:mkdir","selector":"mkdir","anchor":"mkdir","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:ln","selector":"ln","anchor":"ln","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:sleep","selector":"sleep","anchor":"sleep","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:stat","selector":"stat","anchor":"stat","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:tee","selector":"tee","anchor":"tee","contract":"Retained driver reference prepares fixture runs, measures child progress and publishes parity reports","lookup":"test-executable"},{"callee":"external:codex-oracle-program","selector":"ORACLE_PROGRAM","anchor":"\"$ORACLE_PROGRAM\"","contract":"Execute the explicitly selected synthetic backend for reference capture","lookup":"test-executable"}]}
 {"kind":"payload","path":"packages/superloop-lane/tests/driver_codex/fixtures/capture_shell_oracle.py","form":"python","sha256":"dbc71ed7a029cfe789f8b173f61d4a07879e2635b1da057b7c694596b118ff4c","owner":"superloop-lane","interpreter":"Python 3 standard library","execution_host":"test build host","version_authority":"packages/superloop-lane/Cargo.toml","contract":"Synthetic fixture or oracle exercised by the owning package tests; not an installed command","calls":[{"callee":"external:bash","selector":"bash","anchor":"[\"bash\", str(repo / \"bin\" / \"codex-lane\")","contract":"Capture the reference driver copied into a disposable repository with synthetic backend and clock tools","lookup":"test-executable"}]}
@@ -667,7 +764,7 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-lane/meson.build:test#1","sha256":"44a790e2241bb60d6321f47b89fae8d443809251dbe8d67ad8dc1be82aa08cbb","scope_sha256":"b69c603d89142f512218031ca86c5dd87579a6b01fb379ca09ef4b15293487ad","caller":"release-suite","owner":"superloop-lane","callees":["external:python3","external:configured-cargo"],"lookup":"test-executable","contract":"Scan the shared workspace release artifacts for fixture admission and build the current lane unit-test positive control without executing it"}
+{"kind":"meson-call","site":"packages/superloop-lane/meson.build:test#1","sha256":"44a790e2241bb60d6321f47b89fae8d443809251dbe8d67ad8dc1be82aa08cbb","scope_sha256":"be18f683eefb2de42233eae4715fd19023ce39d48b4bc29a785296ec73122a2c","caller":"release-suite","owner":"superloop-lane","callees":["external:python3","external:configured-cargo"],"lookup":"test-executable","contract":"Scan the shared workspace release artifacts for fixture admission and build the current lane unit-test positive control without executing it"}
 ''']
 
 dependency_ledger += ['''
@@ -712,4 +809,86 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"delegated-call","identity":"resume-host-recovery-observer","caller":"superloop-lane","callee":"libexec/vendor-proxy","selector":"CARGO_BIN_EXE_superloop-lane-vendor-proxy","lookup":"test-executable","execution_host":"fixture rootless user namespace","path":"packages/superloop-lane/tests/support/resume_host_fixture.rs","anchor":"child=subprocess.Popen([proxy,","contract":"Start and stop the prior dispatch observer in the mapped fixture before any resume; retain its actual identity, completed observation and stopped disposition"}
+''']
+
+dependency_ledger += ['''
+{"kind":"call","site":"packages/superloop-lane/tests/driver_follow_windows.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Follow a run directory on Windows while its log grows and until its report appears","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_follow_windows.rs:LANE#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe the usage envelope of a malformed follow call on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/follow/tests/windows.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Supply a process that waits for its input on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_pool_state.rs:env ! (\"CARGO_BIN_EXE_superloop-lane\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Ask the built lane entry for the last Codex reading below an invented profile on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_refusals.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe help, version and usage answers of the built lane entry on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_agy_windows.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe the refusals of the Agy driver on Windows with isolated profile, home and runs root","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/agy/windows.rs:\"agy.exe\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"agy.exe\"","callee":"external:agy.exe","lookup":"test-executable","contract":"Hold the environment of an Agy step on Windows without starting it"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/agy/windows.rs:system_program (\"cmd.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"cmd.exe\")","callee":"external:cmd.exe","lookup":"test-executable","contract":"Start a waiting descendant that the Agy preflight deadline ends on Windows"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/agy/windows.rs:script#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"script","callee":"fixture:superloop-lane:agy-script","lookup":"test-executable","contract":"Name a command script that the Agy preflight refuses to start on Windows"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/claude/windows.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the command composition test in a child whose environment carries the fixture settings"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/claude/workspace_windows.rs:system_program (\"icacls.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"icacls.exe\")","callee":"external:icacls.exe","lookup":"test-executable","contract":"List and change the rules of fixture files in ways that the platform layer does not name"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_claude_windows.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe the refusals of the Claude driver on Windows with isolated profile, home and runs root","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_codex_windows.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe the refusals of the Codex driver on Windows and run and resume a complete step with a stand-in for Codex, and observe the capacity retries, budget readings, stops and recoveries of scripted steps, with isolated profile, home and runs root","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_codex_windows.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the command composition test in a child whose environment carries the fixture settings"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_codex_windows.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_codex_windows.rs:LANE#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Scan the bound roots of a run that the Codex driver recorded on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_codex_windows.rs:& self . lane#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& self . lane","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Run a boxed Codex step on Windows from a copy of the built program with one name, whose client reaches this test in place of the recorded helper","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/support/windows_refusal.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Run the named built program with an empty profile and observe its refusal"}
+{"kind":"delegated-call","identity":"lane-windows-host-launch","caller":"superloop-lane","callee":"libexec/worker-run","selector":"SUPERLOOP_WORKER_RUN_BIN","lookup":"private-exact-path","execution_host":"Windows lane host","path":"packages/superloop-lane/src/worker_launch.rs","anchor":"WORKER_RUN.run(&program, arguments)","contract":"Run the configured absolute private helper in a kill unit with exact arguments, inherited streams, environment and directory, and carry its exit status"}
+{"kind":"delegated-call","identity":"lane-windows-gateway","caller":"superloop-lane","callee":"libexec/gateway-service","selector":"SUPERLOOP_GATEWAY_SERVICE_BIN","lookup":"private-exact-path","execution_host":"Windows lane host","path":"packages/superloop-lane/src/gateway_dispatch.rs","anchor":"GATEWAY_SERVICE.run(&program, args.to_vec())","contract":"Run the configured private gateway service in a kill unit with exact arguments, inherited streams, environment and directory, and carry its exit status"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_dispatch.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Prove the supervised Windows dispatch of both private programs: arguments, streams, status, stop, priority and refusals","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"test-tool","consumer":"superloop-lane","binding":"CARGO_BIN_EXE_superloop-lane-door-service","provider":"cargo-target","callee":"libexec/door-service","suite":"cargo-test","contract":"Cargo supplies the built door service to the Windows refusal and door tests"}
+{"kind":"test-tool","consumer":"superloop-lane","binding":"CARGO_BIN_EXE_superloop-lane-door-ssh","provider":"cargo-target","callee":"libexec/door-ssh","suite":"cargo-test","contract":"Cargo supplies the built door client to the Windows door tests"}
+{"kind":"test-tool","consumer":"superloop-lane","binding":"CARGO_BIN_EXE_superloop-lane-vendor-proxy","provider":"cargo-target","callee":"libexec/vendor-proxy","suite":"cargo-test","contract":"Cargo supplies the built vendor proxy to the Windows proxy tests"}
+{"kind":"test-tool","consumer":"superloop-lane","binding":"SUPERLOOP_TEST_STAND_IN","provider":"meson-environment","callee":"build/superloop-test-stand-in","suite":"cargo-test","contract":"The Windows dispatch and run flow fixtures receive the built stand-in from the suite environment; absence refuses by name"}
+{"kind":"call","site":"packages/superloop-lane/src/lib.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the caller-home test with and without a foreign HOME and a named Windows profile"}
+{"kind":"call","site":"packages/superloop-lane/src/driver/status/tests/mod.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Run this test program on Windows as a sleeping, writing or ended stand-in for a recorded driver or its child"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_status_windows.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe fixed run directories through the built lane entry on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/driver_status_windows.rs:LANE#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Produce an ended process whose identifier a driver lock names","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"delegated-call","identity":"lane-windows-box-worker","caller":"superloop-lane","callee":"external:lane-worker","selector":"program","lookup":"configured-external","execution_host":"Windows worker container","path":"packages/superloop-lane/src/box_entry_windows.rs","anchor":"let worker = spawn(start).map_err(|error| {","contract":"Start the worker program of a confined run in a kill unit with inherited streams and directory and the proxy variables of its forwarding, and carry its exit status; refused before the start as an unmeasured combination"}
+{"kind":"delegated-call","identity":"lane-supervised-service","caller":"superloop-lane","callee":"external:lane-service","selector":"service.program","lookup":"configured-external","execution_host":"Windows owner host","path":"packages/superloop-lane/src/supervise/windows.rs","anchor":"let unit = spawn(StartRecord {","contract":"Start one program of the supervision record in a kill unit after its digest matched, with a fixed list of environment names, the owner's home as directory and an inherited stop event"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_bound_roots.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe bound-roots reports, statuses and refusals through dispatch on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_bound_roots.rs:LANE#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Produce an ended process whose identifier a driver lock names","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_bound_roots.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_bound_roots.rs:LANE#3","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Assert the bound-roots usage refusal through dispatch on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/probe.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the same test binary as the descendant that outlives the first process of a probe","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/reaping_windows_tests.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the same test binary as the descendant that outlives the launcher of a run","binding":"current_exe"}
+{"kind":"delegated-call","identity":"lane-windows-run-unit","caller":"superloop-lane","callee":"bin/superloop-lane","selector":"program","lookup":"configured-external","setting":"current executable","execution_host":"Windows owner host","path":"packages/superloop-lane/src/launch/reaping_windows.rs","anchor":"let unit = spawn(record).map_err(failed)?;","contract":"Start the same command in a named kill unit with inherited streams, directory and priority class, carry its exit status and end every process that it leaves"}
+{"kind":"delegated-call","identity":"lane-windows-run-helper","caller":"superloop-lane","callee":"bin/superloop-lane","selector":"program","lookup":"configured-external","setting":"current executable","execution_host":"Windows owner host","path":"packages/superloop-lane/src/launch/start_windows.rs","anchor":"spawn(StartRecord {","contract":"Start the private helper form of the same program in a kill unit with a stop event, wait for its first line, and end every process that it leaves"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_signin_home.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_signin_home.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Prepare and check sign-in homes below an isolated profile on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_signin_home.rs:LANE#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Preview and apply the Claude sign-in home below an isolated profile on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_signin_home.rs:LANE#3","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Observe the refused checks of one and of all Claude sign-in homes on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/reservation_windows_tests.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the same test binary as the process that holds reservation locks on Windows","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/reservation_windows_tests.rs:crate :: pinned :: fixtures :: system_program (\"ping.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"crate :: pinned :: fixtures :: system_program (\"ping.exe\")","callee":"external:ping.exe","lookup":"test-executable","contract":"Start a waiting process whose number and creation stamp a reservation test compares on Windows"}
+{"kind":"call","site":"packages/superloop-lane/src/container_helper_windows_tests.rs:system_program (\"ping.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"ping.exe\")","callee":"external:ping.exe","lookup":"test-executable","contract":"Start a waiting process that takes the place of a recorded driver which did not start the client"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/rounds_windows_tests.rs:system_program (\"ping.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"ping.exe\")","callee":"external:ping.exe","lookup":"test-executable","contract":"Start a waiting process that takes the place of a helper which still lives"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/start_windows_tests.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the same test binary as the stand-in for the vendor program that reads its letter and leaves a reply","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/start_windows_tests.rs:system_program (\"taskkill.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"taskkill.exe\")","callee":"external:taskkill.exe","lookup":"test-executable","contract":"End one recorded process of a run by its number in the ignored container tests"}
+{"kind":"call","site":"packages/superloop-lane/src/requests/store/queue.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Start a process that ends while a handle still keeps its number"}
+{"kind":"call","site":"packages/superloop-lane/src/build_windows.rs:std :: env :: current_exe () . expect (\"test program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the test program as the descendant of a build step whose unit is ended","binding":"current_exe"}
+{"kind":"delegated-call","identity":"lane-windows-token-client","caller":"superloop-lane","callee":"external:curl.exe","selector":"folder.join(\"curl.exe\")","lookup":"configured-external","execution_host":"Windows owner host","path":"packages/superloop-lane/src/credential_windows.rs","anchor":"program: folder.join(\"curl.exe\"),","contract":"Send one token request through the client of the system folder in a kill unit, with the body on standard input only, a fixed environment, a deadline and an output limit"}
+{"kind":"delegated-call","identity":"lane-windows-door-sign-in","caller":"superloop-lane","callee":"bin/superloop","selector":"entry","lookup":"configured-external","execution_host":"Windows owner host","path":"packages/superloop-lane/src/credential_windows/door.rs","anchor":"COMMAND.into(),","contract":"Start the registered loop entry with the private sign-in receiver in a kill unit, with the access-only projection on standard input only, a fixed environment, a deadline and an output limit"}
+{"kind":"call","site":"packages/superloop-lane/src/launch/retire_windows_tests.rs:system_program (\"icacls.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"system_program (\"icacls.exe\")","callee":"external:icacls.exe","lookup":"test-executable","contract":"Turn the access entries below a fixture folder into inherited ones"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_census.rs:env ! (\"CARGO_BIN_EXE_superloop-lane\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Report the runs of a loop and refuse damaged entries through the built lane entry on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_lane_flow.rs:self . home . join (r\"programs\\lane.exe\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"self . home . join (r\"programs\\lane.exe\")","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Run the commands of one run in their order through a copy of the built program below an isolated profile on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_lane_flow.rs:\"git\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_install.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Preview, make, repeat and refuse installations below an isolated profile on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"delegated-call","identity":"lane-windows-ssh-client","caller":"superloop-lane","callee":"external:ssh","selector":"RouteCommand.program","lookup":"configured-external","setting":"transport command template","execution_host":"Windows owner host","path":"packages/superloop-lane/src/door/transport.rs","anchor":"check_client(&command.program).map_err(unsupported)?;","contract":"SSH through the client of the system folder in a kill unit after its ownership was checked, with explicit no-config mode, registered key/host, exact remote command framing and a fixed environment"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_supervise.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Start, observe and stop real services through the built supervise command on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_supervise.rs:std :: env :: current_exe () . expect (\"own program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"own program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the stand-in program as the descendant of a supervised service"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_refusals.rs:service#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"service","callee":"libexec/door-service","lookup":"test-executable","contract":"Observe the usage and registration refusals of the built door service on Windows","binding":"CARGO_BIN_EXE_superloop-lane-door-service"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_refusals.rs:env ! (\"CARGO_BIN_EXE_superloop-lane-door-service\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"env ! (\"CARGO_BIN_EXE_superloop-lane-door-service\")","callee":"libexec/door-service","lookup":"test-executable","contract":"Observe the refusal of the built door service for a loop without a marker on Windows","binding":"CARGO_BIN_EXE_superloop-lane-door-service"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:std :: env :: current_exe () . expect (\"own program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"own program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the stand-in worker that sends a request over the attested channel","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:DOOR#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"DOOR","callee":"libexec/door-service","lookup":"test-executable","contract":"Observe the refusal of the built door service beside a foreign server of its channel name","binding":"CARGO_BIN_EXE_superloop-lane-door-service"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:DOOR_SSH#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"DOOR_SSH","callee":"libexec/door-ssh","lookup":"test-executable","contract":"Observe the refusal of the built door client on Windows with an isolated profile","binding":"CARGO_BIN_EXE_superloop-lane-door-ssh"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Start and observe the installed lane that the ignored acceptance test needs","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"program","callee":"libexec/door-service","lookup":"test-executable","contract":"Start the installed door service a second time in the ignored acceptance test","setting":"program of the recorded door service"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_door_entry.rs:DOOR_SSH#2","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"DOOR_SSH","callee":"libexec/door-ssh","lookup":"test-executable","contract":"Ask the installed door from the container of a run in the ignored acceptance test","binding":"CARGO_BIN_EXE_superloop-lane-door-ssh"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_requests_entry.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_requests_entry.rs:std :: env :: current_exe () . expect (\"own program\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"own program\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","contract":"Reexecute the stand-ins that file a request and hold the request lock","binding":"current_exe"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_requests_entry.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Run the open forms of the built requests command beside a store on Windows and observe the refusals of the others","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_vendor_proxy_entry.rs:PROXY#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"PROXY","callee":"libexec/vendor-proxy","lookup":"test-executable","contract":"Start the built vendor proxy with isolated evidence and channel names on Windows","binding":"CARGO_BIN_EXE_superloop-lane-vendor-proxy"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_vendor_proxy_entry.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/tests/windows_vendor_proxy_entry.rs:LANE#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"LANE","callee":"bin/superloop-lane","lookup":"test-executable","contract":"Start, observe and stop the built proxy and door below the built supervisor on Windows","binding":"CARGO_BIN_EXE_superloop-lane"}
+{"kind":"call","site":"packages/superloop-lane/src/supervise/windows_tests.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Run the idle test of the same binary as the service whose end fails"}
+{"kind":"call","site":"packages/superloop-lane/src/pinned_windows.rs:\"cmd\"#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"\"cmd\"","callee":"external:cmd","lookup":"public-command","contract":"Create a directory junction fixture on Windows"}
+{"kind":"call","site":"packages/superloop-lane/src/route_child.rs:& command . program#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"& command . program","callee":"external:door-route","lookup":"configured-external","setting":"RouteCommand.program","contract":"Start the route program that the caller names by an absolute path, with a complete environment, as leader of its own process group"}
+{"kind":"call","site":"packages/superloop-lane/src/route_child.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"superloop-lane","owner":"SUPERLOOPLANE","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:superloop-lane:self","lookup":"test-executable","binding":"current_exe","contract":"Reexecute the same test binary with exact fixture selection and an explicit role as the descendant of a route child"}
 ''']

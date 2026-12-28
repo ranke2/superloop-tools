@@ -3,39 +3,93 @@
 #[path = "channel.rs"]
 mod channel;
 pub(super) mod hold;
+#[cfg(unix)]
 #[cfg(test)]
 mod publication_tests;
 mod queue;
 #[path = "rewrite.rs"]
 mod rewrite;
 mod snapshot;
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "test_helper.rs"]
 pub(super) mod test_helper;
 mod view;
+#[cfg(windows)]
+#[cfg(test)]
+mod windows_tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::fd::{AsFd as AsHeld, AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as AsHeld;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::dir::Dir;
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::stat::{Mode as FileMode, SFlag, fchmod, fstat};
+#[cfg(unix)]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use superloop_cli_common::platform::access::AccessPolicy;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{self, Kind};
+#[cfg(windows)]
+use superloop_cli_common::platform::publish::{Existing, PublishError, publish, stage};
 
 use super::{
     DoorRecord, Mode,
     modes::{ModeLedger, ModeTarget},
 };
 use crate::error::LaneError;
+#[cfg(windows)]
+use crate::held::{self, HeldLock, LockError, LockFile, LockMode};
+use crate::held::{HeldDir, LockKey, OwnerId, OwnerRef, current_owner, owner_ref};
+#[cfg(unix)]
+use crate::home::pin_parent as pin_root;
+
+/// A root that every view of one store pins.
+#[cfg(unix)]
+type Root = HeldDir;
+/// A root that every view of one store pins. A held folder has one handle, so the
+/// views share it.
+#[cfg(windows)]
+type Root = Arc<HeldDir>;
+
+/// What keeps a request lock: the descriptor that carries it.
+#[cfg(unix)]
+type LockHold = File;
+/// What keeps a request lock: the layer's lock, which its drop releases.
+#[cfg(windows)]
+type LockHold = HeldLock;
+
+/// What keeps the lease of one publication.
+#[cfg(unix)]
+type Lease = nix::fcntl::Flock<File>;
+/// What keeps the lease of one publication.
+#[cfg(windows)]
+type Lease = HeldLock;
 
 const RUN_FILE: &str = "door-requests.json";
 const SHAPES_FILE: &str = "door-shapes.json";
@@ -48,6 +102,11 @@ const LOCK_FILE: &str = "door-requests.lock";
 // acquisition allowance. This bounds acquisition, not a stalled kernel sync.
 const READER_LOCK_WAIT: Duration = Duration::from_secs(15);
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(15);
+/// All waits for held records under one request lock end by the short limit after the lock
+/// was taken. Two last attempts of two seconds may follow: the one that refuses a record and
+/// the one that takes the same record back.
+#[cfg(windows)]
+const _: () = assert!(WRITER_LOCK_WAIT.as_secs() > held::DRIVEN_HOLD_LIMIT.as_secs() + 2 * 2);
 const ATTEMPT_FILE: &str = "door-requests-attempt.json";
 const MODES_FILE: &str = "door-modes.json";
 const MAX_RUN_BYTES: usize = 8 * 1_048_576;
@@ -92,11 +151,11 @@ fn writer_lock_wait() -> Duration {
 
 // Diagnostic only: flock remains authoritative. Never infer a kernel holder
 // from ticket metadata or claim to know a reader in another process.
-static LOCK_HOLDERS: Mutex<BTreeMap<(u64, u64), String>> = Mutex::new(BTreeMap::new());
-static READ_HOLDERS: Mutex<BTreeMap<(u64, u64), BTreeMap<u64, ReaderHold>>> =
-    Mutex::new(BTreeMap::new());
+static LOCK_HOLDERS: LazyLock<Mutex<HashMap<LockKey, String>>> = LazyLock::new(Mutex::default);
+static READ_HOLDERS: LazyLock<Mutex<HashMap<LockKey, BTreeMap<u64, ReaderHold>>>> =
+    LazyLock::new(Mutex::default);
 static READ_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static WRITER_QUEUE: queue::Queue = queue::Queue::new();
+static WRITER_QUEUE: LazyLock<queue::Queue> = LazyLock::new(queue::Queue::new);
 static JOIN_ORDER: Mutex<()> = Mutex::new(());
 const TURN_META_WAIT: Duration = Duration::from_secs(5);
 
@@ -108,7 +167,7 @@ struct ReaderHold {
 
 #[derive(Debug)]
 struct ReaderObservation {
-    key: (u64, u64),
+    key: LockKey,
     sequence: u64,
     loop_name: String,
     request_id: Option<String>,
@@ -125,7 +184,7 @@ fn unix_millis() -> u64 {
         .unwrap_or_default()
 }
 
-fn local_readers(key: (u64, u64)) -> Vec<ReaderHold> {
+fn local_readers(key: LockKey) -> Vec<ReaderHold> {
     READ_HOLDERS
         .lock()
         .ok()
@@ -145,14 +204,56 @@ fn emit_lock_event(value: &Value) {
 
 #[derive(Debug)]
 pub(crate) struct StoreLock {
-    file: Option<File>,
-    holder: Option<(u64, u64)>,
+    file: Option<LockHold>,
+    holder: Option<LockKey>,
     reader: Option<ReaderObservation>,
     observation: Option<hold::Guard>,
     view: Option<view::Guard>,
     turn: Option<queue::SharedTicket>,
+    #[cfg(windows)]
+    _record_wait: Option<RecordWait>,
     #[cfg(test)]
     read_started: Option<Instant>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static RECORD_WAIT_END: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// One limit for all waits for held records under one request lock of this thread. The drop
+/// restores the end that applied before.
+#[cfg(windows)]
+#[derive(Debug)]
+struct RecordWait(Option<Instant>);
+
+#[cfg(windows)]
+impl RecordWait {
+    fn begin(acquired: Instant) -> Self {
+        Self(RECORD_WAIT_END.replace(Some(acquired + held::DRIVEN_HOLD_LIMIT)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RecordWait {
+    fn drop(&mut self) {
+        RECORD_WAIT_END.set(self.0);
+    }
+}
+
+/// Publish a staged record of the writer and wait while the final one is held: for the rest
+/// of the limit that began with the request lock, because others wait for that lock, and
+/// without the lock for the same limit from now on.
+#[cfg(windows)]
+fn publish_record(parent: &HeldDir, staged: &OsStr, target: &OsStr) -> Result<(), PublishError> {
+    let left = RECORD_WAIT_END
+        .get()
+        .map_or(held::DRIVEN_HOLD_LIMIT, |end| {
+            end.saturating_duration_since(Instant::now())
+        });
+    held::within_hold_limit(left, || {
+        held::publish_waiting(parent, staged, target, Existing::Replace).map(drop)
+    })
 }
 
 impl Drop for StoreLock {
@@ -270,16 +371,118 @@ fn workspace_claim_ground(
     Ok(())
 }
 
-pub(crate) fn is_lock_contention(error: &LaneError) -> bool {
-    error.kind == "requests-record-refusal"
-        && error.detail.starts_with(&format!(
-            "request lock: {}",
-            std::io::Error::from_raw_os_error(libc::EAGAIN)
-        ))
+/// The error of a lock that another holder excludes, as the host words it.
+#[cfg(unix)]
+fn contention() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::EAGAIN)
 }
 
+/// The error of a lock that another holder excludes. The seam reports this case by its
+/// own name, so no other failure carries this kind.
+#[cfg(windows)]
+fn contention() -> std::io::Error {
+    std::io::ErrorKind::WouldBlock.into()
+}
+
+pub(crate) fn is_lock_contention(error: &LaneError) -> bool {
+    error.kind == "requests-record-refusal"
+        && error
+            .detail
+            .starts_with(&format!("request lock: {}", contention()))
+}
+
+/// Give a view its own descriptor of a pinned root.
+#[cfg(unix)]
+fn share_root(root: &Root) -> std::io::Result<Root> {
+    root.try_clone()
+}
+
+/// Let a view keep the pinned root itself.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)] // the Unix sibling duplicates a descriptor
+fn share_root(root: &Root) -> std::io::Result<Root> {
+    Ok(Arc::clone(root))
+}
+
+/// Hold a root of the store through its checked ancestors, which only its owner, the host
+/// and its administrators can replace.
+#[cfg(windows)]
+fn pin_root(path: &Path, owner: OwnerRef<'_>) -> Result<Root, LaneError> {
+    let refusal = |path: &Path, error: &dyn std::fmt::Display| {
+        problem("unsafe-path", format!("{}: {error}", path.display()))
+    };
+    let trusted =
+        crate::pinned::trusted_with(owner.clone()).map_err(|error| refusal(path, &error))?;
+    crate::pinned::hold_trusted(path, &trusted, dir::Access::Write)
+        .map(Arc::new)
+        .map_err(|(reached, error)| refusal(&reached, &crate::host_refusal::detail(&error)))
+}
+
+/// Read the registry through a held descriptor after checking its owner and mode.
+#[cfg(unix)]
+fn read_registry(
+    registry_parent: &Path,
+    owner: OwnerRef<'_>,
+) -> Result<loop_home::registry::Registry, LaneError> {
+    let registry_dir = crate::home::pin_parent(registry_parent, owner)?;
+    let registry_fd = open_child(&registry_dir, "registry.toml", OFlag::O_RDONLY, 0)?;
+    let stat = fstat(&registry_fd)
+        .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || stat.st_uid != owner
+        || stat.st_mode & 0o7777 != loop_home::mail::acl::preserved_mode(&registry_fd, 0o600)
+    {
+        return Err(problem(
+            "requests-record-refusal",
+            "registry owner or mode differs",
+        ));
+    }
+    loop_home::registry::load_registry_from_file(&mut File::from(registry_fd))
+        .map_err(|error| problem("requests-record-refusal", error.message()))
+}
+
+/// Read the registry through its package, which refuses a link and a file or folder
+/// that others can replace.
+///
+/// Whether others can read the registry is not checked, while the Unix sibling refuses
+/// a readable one. A registry written by hand inherits its rule from the profile, so it
+/// does not carry the rule of the private records.
+#[cfg(windows)]
+fn read_registry(
+    registry_parent: &Path,
+    _owner: OwnerRef<'_>,
+) -> Result<loop_home::registry::Registry, LaneError> {
+    loop_home::registry::load_registry(&registry_parent.join("registry.toml"))
+        .map_err(|error| problem("requests-record-refusal", error.message()))
+}
+
+/// Whether two held directories are one object: the same device and inode.
+#[cfg(unix)]
+fn same_directory(left: &impl AsHeld, right: &impl AsHeld) -> Result<bool, LaneError> {
+    let left =
+        fstat(left).map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+    let right =
+        fstat(right).map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+    Ok((left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
+}
+
+/// Whether two held directories are one object: the same volume and file number.
+#[cfg(windows)]
+fn same_directory(left: &impl AsHeld, right: &impl AsHeld) -> Result<bool, LaneError> {
+    let identity = |object| {
+        dir::identity(object).map_err(|error| {
+            problem(
+                "requests-record-refusal",
+                held::host_error(error).to_string(),
+            )
+        })
+    };
+    Ok(identity(left.as_handle())? == identity(right.as_handle())?)
+}
+
+#[cfg(unix)]
 fn open_child(
-    parent: &impl AsFd,
+    parent: &impl AsHeld,
     name: &str,
     flags: OFlag,
     mode: u32,
@@ -295,6 +498,7 @@ fn open_child(
     .map_err(|error| problem("requests-record-refusal", format!("{name}: {error}")))
 }
 
+#[cfg(unix)]
 fn checked_dir(fd: &OwnedFd, owner: u32) -> Result<(), LaneError> {
     let stat = fstat(fd).map_err(|error| problem("requests-record-refusal", error.to_string()))?;
     if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
@@ -309,8 +513,17 @@ fn checked_dir(fd: &OwnedFd, owner: u32) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// Require the owner's entry as the complete rule of a held directory.
+#[cfg(windows)]
+fn checked_dir(directory: &HeldDir, owner: OwnerRef<'_>) -> Result<(), LaneError> {
+    held::verify_private(directory.as_handle(), owner)
+        .map_err(|error| problem("requests-record-refusal", format!("directory: {error}")))
+}
+
+/// Read an owner-private record of at most `limit` bytes. An absent one is `None`.
+#[cfg(unix)]
 pub(super) fn read_leaf(
-    parent: &impl AsFd,
+    parent: &impl AsHeld,
     name: &str,
     owner: u32,
     limit: usize,
@@ -359,26 +572,69 @@ pub(super) fn read_leaf(
     Ok(Some(bytes))
 }
 
+/// Read an owner-private record of at most `limit` bytes. An absent one is `None`.
+///
+/// The request lock file is no record: its holder also excludes readers here, so its
+/// presence is asked through [`Store::lock_file_present`].
+#[cfg(windows)]
+pub(super) fn read_leaf(
+    parent: &HeldDir,
+    name: &str,
+    owner: OwnerRef<'_>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, LaneError> {
+    let bytes = held::read_leaf(parent, name, owner, limit)
+        .map_err(|error| problem("requests-record-refusal", format!("{name}: {error}")))?;
+    hold::read_bytes(bytes.as_ref().map_or(0, Vec::len));
+    Ok(bytes)
+}
+
+/// Remove one record. An absent one is a failure where the caller requires it.
+#[cfg(unix)]
+fn remove_leaf(parent: &HeldDir, name: &str, required: bool) -> Result<(), LaneError> {
+    match unlinkat(parent, name, UnlinkatFlags::NoRemoveDir) {
+        Err(Errno::ENOENT) if !required => Ok(()),
+        removed => removed.map_err(|error| problem("requests-record-refusal", error.to_string())),
+    }
+}
+
+/// Remove one record. An absent one is a failure where the caller requires it. The
+/// name is free on return, also while a reader still holds the record open.
+#[cfg(windows)]
+fn remove_leaf(parent: &HeldDir, name: &str, required: bool) -> Result<(), LaneError> {
+    match parent.remove(OsStr::new(name), Kind::File) {
+        Err(dir::DirError::NotFound) if !required => Ok(()),
+        removed => removed.map_err(|error| {
+            problem(
+                "requests-record-refusal",
+                format!("{name}: {}", held::host_error(error)),
+            )
+        }),
+    }
+}
+
 pub(super) fn replace_leaf(
-    parent: &OwnedFd,
+    parent: &HeldDir,
     name: &str,
     bytes: &[u8],
-    owner: u32,
+    owner: OwnerRef<'_>,
     limit: usize,
 ) -> Result<(), LaneError> {
     replace_leaf_inner(parent, name, bytes, owner, limit, true)
 }
 
 pub(super) fn replace_leaf_without_sync(
-    parent: &OwnedFd,
+    parent: &HeldDir,
     name: &str,
     bytes: &[u8],
-    owner: u32,
+    owner: OwnerRef<'_>,
     limit: usize,
 ) -> Result<(), LaneError> {
     replace_leaf_inner(parent, name, bytes, owner, limit, false)
 }
 
+/// Write a sibling of mode 0600 and rename it over the record.
+#[cfg(unix)]
 fn replace_leaf_inner(
     parent: &OwnedFd,
     name: &str,
@@ -410,13 +666,7 @@ fn replace_leaf_inner(
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
         if durable {
             #[cfg(test)]
-            if name != queue::TURN_STATE {
-                BEFORE_LEAF_SYNC.with(|hook| {
-                    if let Some(action) = hook.borrow_mut().take() {
-                        action();
-                    }
-                });
-            }
+            before_leaf_sync(name);
             file.sync_data()
                 .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
         }
@@ -436,6 +686,133 @@ fn replace_leaf_inner(
         let _removed = unlinkat(parent, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
     }
     result
+}
+
+/// Write a sibling that carries the owner's rule from its first moment and publish it
+/// over the record. A reader that has the old record open keeps reading it. The host
+/// takes the request for durability and never confirms it.
+///
+/// A durable replacement waits while the record is held, as [`publish_record`] states. The turn record of the
+/// queue gets no such wait: the callers behind its metadata lock wait five seconds at most,
+/// and the request lock works without a turn.
+#[cfg(windows)]
+fn replace_leaf_inner(
+    parent: &HeldDir,
+    name: &str,
+    bytes: &[u8],
+    owner: OwnerRef<'_>,
+    limit: usize,
+    durable: bool,
+) -> Result<(), LaneError> {
+    if bytes.len() > limit {
+        return Err(problem(
+            "requests-record-refusal",
+            format!("{name} exceeds reader limit"),
+        ));
+    }
+    let _prior = read_leaf(parent, name, owner, limit)?;
+    let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = format!(".{name}.{}.{sequence}.tmp", std::process::id());
+    let staged = OsStr::new(&temporary);
+    let refused = |error| {
+        problem(
+            "requests-record-refusal",
+            format!("{name}: {}", held::host_error(error)),
+        )
+    };
+    stage(
+        parent,
+        staged,
+        bytes,
+        &AccessPolicy::owner_only(owner.clone()),
+    )
+    .map_err(refused)?;
+    #[cfg(test)]
+    if durable {
+        before_leaf_sync(name);
+    }
+    let target = OsStr::new(name);
+    let published = if durable {
+        publish_record(parent, staged, target)
+    } else {
+        publish(parent, staged, target, Existing::Replace, false).map(drop)
+    };
+    if published.is_err() {
+        // The publication's failure is the cause to report; the removal is cleanup.
+        drop(parent.remove(staged, Kind::File));
+    }
+    published.map_err(refused)
+}
+
+#[cfg(test)]
+fn before_leaf_sync(name: &str) {
+    if name != queue::TURN_STATE {
+        BEFORE_LEAF_SYNC.with(|hook| {
+            if let Some(action) = hook.borrow_mut().take() {
+                action();
+            }
+        });
+    }
+}
+
+/// The opened and checked request lock file.
+#[cfg(unix)]
+struct LockCandidate {
+    file: OwnedFd,
+    key: LockKey,
+}
+
+#[cfg(unix)]
+impl LockCandidate {
+    /// Lock the opened description in one attempt.
+    #[allow(unsafe_code)]
+    fn try_lock(&self, changing: bool) -> std::io::Result<()> {
+        let operation = if changing {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        } | libc::LOCK_NB;
+        // SAFETY: flock receives a live file descriptor and a fixed operation.
+        if unsafe { libc::flock(self.file.as_raw_fd(), operation) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn into_hold(self) -> LockHold {
+        File::from(self.file)
+    }
+}
+
+/// The checked request lock file, kept open so that no later file takes its identity.
+#[cfg(windows)]
+struct LockCandidate<'a> {
+    file: LockFile<'a>,
+    key: LockKey,
+    held: std::cell::RefCell<Option<HeldLock>>,
+}
+
+#[cfg(windows)]
+impl LockCandidate<'_> {
+    /// Lock the checked file in one attempt, through a further handle on it.
+    fn try_lock(&self, changing: bool) -> std::io::Result<()> {
+        let mode = if changing {
+            LockMode::Exclusive
+        } else {
+            LockMode::Shared
+        };
+        let held = self.file.try_lock(mode).map_err(|error| match error {
+            LockError::Busy => contention(),
+            LockError::Failed(error) => error,
+        })?;
+        drop(self.held.replace(Some(held)));
+        Ok(())
+    }
+
+    fn into_hold(self) -> LockHold {
+        self.held.into_inner().expect("taken request lock")
+    }
 }
 
 #[cfg(test)]
@@ -673,10 +1050,10 @@ pub(crate) fn fixture_file_cap(limit: Option<usize>) {
 }
 
 fn write_shapes_after_run(
-    parent: &OwnedFd,
+    parent: &HeldDir,
     name: &str,
     bytes: &[u8],
-    owner: u32,
+    owner: OwnerRef<'_>,
     limit: usize,
 ) -> Result<(), LaneError> {
     #[cfg(test)]
@@ -687,6 +1064,27 @@ fn write_shapes_after_run(
         ));
     }
     replace_leaf(parent, name, bytes, owner, limit)
+}
+
+/// Add the run of a custody folder's name; any other name belongs to no run.
+fn note_run(name: &str, runs: &mut Vec<String>) -> Result<(), LaneError> {
+    let Some(run) = name.strip_prefix(".launch-") else {
+        return Ok(());
+    };
+    if !crate::valid_run_name(run) {
+        return Err(problem(
+            "requests-record-refusal",
+            "custody name is invalid",
+        ));
+    }
+    runs.push(run.to_owned());
+    if runs.len() > MAX_RUNS {
+        return Err(problem(
+            "requests-store-full",
+            format!("run list exceeds limit; {LOOP_CAP_REMEDY}"),
+        ));
+    }
+    Ok(())
 }
 
 fn decode_run(bytes: Option<&[u8]>, run: &str) -> Result<(u64, Vec<DoorRecord>), LaneError> {
@@ -821,10 +1219,16 @@ impl ShapeContribution {
 
 /// An owner-held per-loop door store. The run's custody owns its requests.
 pub struct Store {
-    runs: OwnedFd,
-    state: OwnedFd,
-    owner: u32,
+    runs: Root,
+    state: Root,
+    owner: OwnerId,
+    #[cfg(unix)]
     loop_uid: u32,
+    /// The separation that the registry declares, in the place of a user number.
+    #[cfg(windows)]
+    boundary: loop_home::registry::Boundary,
+    #[cfg(windows)]
+    service: crate::credential::ServiceQuestion,
     loop_name: String,
     floor: Mode,
     state_path: PathBuf,
@@ -843,16 +1247,18 @@ impl Store {
     /// Pin a request's store view with one deadline for all of its lock waits.
     pub(crate) fn for_request(&self, deadline: Instant) -> Result<Self, LaneError> {
         Ok(Self {
-            runs: self
-                .runs
-                .try_clone()
+            runs: share_root(&self.runs)
                 .map_err(|error| problem("requests-record-refusal", error.to_string()))?,
-            state: self
-                .state
-                .try_clone()
+            state: share_root(&self.state)
                 .map_err(|error| problem("requests-record-refusal", error.to_string()))?,
-            owner: self.owner,
+            #[allow(clippy::clone_on_copy)] // the Windows identity is no number
+            owner: self.owner.clone(),
+            #[cfg(unix)]
             loop_uid: self.loop_uid,
+            #[cfg(windows)]
+            boundary: self.boundary,
+            #[cfg(windows)]
+            service: self.service,
             loop_name: self.loop_name.clone(),
             floor: self.floor,
             state_path: self.state_path.clone(),
@@ -967,23 +1373,10 @@ impl Store {
     fn open_inner(owner_home: &Path, loop_name: &str, snapshot: bool) -> Result<Self, LaneError> {
         loop_home::validate_name(loop_name)
             .map_err(|error| problem("requests-record-refusal", error.message()))?;
-        let owner = nix::unistd::Uid::effective().as_raw();
-        let registry_parent = owner_home.join(".config/loops");
-        let registry_dir = crate::home::pin_parent(&registry_parent, owner)?;
-        let registry_fd = open_child(&registry_dir, "registry.toml", OFlag::O_RDONLY, 0)?;
-        let stat = fstat(&registry_fd)
+        let owner = current_owner()
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
-        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
-            || stat.st_uid != owner
-            || stat.st_mode & 0o7777 != loop_home::mail::acl::preserved_mode(&registry_fd, 0o600)
-        {
-            return Err(problem(
-                "requests-record-refusal",
-                "registry owner or mode differs",
-            ));
-        }
-        let registry = loop_home::registry::load_registry_from_file(&mut File::from(registry_fd))
-            .map_err(|error| problem("requests-record-refusal", error.message()))?;
+        let registry_parent = owner_home.join(".config/loops");
+        let registry = read_registry(&registry_parent, owner_ref(&owner))?;
         let row = registry
             .row(loop_name, owner_home)
             .map_err(|error| problem("requests-record-refusal", error.message()))?;
@@ -992,10 +1385,9 @@ impl Store {
             .runs_root(loop_name)
             .or_else(|| snapshot.then_some(standard_runs.as_path()))
             .ok_or_else(|| problem("requests-record-refusal", "runs root is absent"))?;
-        let runs = crate::home::pin_parent(runs_root, owner)?;
+        let runs = pin_root(runs_root, owner_ref(&owner))?;
         let config_path = registry_parent.join(loop_name);
-        let config = crate::home::pin_parent(&config_path, owner)?;
-        let state = config;
+        let state = pin_root(&config_path, owner_ref(&owner))?;
         let floor = row.door_floor.map_or(Mode::Audit, |floor| match floor {
             loop_home::registry::DoorFloor::Audit => Mode::Audit,
             loop_home::registry::DoorFloor::Enforce => Mode::Enforce,
@@ -1012,7 +1404,12 @@ impl Store {
             runs,
             state,
             owner,
+            #[cfg(unix)]
             loop_uid: row.uid,
+            #[cfg(windows)]
+            boundary: row.boundary,
+            #[cfg(windows)]
+            service: crate::credential::ask_service,
             loop_name: loop_name.to_owned(),
             floor,
             state_path: config_path.join(SHAPES_FILE),
@@ -1038,14 +1435,10 @@ impl Store {
     pub(crate) fn retirement_guard(
         &self,
         run: &str,
-        runs: &impl AsFd,
+        runs: &impl AsHeld,
         dry_run: bool,
     ) -> Result<Option<StoreLock>, LaneError> {
-        let held =
-            fstat(runs).map_err(|error| problem("requests-record-refusal", error.to_string()))?;
-        let opened = fstat(&self.runs)
-            .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
-        if (held.st_dev, held.st_ino) != (opened.st_dev, opened.st_ino) {
+        if !same_directory(runs, self.runs_dir())? {
             return Err(problem(
                 "requests-record-refusal",
                 "retirement runs descriptor differs from request custody",
@@ -1054,27 +1447,19 @@ impl Store {
         if !dry_run {
             self.recover_if_unpublished(run)?;
         }
-        let guard =
-            if dry_run && read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
-                None
+        let guard = if dry_run && !self.lock_file_present()? {
+            None
+        } else {
+            Some(if dry_run {
+                self.lock(false)?
             } else {
-                Some(if dry_run {
-                    self.lock(false)?
-                } else {
-                    self.write_lock("retirement_guard")?
-                })
-            };
+                self.write_lock("retirement_guard")?
+            })
+        };
         let collection = self.channel_run_rows(run)?;
-        let mut rows = match openat2(
-            &self.runs,
-            format!(".launch-{run}").as_str(),
-            OpenHow::new()
-                .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
-                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-        ) {
-            Err(Errno::ENOENT) => Vec::new(),
-            Err(error) => return Err(problem("requests-record-refusal", error.to_string())),
-            Ok(custody) => {
+        let mut rows = match self.find_custody(run)? {
+            None => Vec::new(),
+            Some(custody) => {
                 self.read_run_from_custody(run, &custody, collection.as_ref())?
                     .2
             }
@@ -1129,12 +1514,58 @@ impl Store {
         Ok(guard)
     }
 
-    const fn state_dir(&self) -> &OwnedFd {
+    // On Windows the views share the root, and the borrow passes through that share.
+    #[cfg_attr(unix, allow(clippy::missing_const_for_fn))]
+    fn state_dir(&self) -> &HeldDir {
         &self.state
     }
 
+    #[cfg_attr(unix, allow(clippy::missing_const_for_fn))]
+    fn runs_dir(&self) -> &HeldDir {
+        &self.runs
+    }
+
+    const fn owner(&self) -> OwnerRef<'_> {
+        owner_ref(&self.owner)
+    }
+
+    /// Whether the request lock file exists, by reading it as a private record.
+    #[cfg(unix)]
+    fn lock_file_present(&self) -> Result<bool, LaneError> {
+        read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096).map(|bytes| bytes.is_some())
+    }
+
+    /// Whether the request lock file exists, from its name alone. A holder's lock would
+    /// refuse a read. Taking the lock checks the file's owner, rule and single name.
+    #[cfg(windows)]
+    fn lock_file_present(&self) -> Result<bool, LaneError> {
+        held::exists_no_follow(self.state_dir(), LOCK_FILE)
+            .map_err(|error| problem("requests-record-refusal", format!("{LOCK_FILE}: {error}")))
+    }
+
+    /// Whether a request names the owner or the loop as its worker.
+    #[cfg(unix)]
+    fn names_no_worker(&self, request: &DoorRecord) -> bool {
+        request.value()["worker_uid"] == self.owner
+            || request.value()["worker_uid"] == self.loop_uid
+    }
+
+    /// Whether a request names no worker, by the general range of worker numbers and
+    /// the number that every ledger reserves.
+    ///
+    /// This does not show that the number belongs to this loop. The ledger of this host
+    /// holds names and no numbers, so there is no block to compare with. The owner and
+    /// the loop are roles without a number.
+    #[cfg(windows)]
+    #[allow(clippy::unused_self)] // the Unix sibling compares the store's own numbers
+    fn names_no_worker(&self, request: &DoorRecord) -> bool {
+        request.value()["worker_uid"]
+            .as_u64()
+            .is_none_or(|number| !(1000..=65_535).contains(&number) || number == 65_534)
+    }
+
     fn read_modes(&self) -> Result<ModeLedger, LaneError> {
-        let bytes = read_leaf(self.state_dir(), MODES_FILE, self.owner, MAX_MODES_BYTES)?;
+        let bytes = read_leaf(self.state_dir(), MODES_FILE, self.owner(), MAX_MODES_BYTES)?;
         bytes.map_or_else(
             || Ok(ModeLedger::empty(&self.loop_name)),
             |bytes| {
@@ -1161,7 +1592,7 @@ impl Store {
             self.state_dir(),
             MODES_FILE,
             &bytes,
-            self.owner,
+            self.owner(),
             MAX_MODES_BYTES,
         )?;
         Ok(self.publish_after_write())
@@ -1173,11 +1604,11 @@ impl Store {
     ///
     /// Refuses a changed mode record or lock.
     pub fn modes(&self) -> Result<Value, LaneError> {
-        if read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
-            let initial = read_leaf(self.state_dir(), MODES_FILE, self.owner, MAX_MODES_BYTES)?;
+        if !self.lock_file_present()? {
+            let initial = read_leaf(self.state_dir(), MODES_FILE, self.owner(), MAX_MODES_BYTES)?;
             #[cfg(test)]
             after_reader_records();
-            if read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
+            if !self.lock_file_present()? {
                 if initial.is_some() {
                     return Err(problem(
                         "door-mode-record-refusal",
@@ -1306,7 +1737,7 @@ impl Store {
             return Vec::new();
         }
         let outcome = (|| -> Result<Vec<Value>, LaneError> {
-            if read_leaf(self.state_dir(), MODES_FILE, self.owner, MAX_MODES_BYTES)?.is_none() {
+            if read_leaf(self.state_dir(), MODES_FILE, self.owner(), MAX_MODES_BYTES)?.is_none() {
                 return Ok(corrections
                     .iter()
                     .filter(|request| !is_enforce_correction(request))
@@ -1365,7 +1796,7 @@ impl Store {
 
     fn preflight_correction_modes(&self, rows: &[DoorRecord]) -> Result<(), LaneError> {
         if rows.iter().any(is_enforce_correction)
-            && read_leaf(self.state_dir(), MODES_FILE, self.owner, MAX_MODES_BYTES)?.is_some()
+            && read_leaf(self.state_dir(), MODES_FILE, self.owner(), MAX_MODES_BYTES)?.is_some()
         {
             let _ledger = self.read_modes()?;
         }
@@ -1637,23 +2068,15 @@ impl Store {
         }
     }
 
-    #[allow(unsafe_code, clippy::too_many_lines)]
-    fn lock_attempt(
+    /// Open the request lock file and check its owner and mode. A writer creates it.
+    /// The open never waits, so neither deadline applies to it.
+    #[cfg(unix)]
+    fn open_request_lock(
         &self,
         changing: bool,
-        caller_deadline: Option<Instant>,
-        retry: bool,
-        ticket: &mut Option<queue::Ticket<'static>>,
-        turn: &mut Option<queue::SharedTicket>,
-        turn_unavailable: &mut bool,
-    ) -> Result<StoreLock, ReadFailure> {
-        #[cfg(test)]
-        if !changing {
-            let hook = BEFORE_READER_LOCK_ATTEMPT.with(|slot| slot.borrow_mut().take());
-            if let Some(hook) = hook {
-                hook(caller_deadline);
-            }
-        }
+        _attempt_deadline: Instant,
+        _caller_deadline: Option<Instant>,
+    ) -> Result<LockCandidate, ReadFailure> {
         let state = self.state_dir();
         let flags = if changing {
             OFlag::O_RDWR
@@ -1730,10 +2153,118 @@ impl Store {
             )
             .into());
         }
-        let key = (stat.st_dev, stat.st_ino);
+        Ok(LockCandidate {
+            file: fd,
+            key: (stat.st_dev, stat.st_ino),
+        })
+    }
+
+    /// Open the request lock file and check its rule and its single name. A writer
+    /// creates it. Another program can exclude every open for a moment, so the open is
+    /// repeated until the earlier deadline and then counts as contention.
+    #[cfg(windows)]
+    fn open_request_lock(
+        &self,
+        changing: bool,
+        attempt_deadline: Instant,
+        caller_deadline: Option<Instant>,
+    ) -> Result<LockCandidate<'_>, ReadFailure> {
+        let started = Instant::now();
+        let initial_credit = self.credited_wait();
+        loop {
+            let error = match self.find_request_lock(changing) {
+                Ok(file) => {
+                    return Ok(LockCandidate {
+                        key: file.key(),
+                        file,
+                        held: std::cell::RefCell::default(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => error,
+                Err(error) => {
+                    return Err(problem(
+                        "requests-record-refusal",
+                        format!("{LOCK_FILE}: {error}"),
+                    )
+                    .into());
+                }
+            };
+            #[cfg(test)]
+            if !changing {
+                after_reader_lock_contention();
+            }
+            if let Some(stopped) = self.request_stop(Some((started, None))) {
+                self.log_lock_wait(changing, started, "stopped", None, None, &[]);
+                return Err(stopped);
+            }
+            let caller_deadline = caller_deadline
+                .map(|end| end + self.credited_wait().saturating_sub(initial_credit));
+            let deadline =
+                caller_deadline.map_or(attempt_deadline, |end| end.min(attempt_deadline));
+            let now = lock_retry_now();
+            if now < deadline {
+                lock_retry_sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+                    None,
+                );
+                if let Some(wait) = &self.wait_credit {
+                    wait.credit(lock_retry_now().saturating_duration_since(now));
+                }
+                continue;
+            }
+            let outcome = if caller_deadline.is_some_and(|end| now < end) {
+                "retry"
+            } else {
+                "timeout"
+            };
+            self.log_lock_wait(changing, started, outcome, None, None, &[]);
+            return Err(ReadFailure::Contended(problem(
+                "requests-record-refusal",
+                format!(
+                    "request lock: {}; wait_seconds={:.3}; holder_request_id=unknown; {LOCK_FILE}: {error}",
+                    contention(),
+                    started.elapsed().as_secs_f64()
+                ),
+            )));
+        }
+    }
+
+    /// Open the request lock file in one attempt. A writer creates an absent one.
+    #[cfg(windows)]
+    fn find_request_lock(&self, changing: bool) -> std::io::Result<LockFile<'_>> {
+        let state = self.state_dir();
+        match LockFile::open(state, LOCK_FILE, self.owner()) {
+            Err(error) if changing && error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(test)]
+                after_first_lock_miss();
+                LockFile::open_or_create(state, LOCK_FILE, self.owner())
+            }
+            found => found,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lock_attempt(
+        &self,
+        changing: bool,
+        caller_deadline: Option<Instant>,
+        retry: bool,
+        ticket: &mut Option<queue::Ticket<'static>>,
+        turn: &mut Option<queue::SharedTicket>,
+        turn_unavailable: &mut bool,
+    ) -> Result<StoreLock, ReadFailure> {
+        #[cfg(test)]
+        if !changing {
+            let hook = BEFORE_READER_LOCK_ATTEMPT.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook(caller_deadline);
+            }
+        }
         let reader_wait = reader_lock_wait();
         let writer_wait = writer_lock_wait();
         let attempt_deadline = lock_retry_now() + if changing { writer_wait } else { reader_wait };
+        let candidate = self.open_request_lock(changing, attempt_deadline, caller_deadline)?;
+        let key = candidate.key;
         if changing && ticket.as_ref().is_some_and(|held| held.key() != key) {
             return Err(problem(
                 "requests-record-refusal",
@@ -1750,8 +2281,8 @@ impl Store {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let shared = queue::SharedTicket::join(
-                    state,
-                    self.owner,
+                    &self.state,
+                    self.owner(),
                     if changing {
                         queue::Access::Write
                     } else {
@@ -1782,11 +2313,6 @@ impl Store {
             self.turn_unavailable(&error, ticket, turn, turn_unavailable);
         }
         let mut observation = changing.then(|| hold::Guard::prepare(self.request_id.as_deref()));
-        let operation = if changing {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        } | libc::LOCK_NB;
         // A full run can make concurrent shared reads last several seconds; the
         // answer writer must remain eligible while bounded waiters back off.
         let started = Instant::now();
@@ -1822,23 +2348,20 @@ impl Store {
                     }
                 }
             };
-            // SAFETY: flock receives a live file descriptor and a fixed operation.
-            let status = if head {
-                unsafe { libc::flock(fd.as_raw_fd(), operation) }
+            let polled = if head {
+                candidate.try_lock(changing)
             } else {
-                -1
+                Err(contention())
             };
-            #[cfg(test)]
-            let poll_error = std::io::Error::last_os_error();
             #[cfg(test)]
             if changing {
                 AFTER_WRITER_POLL.with(|slot| {
                     if let Some(hook) = slot.borrow_mut().take() {
-                        hook(status == 0);
+                        hook(polled.is_ok());
                     }
                 });
             }
-            if status == 0 {
+            let Err(error) = polled else {
                 let acquired = Instant::now();
                 let acquired_turn = turn.take();
                 drop(ticket.take());
@@ -1886,12 +2409,14 @@ impl Store {
                     observation.acquired(acquired);
                 }
                 let guard = StoreLock {
-                    file: Some(File::from(fd)),
+                    file: Some(candidate.into_hold()),
                     holder: holder_key,
                     reader,
                     observation,
                     view: Some(view::Guard::acquired(key)),
                     turn: acquired_turn,
+                    #[cfg(windows)]
+                    _record_wait: changing.then(|| RecordWait::begin(acquired)),
                     #[cfg(test)]
                     read_started: (!changing).then_some(acquired),
                 };
@@ -1908,18 +2433,6 @@ impl Store {
                     after_reader_lock_acquired();
                 }
                 return Ok(guard);
-            }
-            let error = if head {
-                #[cfg(test)]
-                {
-                    poll_error
-                }
-                #[cfg(not(test))]
-                {
-                    std::io::Error::last_os_error()
-                }
-            } else {
-                std::io::Error::from_raw_os_error(libc::EAGAIN)
             };
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 contended = true;
@@ -2056,7 +2569,8 @@ impl Store {
         Ok(guard)
     }
 
-    fn custody(&self, run: &str) -> Result<OwnedFd, LaneError> {
+    #[cfg(unix)]
+    fn custody(&self, run: &str) -> Result<HeldDir, LaneError> {
         if !crate::valid_run_name(run) {
             return Err(problem("requests-request-refusal", "run name is invalid"));
         }
@@ -2068,6 +2582,60 @@ impl Store {
         )?;
         checked_dir(&fd, self.owner)?;
         Ok(fd)
+    }
+
+    #[cfg(windows)]
+    fn custody(&self, run: &str) -> Result<HeldDir, LaneError> {
+        if !crate::valid_run_name(run) {
+            return Err(problem("requests-request-refusal", "run name is invalid"));
+        }
+        self.find_custody(run)?.ok_or_else(|| {
+            problem(
+                "requests-record-refusal",
+                format!(".launch-{run}: no object has this name"),
+            )
+        })
+    }
+
+    /// Open a run's custody if it exists. The reader checks its owner and mode.
+    #[cfg(unix)]
+    fn find_custody(&self, run: &str) -> Result<Option<HeldDir>, LaneError> {
+        match openat2(
+            &self.runs,
+            format!(".launch-{run}").as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        ) {
+            Err(Errno::ENOENT) => Ok(None),
+            Err(error) => Err(problem("requests-record-refusal", error.to_string())),
+            Ok(custody) => Ok(Some(custody)),
+        }
+    }
+
+    /// Open a run's custody if it exists, with its owner and rule checked.
+    ///
+    /// The host finds a folder under every spelling of its name. Run names are told
+    /// apart by case, so a folder that is stored under another spelling is refused.
+    #[cfg(windows)]
+    fn find_custody(&self, run: &str) -> Result<Option<HeldDir>, LaneError> {
+        let name = format!(".launch-{run}");
+        let refused =
+            |error: std::io::Error| problem("requests-record-refusal", format!("{name}: {error}"));
+        let custody = match held::open_child(self.runs_dir(), &name, self.owner()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            opened => opened.map_err(refused)?,
+        };
+        let stored = custody
+            .current_path()
+            .map_err(|error| refused(held::host_error(error)))?;
+        if stored.file_name() != Some(OsStr::new(&name)) {
+            return Err(problem(
+                "requests-record-refusal",
+                format!("{name}: the stored name has another spelling"),
+            ));
+        }
+        Ok(Some(custody))
     }
 
     fn read_run(&self, run: &str) -> Result<RunSnapshot, LaneError> {
@@ -2096,7 +2664,7 @@ impl Store {
     fn read_run_from_custody(
         &self,
         run: &str,
-        custody: &OwnedFd,
+        custody: &HeldDir,
         collection: Option<&request_core::Collection>,
     ) -> Result<RunSnapshot, LaneError> {
         let index = collection.map(Self::channel_projection_index);
@@ -2106,17 +2674,14 @@ impl Store {
     fn read_run_from_custody_indexed(
         &self,
         run: &str,
-        custody: &OwnedFd,
+        custody: &HeldDir,
         index: Option<&channel::ProjectionIndex<'_>>,
     ) -> Result<RunSnapshot, LaneError> {
-        checked_dir(custody, self.owner)?;
-        let bytes = read_leaf(custody, RUN_FILE, self.owner, MAX_RUN_BYTES)?;
+        checked_dir(custody, self.owner())?;
+        let bytes = read_leaf(custody, RUN_FILE, self.owner(), MAX_RUN_BYTES)?;
         let (revision, mut requests) = decode_run(bytes.as_deref(), run)?;
         for request in &requests {
-            if request.value()["loop"] != self.loop_name
-                || request.value()["worker_uid"] == self.owner
-                || request.value()["worker_uid"] == self.loop_uid
-            {
+            if request.value()["loop"] != self.loop_name || self.names_no_worker(request) {
                 return Err(problem("requests-record-refusal", "request grant differs"));
             }
         }
@@ -2162,6 +2727,7 @@ impl Store {
         Ok(runs)
     }
 
+    #[cfg(unix)]
     fn run_names(&self) -> Result<Vec<String>, LaneError> {
         let mut directory = Dir::openat(
             &self.runs,
@@ -2177,22 +2743,23 @@ impl Store {
             let Some(name) = entry.file_name().to_str().ok() else {
                 continue;
             };
-            let Some(run) = name.strip_prefix(".launch-") else {
-                continue;
-            };
-            if !crate::valid_run_name(run) {
-                return Err(problem(
-                    "requests-record-refusal",
-                    "custody name is invalid",
-                ));
-            }
-            runs.push(run.to_owned());
-            if runs.len() > MAX_RUNS {
-                return Err(problem(
-                    "requests-store-full",
-                    format!("run list exceeds limit; {LOOP_CAP_REMEDY}"),
-                ));
-            }
+            note_run(name, &mut runs)?;
+        }
+        runs.sort();
+        Ok(runs)
+    }
+
+    #[cfg(windows)]
+    fn run_names(&self) -> Result<Vec<String>, LaneError> {
+        let entries = self.runs_dir().read_dir().map_err(|error| {
+            problem(
+                "requests-record-refusal",
+                held::host_error(error).to_string(),
+            )
+        })?;
+        let mut runs = Vec::new();
+        for name in entries.iter().filter_map(|entry| entry.name.to_str()) {
+            note_run(name, &mut runs)?;
         }
         runs.sort();
         Ok(runs)
@@ -2230,7 +2797,12 @@ impl Store {
 
     fn shape_status(&self, runs: &[(String, u64, Vec<DoorRecord>)]) -> Result<bool, LaneError> {
         let expected = Self::shapes(runs)?;
-        let actual = read_leaf(self.state_dir(), SHAPES_FILE, self.owner, MAX_SHAPES_BYTES)?;
+        let actual = read_leaf(
+            self.state_dir(),
+            SHAPES_FILE,
+            self.owner(),
+            MAX_SHAPES_BYTES,
+        )?;
         if runs.is_empty() && actual.is_none() {
             return Ok(false);
         }
@@ -2244,7 +2816,7 @@ impl Store {
         let prior = read_leaf(
             self.state_dir(),
             ATTEMPT_FILE,
-            self.owner,
+            self.owner(),
             MAX_ATTEMPT_BYTES,
         )?;
         let journal: Value = if let Some(bytes) = prior {
@@ -2335,7 +2907,7 @@ impl Store {
             self.state_dir(),
             ATTEMPT_FILE,
             &bytes,
-            self.owner,
+            self.owner(),
             MAX_ATTEMPT_BYTES,
         )
     }
@@ -2373,7 +2945,7 @@ impl Store {
                 self.state_dir(),
                 SHAPES_FILE,
                 &bytes,
-                self.owner,
+                self.owner(),
                 MAX_SHAPES_BYTES,
             )?;
             self.record_attempt(json!({"phase":"repaired","run":null,"reason":"shape record differed from run custody","rollback":null,"at_unix_ns":now_nanos()}))?;
@@ -2402,30 +2974,24 @@ impl Store {
 
     fn rollback_run(
         &self,
-        custody: &OwnedFd,
+        custody: &HeldDir,
         run: &str,
         old: Option<&[u8]>,
         prior_shapes: Option<&[u8]>,
         error: &LaneError,
     ) -> Result<(), LaneError> {
         let rollback = old.map_or_else(
-            || {
-                unlinkat(custody, RUN_FILE, UnlinkatFlags::NoRemoveDir)
-                    .map_err(|failure| problem("requests-record-refusal", failure.to_string()))
-            },
-            |bytes| replace_leaf(custody, RUN_FILE, bytes, self.owner, MAX_RUN_BYTES),
+            || remove_leaf(custody, RUN_FILE, true),
+            |bytes| replace_leaf(custody, RUN_FILE, bytes, self.owner(), MAX_RUN_BYTES),
         );
         let shape_rollback = prior_shapes.map_or_else(
-            || match unlinkat(self.state_dir(), SHAPES_FILE, UnlinkatFlags::NoRemoveDir) {
-                Ok(()) | Err(Errno::ENOENT) => Ok(()),
-                Err(failure) => Err(problem("requests-record-refusal", failure.to_string())),
-            },
+            || remove_leaf(self.state_dir(), SHAPES_FILE, false),
             |bytes| {
                 replace_leaf(
                     self.state_dir(),
                     SHAPES_FILE,
                     bytes,
-                    self.owner,
+                    self.owner(),
                     MAX_SHAPES_BYTES,
                 )
             },
@@ -2453,7 +3019,12 @@ impl Store {
         };
         self.repair_shapes(&prior_runs)?;
         let learned = self.updated_learned(run, old, requests)?;
-        let prior_shapes = read_leaf(self.state_dir(), SHAPES_FILE, self.owner, MAX_SHAPES_BYTES)?;
+        let prior_shapes = read_leaf(
+            self.state_dir(),
+            SHAPES_FILE,
+            self.owner(),
+            MAX_SHAPES_BYTES,
+        )?;
         let next = encode_run(run, revision, requests)?;
         let runs = {
             let _phase = hold::phase(hold::Phase::InventoryAfter);
@@ -2479,20 +3050,20 @@ impl Store {
                 self.state_dir(),
                 LEARNED_FILE,
                 b"{\"unavailable\":true}",
-                self.owner,
+                self.owner(),
                 MAX_LEARNED_BYTES,
             )?;
         }
         {
             let _phase = hold::phase(hold::Phase::RunWrite);
-            replace_leaf(&custody, RUN_FILE, &next, self.owner, MAX_RUN_BYTES)?;
+            replace_leaf(&custody, RUN_FILE, &next, self.owner(), MAX_RUN_BYTES)?;
         }
         let shape_write = hold::phase(hold::Phase::ShapeWrite);
         if let Err(error) = write_shapes_after_run(
             self.state_dir(),
             SHAPES_FILE,
             &shapes,
-            self.owner,
+            self.owner(),
             MAX_SHAPES_BYTES,
         ) {
             self.rollback_run(&custody, run, old, prior_shapes.as_deref(), &error)?;
@@ -2607,7 +3178,7 @@ impl Store {
             )?;
             self.write_modes(&changed)?;
         }
-        if read_leaf(self.state_dir(), MODES_FILE, self.owner, MAX_MODES_BYTES)?.is_some() {
+        if read_leaf(self.state_dir(), MODES_FILE, self.owner(), MAX_MODES_BYTES)?.is_some() {
             let class = request.value()["class"].as_str().unwrap_or_default();
             let snapshot = self.effective_locked(&self.read_modes()?, class)?;
             if request.value()["class_setting"] != snapshot["class"]
@@ -2622,8 +3193,7 @@ impl Store {
         }
         if request.value()["loop"] != self.loop_name
             || request.value()["floor"] != self.floor.as_str()
-            || request.value()["worker_uid"] == self.owner
-            || request.value()["worker_uid"] == self.loop_uid
+            || self.names_no_worker(&request)
             || requests.iter().any(|saved| saved.id() == request.id())
         {
             return Err(problem(
@@ -2818,7 +3388,7 @@ impl Store {
         let bytes = read_leaf(
             self.state_dir(),
             LEARNED_FILE,
-            self.owner,
+            self.owner(),
             MAX_LEARNED_BYTES,
         )?;
         let index: Value = bytes
@@ -2876,13 +3446,13 @@ impl Store {
         } else {
             &bytes
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         publication_tests::learned_write()?;
         replace_leaf(
             self.state_dir(),
             LEARNED_FILE,
             bounded,
-            self.owner,
+            self.owner(),
             MAX_LEARNED_BYTES,
         )?;
         Ok(self.publish_after_write()["published"] == true)
@@ -3171,11 +3741,11 @@ impl Store {
         if !crate::valid_run_name(run) {
             return Err(problem("requests-request-refusal", "run name is invalid").into());
         }
-        if read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
+        if !self.lock_file_present()? {
             let (initial, _, rows) = self.read_run(run)?;
             #[cfg(test)]
             after_reader_records();
-            if read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
+            if !self.lock_file_present()? {
                 if initial.is_some() {
                     return Err(problem(
                         "requests-record-refusal",
@@ -3202,7 +3772,7 @@ impl Store {
     ) -> Result<(), LaneError> {
         let _lock = self.write_lock("fixture_replace_run_bytes")?;
         let custody = self.custody(run)?;
-        replace_leaf(&custody, RUN_FILE, bytes, self.owner, MAX_RUN_BYTES)
+        replace_leaf(&custody, RUN_FILE, bytes, self.owner(), MAX_RUN_BYTES)
     }
 
     #[cfg(test)]
@@ -3224,7 +3794,7 @@ impl Store {
         let custody = self.custody(run)?;
         {
             let _phase = hold::phase(hold::Phase::RunWrite);
-            replace_leaf(&custody, RUN_FILE, &next, self.owner, MAX_RUN_BYTES)?;
+            replace_leaf(&custody, RUN_FILE, &next, self.owner(), MAX_RUN_BYTES)?;
         }
         let runs = self.all_runs(None)?;
         self.repair_shapes(&runs)
@@ -3257,12 +3827,13 @@ impl Store {
             .split_once(':')
             .map(|(run, _)| run)
             .ok_or_else(|| problem("requests-request-refusal", "request identifier is invalid"))?;
-        if read_leaf(&self.state, LOCK_FILE, self.owner, 4096)?.is_none() {
+        if !self.lock_file_present()? {
             let initial_runs = self.all_runs(None)?;
-            let initial_shapes = read_leaf(&self.state, SHAPES_FILE, self.owner, MAX_SHAPES_BYTES)?;
+            let initial_shapes =
+                read_leaf(&self.state, SHAPES_FILE, self.owner(), MAX_SHAPES_BYTES)?;
             #[cfg(test)]
             after_reader_records();
-            if read_leaf(&self.state, LOCK_FILE, self.owner, 4096)?.is_none() {
+            if !self.lock_file_present()? {
                 if initial_runs.is_empty() && initial_shapes.is_none() {
                     return Err(problem("requests-request-refusal", "request is absent"));
                 }
@@ -3311,12 +3882,13 @@ impl Store {
     fn list_with_status_inner(
         &self,
     ) -> Result<(Vec<DoorRecord>, Value, bool, Duration), ReadFailure> {
-        if read_leaf(&self.state, LOCK_FILE, self.owner, 4096)?.is_none() {
+        if !self.lock_file_present()? {
             let initial_runs = self.all_runs(None)?;
-            let initial_shapes = read_leaf(&self.state, SHAPES_FILE, self.owner, MAX_SHAPES_BYTES)?;
+            let initial_shapes =
+                read_leaf(&self.state, SHAPES_FILE, self.owner(), MAX_SHAPES_BYTES)?;
             #[cfg(test)]
             after_reader_records();
-            if read_leaf(&self.state, LOCK_FILE, self.owner, 4096)?.is_none() {
+            if !self.lock_file_present()? {
                 if !initial_runs.is_empty() || initial_shapes.is_some() {
                     return Err(problem(
                         "requests-record-refusal",
@@ -3561,7 +4133,7 @@ impl Store {
 // A lease is never unlinked: all contenders keep using the same inode.
 pub(crate) struct PublicationActivity {
     id: String,
-    lock: Option<nix::fcntl::Flock<File>>,
+    lock: Option<Lease>,
 }
 
 fn publication_identity(id: &str) -> Result<(&str, &str), LaneError> {
@@ -3592,6 +4164,58 @@ impl Store {
         })
     }
 
+    /// Take or probe the lease of one publication. `None` means that it is in use, also
+    /// when another program excludes opening its file for a moment.
+    #[cfg(windows)]
+    fn try_publication_activity(
+        &self,
+        id: &str,
+        create: bool,
+    ) -> Result<Option<PublicationActivity>, LaneError> {
+        let (run, nonce) = publication_identity(id)?;
+        let custody = self.custody(run)?;
+        let name = format!("door-publication-{nonce}.lock");
+        let refused = |error: std::io::Error| problem("requests-record-refusal", error.to_string());
+        let not_held = |error| match error {
+            LockError::Busy => Ok(None),
+            LockError::Failed(error) => Err(refused(error)),
+        };
+        let found = if create {
+            LockFile::open_or_create(&custody, &name, self.owner())
+        } else {
+            LockFile::open(&custody, &name, self.owner())
+        };
+        let file = match found {
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(PublicationActivity {
+                    id: id.into(),
+                    lock: None,
+                }));
+            }
+            Err(error) => return not_held(error.into()),
+            Ok(file) => file,
+        };
+        if !file.is_empty().map_err(refused)? {
+            return Err(problem(
+                "requests-record-refusal",
+                "publication activity custody differs",
+            ));
+        }
+        let mode = if create {
+            LockMode::Exclusive
+        } else {
+            LockMode::Shared
+        };
+        match file.try_lock(mode) {
+            Ok(lock) => Ok(Some(PublicationActivity {
+                id: id.into(),
+                lock: Some(lock),
+            })),
+            Err(error) => not_held(error),
+        }
+    }
+
+    #[cfg(unix)]
     fn try_publication_activity(
         &self,
         id: &str,
@@ -3690,23 +4314,15 @@ impl Store {
             return Err(problem("requests-record-refusal", "run name is invalid"));
         }
         let pending = {
-            let _lock = if read_leaf(self.state_dir(), LOCK_FILE, self.owner, 4096)?.is_none() {
-                self.write_lock("recovery_initialize")?
-            } else {
+            let _lock = if self.lock_file_present()? {
                 self.lock(false)?
+            } else {
+                self.write_lock("recovery_initialize")?
             };
-            let custody = match openat2(
-                &self.runs,
-                format!(".launch-{run}").as_str(),
-                OpenHow::new()
-                    .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
-                    .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-            ) {
-                Ok(custody) => custody,
-                Err(Errno::ENOENT) => return Ok(()),
-                Err(error) => return Err(problem("requests-record-refusal", error.to_string())),
+            let Some(custody) = self.find_custody(run)? else {
+                return Ok(());
             };
-            checked_dir(&custody, self.owner)?;
+            checked_dir(&custody, self.owner())?;
             let collection = self.channel_read()?;
             self.read_run_from_custody(run, &custody, collection.as_deref())?
                 .2
@@ -3827,6 +4443,7 @@ fn now_nanos() -> u128 {
         .map_or(0, |time| time.as_nanos())
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::{self, File};

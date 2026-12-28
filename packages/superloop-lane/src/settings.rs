@@ -1,13 +1,18 @@
 use std::fs::File;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::fstat;
 
 use crate::error::LaneError;
+#[cfg(unix)]
 use crate::home::{pin_parent, pin_parent_beneath};
 
 pub const MAX_SETTINGS: u64 = 65_536;
@@ -20,6 +25,7 @@ pub enum BoxBackend {
 }
 
 /// Vendor-owned choices used while constructing a protected plan and home.
+#[cfg_attr(windows, allow(dead_code))] // Fields that describe the Unix box alone.
 #[derive(Clone, Copy)]
 pub(crate) struct BackendMetadata {
     pub name: &'static str,
@@ -39,6 +45,7 @@ pub(crate) struct BackendMetadata {
 }
 
 /// None in the row means that a backend has no projected authority file.
+#[cfg_attr(windows, allow(dead_code))] // Fields that describe the Unix box alone.
 #[derive(Clone, Copy)]
 pub(crate) struct ProjectionFile {
     pub name: &'static str,
@@ -71,7 +78,7 @@ impl BoxBackend {
                 inner_sandbox: "danger-full-access; outer box enforces mounts",
                 runtime_form: RuntimeForm::CodexExec,
                 runtime_measurement: "provisional; launch must probe",
-                owner_refresh_hosts: &[crate::credential::REFRESH_HOST],
+                owner_refresh_hosts: &[crate::shared_names::REFRESH_HOST],
                 creation_credential_purpose: "credential-client",
             },
             Self::Claude => BackendMetadata {
@@ -117,6 +124,7 @@ impl BoxBackend {
     }
 
     /// Installed payload metadata for the protected selection.
+    #[cfg(unix)]
     pub(crate) const fn vendor(self) -> crate::build::payload::Vendor {
         self.metadata().vendor
     }
@@ -158,11 +166,13 @@ impl BoxBackend {
     }
 
     /// Operator-facing expiry condition measured by the credential exercise.
+    #[cfg(any(unix, test))]
     pub(crate) const fn exercise_refresh_trigger(self) -> &'static str {
         self.metadata().exercise_refresh_trigger
     }
 
     /// Configuration root used by the selected program inside the box.
+    #[cfg(unix)]
     pub(crate) const fn state_home(self) -> &'static str {
         self.metadata().state_home
     }
@@ -253,20 +263,66 @@ impl Resources {
             .ceil() as u32)
             .clamp(1, 10_000)
     }
+
+    /// Return the step from 1 to 9 by which a Windows job shares the processor.
+    ///
+    /// Both scales have their default in the middle, weight 100 and step 5. One step
+    /// stands for a factor of about three in the requested weight, so the order of two
+    /// requests is kept but not their ratio.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn cpu_weight_step(&self) -> u8 {
+        match self.cpu_weight_requested() {
+            0..=1 => 1,
+            2..=5 => 2,
+            6..=17 => 3,
+            18..=56 => 4,
+            57..=177 => 5,
+            178..=562 => 6,
+            563..=1778 => 7,
+            1779..=5623 => 8,
+            _ => 9,
+        }
+    }
+}
+
+#[cfg(unix)]
+const PATH_RULE: &str = "an absolute path without dotted components or commas";
+#[cfg(windows)]
+const PATH_RULE: &str =
+    "a path below a drive root without commas or names that the host reads differently";
+
+/// Whether a path word is absolute and has no component of one or two dots.
+#[cfg(unix)]
+fn plain_absolute(value: &str) -> bool {
+    Path::new(value).is_absolute() && !value.split('/').any(|part| part == "." || part == "..")
+}
+
+/// Whether a path word starts at a drive root and every name after it is one that the
+/// host stores as written. Network, device and stream forms, device names and names
+/// that end in a dot or a space would reach another object.
+#[cfg(windows)]
+pub(crate) fn plain_absolute(value: &str) -> bool {
+    let mut parts = value.split(['/', '\\']);
+    let drive = parts.next().is_some_and(
+        |drive| matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()),
+    );
+    let mut names = parts.filter(|part| !part.is_empty()).peekable();
+    drive
+        && names.peek().is_some()
+        && names.all(|name| {
+            superloop_cli_common::platform::validate_component(std::ffi::OsStr::new(name)).is_ok()
+        })
 }
 
 fn absolute(value: &str, key: &'static str) -> Result<PathBuf, LaneError> {
-    let path = Path::new(value);
-    if !path.is_absolute()
-        || value.contains(',')
-        || value.split('/').any(|part| part == "." || part == "..")
-    {
+    if !plain_absolute(value) || value.contains(',') {
         return Err(LaneError::input(
             "bad-setting",
-            format!("{key} must be an absolute path without dotted components or commas: {value}"),
+            format!("{key} must be {PATH_RULE}: {value}"),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(PathBuf::from(value))
 }
 
 fn number(table: &toml::Table, key: &'static str) -> Result<u32, LaneError> {
@@ -278,14 +334,26 @@ fn number(table: &toml::Table, key: &'static str) -> Result<u32, LaneError> {
         .ok_or_else(|| LaneError::input("bad-setting", format!("missing or invalid {key}")))
 }
 
-fn page_aligned_memory(memory_bytes: u64) -> Result<u64, LaneError> {
-    // The kernel stores memory.max in whole pages, so a requested value must round-trip.
-    let page_size = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+#[cfg(unix)]
+fn page_size() -> Result<u64, LaneError> {
+    nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
         .ok()
         .flatten()
         .and_then(|size| u64::try_from(size).ok())
         .filter(|size| *size > 0)
-        .ok_or_else(|| LaneError::input("bad-setting", "system page size is unavailable"))?;
+        .ok_or_else(|| LaneError::input("bad-setting", "system page size is unavailable"))
+}
+
+/// Every supported Windows host maps memory in pages of this size.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)]
+const fn page_size() -> Result<u64, LaneError> {
+    Ok(4096)
+}
+
+fn page_aligned_memory(memory_bytes: u64) -> Result<u64, LaneError> {
+    // The kernel stores memory.max in whole pages, so a requested value must round-trip.
+    let page_size = page_size()?;
     if !memory_bytes.is_multiple_of(page_size) {
         return Err(LaneError::input(
             "bad-setting",
@@ -394,6 +462,38 @@ fn grant_refusal(error: &loop_home::LoopError) -> LaneError {
     let message = error.message();
     let detail = message.strip_prefix("settings-grant: ").unwrap_or(message);
     LaneError::input("settings-grant", detail)
+}
+
+/// Check the settings table by the schema that every reader of worker settings shares.
+fn validated_table(source: &str, path: &Path) -> Result<toml::Table, LaneError> {
+    loop_home::workers_settings::validate_workers_settings(source, path).map_err(|error| {
+        let (kind, detail) = error
+            .message()
+            .split_once(": ")
+            .unwrap_or_else(|| ("bad-setting", error.message()));
+        LaneError::input(
+            match kind {
+                "settings-toml" => "settings-toml",
+                "unknown-setting" => "unknown-setting",
+                "retired-setting" => "retired-setting",
+                _ => "bad-setting",
+            },
+            detail,
+        )
+    })
+}
+
+/// Compare the settings with the loop's registry grant.
+fn check_grant(
+    source: &str,
+    row: &loop_home::registry::LoopRecord,
+    runs_root: Option<&Path>,
+) -> Result<(), LaneError> {
+    let table =
+        loop_home::workers_settings::validate_workers_settings(source, Path::new("workers.toml"))
+            .map_err(|error| grant_refusal(&error))?;
+    loop_home::workers_settings::validate_workers_grant(&table, row, runs_root)
+        .map_err(|error| grant_refusal(&error))
 }
 
 fn attempt_wall_seconds(table: &toml::Table) -> Result<Option<u64>, LaneError> {
@@ -520,17 +620,7 @@ impl Settings {
             .row(loop_name, home)
             .map_err(|error| LaneError::input("registry-row", error.message()))?;
         let (validated_source, _, _) = split_local_policies(&self.source)?;
-        let table = loop_home::workers_settings::validate_workers_settings(
-            &validated_source,
-            Path::new("workers.toml"),
-        )
-        .map_err(|error| grant_refusal(&error))?;
-        loop_home::workers_settings::validate_workers_grant(
-            &table,
-            &row,
-            registry.runs_root(loop_name),
-        )
-        .map_err(|error| grant_refusal(&error))
+        check_grant(&validated_source, &row, registry.runs_root(loop_name))
     }
 
     /// Read one bounded, regular, link-free settings file and validate every key.
@@ -551,6 +641,66 @@ impl Settings {
         Self::read_with_prefix(path, Some(verified_prefix))
     }
 
+    /// Hold the settings folder through ancestors that only the owner, the host and its
+    /// administrators can replace, and read one link-free file in it. A verified prefix
+    /// only bounds the path: the descent always begins at the drive root.
+    #[cfg(windows)]
+    fn read_with_prefix(path: &Path, verified_prefix: Option<&Path>) -> Result<Self, LaneError> {
+        use std::os::windows::io::AsHandle as _;
+        use superloop_cli_common::platform::access::verify_exact;
+        use superloop_cli_common::platform::dir::{Access, DirError};
+
+        let refusal = |kind, path: &Path, reason: &str| {
+            LaneError::input(kind, format!("{}: {reason}", path.display()))
+        };
+        let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(refusal("settings-read", path, "path names no file"));
+        };
+        if verified_prefix.is_some_and(|prefix| {
+            !path.starts_with(prefix) || !path.to_str().is_some_and(plain_absolute)
+        }) {
+            return Err(refusal(
+                "settings-read",
+                path,
+                "path is outside its verified prefix",
+            ));
+        }
+        let owner = crate::account::Account::Owner;
+        let parent = crate::pinned::hold_directory(parent_path, owner)?;
+        verify_exact(
+            parent.as_handle(),
+            &crate::pinned::private_policy(owner, 0o700)?,
+        )
+        .map_err(|error| {
+            refusal(
+                "settings-owner",
+                parent_path,
+                &crate::host_refusal::detail(&error),
+            )
+        })?;
+        let file = parent
+            .open_file(Path::new(name), Access::Read)
+            .map_err(|error| {
+                if matches!(error, DirError::NotFound)
+                    && name == "workers.toml"
+                    && parent
+                        .open_file(Path::new("box.toml"), Access::Read)
+                        .is_ok()
+                {
+                    return LaneError::input(
+                        "settings-read",
+                        format!(
+                            "{} is missing; rename box.toml to workers.toml",
+                            path.display()
+                        ),
+                    );
+                }
+                refusal("settings-read", path, &crate::host_refusal::detail(&error))
+            })?;
+        Self::from_private_file(file, path)
+    }
+
+    #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
     fn read_with_prefix(path: &Path, verified_prefix: Option<&Path>) -> Result<Self, LaneError> {
         let owner = nix::unistd::Uid::effective().as_raw();
@@ -605,7 +755,6 @@ impl Settings {
     /// # Errors
     /// Refuses unsafe ownership, mode, kind, size or malformed settings.
     pub(crate) fn from_private_file(file: File, path: &Path) -> Result<Self, LaneError> {
-        let owner = nix::unistd::Uid::effective().as_raw();
         let meta = file.metadata().map_err(|error| {
             LaneError::input("settings-read", format!("{}: {error}", path.display()))
         })?;
@@ -615,19 +764,10 @@ impl Settings {
                 format!("{} is not a regular file", path.display()),
             ));
         }
-        if meta.uid() != owner
-            || meta.mode() & 0o7777 != loop_home::mail::acl::preserved_mode(&file, 0o600)
-        {
-            return Err(LaneError::input(
-                "settings-owner",
-                format!(
-                    "{}: uid {} mode {:04o}; expected uid {owner}, nominal mode 0600 with a validated named ACL",
-                    path.display(),
-                    meta.uid(),
-                    meta.mode() & 0o7777
-                ),
-            ));
-        }
+        #[cfg(unix)]
+        check_owner(&file, &meta, path)?;
+        #[cfg(windows)]
+        check_owner(&file, path)?;
         if meta.len() > MAX_SETTINGS {
             return Err(LaneError::input(
                 "settings-size",
@@ -665,22 +805,7 @@ impl Settings {
             LaneError::input("settings-utf8", format!("{} is not UTF-8", path.display()))
         })?;
         let (validated_source, context_threshold, retention) = split_local_policies(&source)?;
-        let table = loop_home::workers_settings::validate_workers_settings(&validated_source, path)
-            .map_err(|error| {
-                let (kind, detail) = error
-                    .message()
-                    .split_once(": ")
-                    .unwrap_or_else(|| ("bad-setting", error.message()));
-                LaneError::input(
-                    match kind {
-                        "settings-toml" => "settings-toml",
-                        "unknown-setting" => "unknown-setting",
-                        "retired-setting" => "retired-setting",
-                        _ => "bad-setting",
-                    },
-                    detail,
-                )
-            })?;
+        let table = validated_table(&validated_source, path)?;
         let image_digest = table
             .get("image_digest")
             .map(|value| {
@@ -753,6 +878,44 @@ impl Settings {
             retention,
             source,
         })
+    }
+}
+
+#[cfg(unix)]
+fn check_owner(file: &File, meta: &std::fs::Metadata, path: &Path) -> Result<(), LaneError> {
+    let owner = nix::unistd::Uid::effective().as_raw();
+    if meta.uid() != owner
+        || meta.mode() & 0o7777 != loop_home::mail::acl::preserved_mode(file, 0o600)
+    {
+        return Err(LaneError::input(
+            "settings-owner",
+            format!(
+                "{}: uid {} mode {:04o}; expected uid {owner}, nominal mode 0600 with a validated named ACL",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Require the owner's rule alone and one name, because a second name in another folder
+/// would escape the checks of this one.
+#[cfg(windows)]
+fn check_owner(file: &File, path: &Path) -> Result<(), LaneError> {
+    use std::os::windows::io::AsHandle as _;
+    use superloop_cli_common::platform::{access::verify_exact, dir::link_count};
+
+    let refusal =
+        |reason: &str| LaneError::input("settings-owner", format!("{}: {reason}", path.display()));
+    let policy = crate::pinned::private_policy(crate::account::Account::Owner, 0o600)?;
+    verify_exact(file.as_handle(), &policy)
+        .map_err(|error| refusal(&crate::host_refusal::detail(&error)))?;
+    match link_count(file.as_handle()) {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(refusal("file has more than one name")),
+        Err(error) => Err(refusal(&crate::host_refusal::detail(&error))),
     }
 }
 
@@ -829,6 +992,7 @@ mod tests {
     }
 
     /// ´test:unit:settings-reader-validates-directory-and-file-acl-masks´
+    #[cfg(unix)]
     #[test]
     fn settings_reader_validates_directory_and_file_acl_masks() {
         use std::fs::{self, File};
@@ -860,6 +1024,126 @@ mod tests {
                 .expect("restore mask");
         }
         super::Settings::read(&path).expect("restored grants");
+    }
+
+    /// ´test:unit:windows-settings-reader-requires-private-folder-and-file´
+    #[cfg(windows)]
+    #[test]
+    fn windows_settings_reader_requires_private_folder_and_file() {
+        use super::{MAX_SETTINGS, Settings};
+        use crate::pinned::fixtures::{file, folder, private, shared};
+
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixture.path();
+        let kind = |path: &std::path::Path| Settings::read(path).expect_err("refused").kind;
+        let good = folder(root, "good", &private());
+        let path = file(
+            &good,
+            "workers.toml",
+            &private(),
+            b"driver_argv = ['C:\\fixture\\driver.exe', 'start']\n",
+        );
+        for settings in [Settings::read(&path), Settings::read_beneath(&path, root)] {
+            let settings = settings.expect("private settings");
+            assert_eq!(
+                settings.driver_argv,
+                [r"C:\fixture\driver.exe", "start"].map(String::from)
+            );
+            assert_eq!(
+                settings.driver_bin.as_deref(),
+                Some(std::path::Path::new(r"C:\fixture\driver.exe"))
+            );
+        }
+        let outside = Settings::read_beneath(&path, &root.join("other")).expect_err("refused");
+        assert_eq!(outside.kind, "settings-read");
+        for (source, refusal) in [
+            ("unknown = 1", "unknown-setting"),
+            ("driver_argv = ['driver.exe']", "bad-setting"),
+            ("image_digest = 'sha256:abc'", "bad-setting"),
+            ("runs_root = '/runs'", "bad-setting"),
+        ] {
+            let error = Settings::from_private_bytes(source.into(), &path).expect_err(source);
+            assert_eq!((error.status, error.kind), (2, refusal), "{source}");
+        }
+
+        std::fs::hard_link(&path, root.join("second.toml")).expect("second name");
+        assert_eq!(kind(&path), "settings-owner");
+        let open = file(&good, "shared.toml", &shared(), b"");
+        assert_eq!(kind(&open), "settings-owner");
+        let limit = usize::try_from(MAX_SETTINGS).expect("small limit");
+        let full = file(&good, "full.toml", &private(), &vec![b'\n'; limit]);
+        Settings::read(&full).expect("settings at the limit");
+        let over = file(&good, "over.toml", &private(), &vec![b'\n'; limit + 1]);
+        assert_eq!(kind(&over), "settings-size");
+
+        let readable = folder(root, "readable", &shared());
+        let below = file(&readable, "workers.toml", &private(), b"");
+        assert_eq!(kind(&below), "settings-owner");
+
+        let earlier = folder(root, "earlier", &private());
+        let absent = earlier.join("workers.toml");
+        assert!(
+            !Settings::read(&absent)
+                .expect_err("absent")
+                .detail
+                .contains("rename")
+        );
+        file(&earlier, "box.toml", &private(), b"");
+        let error = Settings::read(&absent).expect_err("earlier name");
+        assert_eq!(error.kind, "settings-read");
+        assert!(error.detail.contains("rename box.toml"), "{error}");
+        assert!(Settings::read(std::path::Path::new("workers.toml")).is_err());
+    }
+
+    /// ´test:unit:windows-setting-paths-are-absolute-after-both-separators´
+    #[cfg(windows)]
+    #[test]
+    fn windows_setting_paths_are_absolute_after_both_separators() {
+        for word in [r"C:\fixture\tool.exe", "C:/fixture/tool.exe", r"C:\a.b\..c"] {
+            super::absolute(word, "entry_bin").expect("absolute path");
+        }
+        for word in [
+            "tool.exe",
+            "C:tool.exe",
+            r"\fixture\tool.exe",
+            r"C:\fixture\..\tool.exe",
+            r"C:\fixture\.\tool.exe",
+            "C:/fixture/../tool.exe",
+            r"C:\fixture,other",
+            "",
+            r"C:\",
+            r"\\server\share\tool.exe",
+            "//server/share/tool.exe",
+            r"\\.\C:\fixture\tool.exe",
+            r"\\?\C:\fixture\tool.exe",
+            r"C:\fixture\tool.exe:stream",
+            r"C:\fixture\nul",
+            r"C:\nul\tool.exe",
+            r"C:\fixture.\tool.exe",
+            r"C:\fixture\tool.exe.",
+            r"C:\fixture\tool.exe ",
+        ] {
+            let error = super::absolute(word, "entry_bin").expect_err("unusable path");
+            assert_eq!(error.kind, "bad-setting", "{word}");
+        }
+    }
+
+    /// ´test:unit:windows-processor-steps-keep-the-order-of-shares´
+    #[cfg(windows)]
+    #[test]
+    fn windows_processor_steps_keep_the_order_of_shares() {
+        let step = |cpu_shares| {
+            Resources {
+                memory_bytes: 4096,
+                pids_max: 1,
+                cpu_shares,
+            }
+            .cpu_weight_step()
+        };
+        assert_eq!((step(2), step(1024), step(262_144)), (1, 5, 9));
+        let steps = (1..=18).map(|power| step(1 << power)).collect::<Vec<_>>();
+        assert!(steps.is_sorted(), "{steps:?}");
+        assert!(steps.iter().all(|step| (1..=9).contains(step)));
     }
 
     /// ´test:unit:cpu-weight-conversion-preserves-runtime-boundaries´

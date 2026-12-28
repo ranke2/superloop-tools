@@ -1,9 +1,17 @@
 //! Door half of the protocol-two workspace executor call.
 
+#[cfg(windows)]
+use std::cell::RefCell;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::process::{Child, ChildStderr, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -15,6 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::LaneError;
+#[cfg(windows)]
+use crate::route_child::{RouteChild, RouteCommand, RouteInput, RouteOutput};
 use crate::workspace_executor::StartFailure;
 use crate::workspace_node::NodeCall;
 use crate::workspace_node::{read_frame_before, write_frame_before};
@@ -25,6 +35,20 @@ use super::{WorkspaceAllowance, WorkspaceRequest};
 
 fn refusal(kind: &'static str, detail: impl Into<String>) -> LaneError {
     LaneError::input(kind, detail)
+}
+
+/// Fresh bytes of the kernel's generator.
+#[cfg(unix)]
+fn random_nonce() -> io::Result<[u8; 16]> {
+    let mut random = [0_u8; 16];
+    File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random))?;
+    Ok(random)
+}
+
+/// Fresh bytes of the system's preferred generator.
+#[cfg(windows)]
+fn random_nonce() -> io::Result<[u8; 16]> {
+    superloop_cli_common::platform::process::random_bytes().map_err(crate::held::host_error)
 }
 
 /// An authenticated route name and the exact owner-held request, before SSH.
@@ -87,9 +111,7 @@ impl WorkspaceCall {
                 "request id differs",
             ));
         }
-        let mut random = [0_u8; 16];
-        File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(&mut random))
+        let random = random_nonce()
             .map_err(|error| refusal("door-workspace-protocol-refusal", error.to_string()))?;
         let nonce = random
             .iter()
@@ -470,17 +492,39 @@ struct DriverBounds {
     output_limit: usize,
 }
 
+/// A started route, which ends with its whole process group.
+#[cfg(unix)]
 struct ChildGuard(Child);
+
+/// A started route, which ends with its whole unit when the value drops.
+#[cfg(windows)]
+struct ChildGuard(RouteChild);
 
 fn first_frame_exit_deadline(lifetime: Instant, now: Instant) -> Instant {
     lifetime.min(now + FIRST_FRAME_EXIT_BOUND)
 }
 
+/// ´test:unit:workspace-adapter-first-frame-exit-wait-is-five-seconds´
 #[cfg(test)]
+#[test]
+fn workspace_adapter_first_frame_exit_wait_is_five_seconds() {
+    let now = Instant::now();
+    assert_eq!(
+        first_frame_exit_deadline(now + Duration::from_secs(60), now),
+        now + Duration::from_secs(5)
+    );
+    assert_eq!(
+        first_frame_exit_deadline(now + Duration::from_secs(2), now),
+        now + Duration::from_secs(2)
+    );
+}
+
+#[cfg(all(test, unix))]
 thread_local! {
     static LAST_ROUTE_GROUP: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let group = nix::unistd::Pid::from_raw(self.0.id().cast_signed());
@@ -497,6 +541,7 @@ struct RouteStderrGuard {
 }
 
 impl RouteStderrGuard {
+    #[cfg(unix)]
     #[allow(unsafe_code)]
     fn new(mut stderr: ChildStderr) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -527,6 +572,27 @@ impl RouteStderrGuard {
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    #[cfg(windows)]
+    fn new(mut stderr: RouteOutput) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut bytes = [0_u8; 8192];
+            while !stopped.load(Ordering::Acquire) {
+                match stderr.read(&mut bytes, Duration::from_millis(100)) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
                 }
             }
         });
@@ -575,6 +641,7 @@ impl Drop for WriterGuard {
 /// only a fixed remote program; all request bytes travel in the bounded frame.
 /// # Errors
 /// Refuses a crossed frame, route fault or output above the door's own ceiling.
+#[cfg(unix)]
 pub(super) fn run_command(
     call: &WorkspaceCall,
     mut command: Command,
@@ -601,11 +668,69 @@ pub(super) fn run_command(
         .stdout
         .take()
         .ok_or_else(|| refusal("door-compute-tool-refusal", "route output is absent"))?;
+    run_route(call, &mut child, input, &mut output, sink, stop, lifetime)
+}
+
+/// Run one already composed call over a route process. The host route supplies
+/// only a fixed remote program; all request bytes travel in the bounded frame.
+/// The route and everything it started form one unit, which ends with this call.
+/// # Errors
+/// Refuses a crossed frame, route fault or output above the door's own ceiling.
+#[cfg(windows)]
+pub(super) fn run_command(
+    call: &WorkspaceCall,
+    command: RouteCommand,
+    sink: &mut impl WorkspaceOutputSink,
+    stop: WorkspaceStop<'_>,
+    lifetime: Instant,
+) -> Result<WorkspaceResult, LaneError> {
+    let mut child = ChildGuard(
+        RouteChild::spawn(command)
+            .map_err(|error| refusal("door-compute-tool-refusal", error.to_string()))?,
+    );
+    let _route_stderr = child.0.diagnostics.take().map(RouteStderrGuard::new);
+    let input = child
+        .0
+        .input
+        .take()
+        .ok_or_else(|| refusal("door-compute-tool-refusal", "route input is absent"))?;
+    let mut output = child
+        .0
+        .output
+        .take()
+        .ok_or_else(|| refusal("door-compute-tool-refusal", "route output is absent"))?;
+    run_route(
+        call,
+        &mut child,
+        RefCell::new(input),
+        &mut output,
+        sink,
+        stop,
+        lifetime,
+    )
+}
+
+/// The ends of a route that the driver takes. On Unix any pair of descriptors serves.
+#[cfg(windows)]
+type I = RefCell<RouteInput>;
+#[cfg(windows)]
+type O = RouteOutput;
+
+/// Drive the started route and name a node entry that ended without a frame.
+fn run_route<#[cfg(unix)] I: AsRawFd + Send + 'static, #[cfg(unix)] O: AsRawFd + io::Read>(
+    call: &WorkspaceCall,
+    child: &mut ChildGuard,
+    input: I,
+    output: &mut O,
+    sink: &mut impl WorkspaceOutputSink,
+    stop: WorkspaceStop<'_>,
+    lifetime: Instant,
+) -> Result<WorkspaceResult, LaneError> {
     let mut first_frame_seen = false;
     let answer = run_stream(
         call,
         input,
-        &mut output,
+        output,
         sink,
         stop,
         DriverBounds {
@@ -642,7 +767,7 @@ pub(super) fn run_command(
 // The one connection's control, output and terminal progression stays together
 // so a terminal already read wins over a later closed control pipe.
 #[allow(clippy::too_many_lines)]
-fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
+fn run_stream<#[cfg(unix)] I: AsRawFd + Send + 'static, #[cfg(unix)] O: AsRawFd + io::Read>(
     call: &WorkspaceCall,
     input: I,
     output: &mut O,
@@ -895,7 +1020,7 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::*;
     use execute_command::workspace::Execution;
@@ -1503,20 +1628,6 @@ pub(super) mod tests {
         assert_eq!(result.door_cause, Some("worker-disconnected"));
     }
 
-    /// ´test:unit:workspace-adapter-first-frame-exit-wait-is-five-seconds´
-    #[test]
-    fn workspace_adapter_first_frame_exit_wait_is_five_seconds() {
-        let now = Instant::now();
-        assert_eq!(
-            first_frame_exit_deadline(now + Duration::from_secs(60), now),
-            now + Duration::from_secs(5)
-        );
-        assert_eq!(
-            first_frame_exit_deadline(now + Duration::from_secs(2), now),
-            now + Duration::from_secs(2)
-        );
-    }
-
     /// ´test:unit:workspace-adapter-refuses-node-mismatch-before-route-spawn´
     #[test]
     fn workspace_adapter_refuses_node_mismatch_before_route_spawn() {
@@ -1952,6 +2063,343 @@ pub(super) mod tests {
             assert_eq!(result.ending, ending);
             assert_eq!(result.node_reason, reason);
             assert_eq!(result.evidence()["output_incomplete"], incomplete);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::workspace_node::windows_tests::{IDLE, LONG, route};
+    use crate::workspace_node::{read_frame, write_frame};
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::process::Command;
+
+    const ROLE: &str = "SUPERLOOP_LANE_ADAPTER_NODE_ROLE";
+    const HELD: &str = "SUPERLOOP_LANE_ADAPTER_HELD_FILE";
+    const ROLE_TEST: &str =
+        "door::workspace_adapter::windows_tests::windows_workspace_adapter_node_role";
+
+    /// Child side of the tests in this module: a stand-in for the node's answers, a
+    /// noisy missing entry, and a route whose descendant holds a file lock.
+    ///
+    /// ´test:unit:windows-workspace-adapter-node-role´
+    #[test]
+    #[allow(clippy::exit)] // The missing entry is observed by its status.
+    fn windows_workspace_adapter_node_role() {
+        match std::env::var(ROLE).unwrap_or_default().as_str() {
+            role @ ("complete" | "stop" | "heartbeat" | "torn" | "crossed-ack"
+            | "crossed-started" | "crossed-terminal") => answer_call(role),
+            "noisy-missing" => {
+                io::stderr()
+                    .write_all(&vec![b'x'; 1024 * 1024])
+                    .expect("diagnostics");
+                std::process::exit(127);
+            }
+            "tree" => {
+                let mut descendant =
+                    Command::new(std::env::current_exe().expect("test executable"))
+                        .args(["--exact", ROLE_TEST])
+                        .env(ROLE, "holder")
+                        .spawn()
+                        .expect("descendant");
+                descendant.wait().expect("descendant status");
+            }
+            "holder" => {
+                let held = File::create(std::env::var_os(HELD).expect("held file")).expect("file");
+                held.lock().expect("lock");
+                thread::sleep(IDLE);
+            }
+            _ => {}
+        }
+    }
+
+    fn answer_call(role: &str) {
+        let mut input = io::stdin();
+        let send = |frame: Value| write_frame(&mut io::stderr(), &frame).expect("node frame");
+        let call = read_frame(&mut input).expect("call");
+        let id = &call["request_id"];
+        let foreign = json!("another");
+        let nonce = |crossed: &str| {
+            if role == crossed {
+                &foreign
+            } else {
+                &call["nonce"]
+            }
+        };
+        send(
+            json!({"schema":1,"type":"ack","request_id":id,"nonce":nonce("crossed-ack"),
+            "frame_handle":&canonical_digest(&call).expect("digest")[..16],
+            "entry_version":env!("CARGO_PKG_VERSION")}),
+        );
+        assert_eq!(read_frame(&mut input).expect("start")["type"], "start");
+        send(json!({"schema":1,"type":"started","request_id":id,
+            "nonce":nonce("crossed-started")}));
+        send(json!({"schema":1,"type":"stdout","bytes":b"hi"}));
+        if role == "torn" {
+            return;
+        }
+        if role == "heartbeat" {
+            for _ in 0..2 {
+                let control = read_frame(&mut input).expect("heartbeat");
+                assert_eq!(control["type"], "heartbeat");
+            }
+        }
+        let (outcome, reason) = if role == "stop" {
+            assert_eq!(read_frame(&mut input).expect("stop")["type"], "stop");
+            let closed = read_frame(&mut input).expect_err("closed input");
+            assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
+            (json!({"kind":"TimedOut"}), "node-stopped")
+        } else {
+            (json!({"kind":"Exited","code":0}), "node-complete")
+        };
+        send(json!({"schema":1,"type":"terminal","request_id":id,
+            "nonce":nonce("crossed-terminal"),
+            "result":{"outcome":outcome,"wall_seconds":0.0,
+                "user_cpu_seconds":null,"system_cpu_seconds":null},
+            "steps":[],"output_bytes":2,"reason":reason,
+            "output_incomplete":false,"child_started":true}));
+    }
+
+    /// The bytes that the node sent, and the stop that the first of them sets.
+    #[derive(Default)]
+    struct Collected {
+        bytes: Vec<u8>,
+        stop: Option<Arc<AtomicBool>>,
+    }
+
+    impl WorkspaceOutputSink for Collected {
+        fn forward(
+            &mut self,
+            channel: OutputChannel,
+            bytes: &[u8],
+            _deadline: Instant,
+        ) -> Result<(), LaneError> {
+            assert_eq!(channel, OutputChannel::Stdout);
+            self.bytes.extend_from_slice(bytes);
+            if let Some(stop) = &self.stop {
+                stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    fn call() -> WorkspaceCall {
+        let frame = NodeCall {
+            protocol: 2,
+            request_id: "R:1a".to_owned(),
+            nonce: "0123456789abcdef".to_owned(),
+            node: "fixture-node".to_owned(),
+            grant: Value::Null,
+            placement: Value::Null,
+            envelope: json!({"execution":{"kind":"Argv","words":[[99]]},"deadline_ms":10_000}),
+        };
+        let digest = canonical_digest(&frame).expect("digest");
+        WorkspaceCall {
+            frame,
+            handle: digest[..16].to_owned(),
+        }
+    }
+
+    const fn stop(flag: &AtomicBool) -> WorkspaceStop<'_> {
+        WorkspaceStop {
+            flag,
+            cause: "fixture-stop",
+            selected: None,
+        }
+    }
+
+    fn drive(
+        role: &str,
+        sink: &mut Collected,
+        output_limit: usize,
+        heartbeat_interval: Duration,
+    ) -> Result<WorkspaceResult, LaneError> {
+        let flag = sink.stop.clone().unwrap_or_default();
+        let mut child = RouteChild::spawn(route(ROLE_TEST, ROLE, role)).expect("route");
+        let input = RefCell::new(child.input.take().expect("input"));
+        let mut output = child.diagnostics.take().expect("frames");
+        run_stream(
+            &call(),
+            input,
+            &mut output,
+            sink,
+            stop(&flag),
+            DriverBounds {
+                lifetime: Instant::now() + LONG,
+                acknowledgement: ACK_BOUND,
+                heartbeat_interval,
+                output_limit,
+            },
+            &mut false,
+        )
+    }
+
+    /// ´test:unit:windows-workspace-adapter-carries-output-and-completion´
+    #[test]
+    fn windows_workspace_adapter_carries_output_and_completion() {
+        let mut sink = Collected::default();
+        let result = drive("complete", &mut sink, 2, HEARTBEAT_INTERVAL).expect("completed call");
+        assert_eq!(result.ending, Ending::Complete);
+        assert_eq!(sink.bytes, b"hi");
+        let mut sink = Collected::default();
+        let error = drive("complete", &mut sink, 1, HEARTBEAT_INTERVAL)
+            .err()
+            .expect("ceiling");
+        assert_eq!(error.kind, "door-output-limit-refusal");
+        assert_eq!(sink.bytes, [] as [u8; 0]);
+    }
+
+    /// The node answers only after it read the stop and then the end of its input.
+    ///
+    /// ´test:unit:windows-workspace-adapter-stop-closes-input-before-terminal´
+    #[test]
+    fn windows_workspace_adapter_stop_closes_input_before_terminal() {
+        let mut sink = Collected {
+            stop: Some(Arc::default()),
+            ..Collected::default()
+        };
+        let result = drive("stop", &mut sink, 2, HEARTBEAT_INTERVAL).expect("stopped call");
+        assert_eq!(result.ending, Ending::Interrupted("stop"));
+        assert_eq!(result.door_cause, Some("fixture-stop"));
+    }
+
+    /// The node answers only after it read two heartbeats.
+    ///
+    /// ´test:unit:windows-workspace-adapter-sends-heartbeats´
+    #[test]
+    fn windows_workspace_adapter_sends_heartbeats() {
+        let mut sink = Collected::default();
+        let result =
+            drive("heartbeat", &mut sink, 2, Duration::from_millis(50)).expect("completed call");
+        assert_eq!(result.ending, Ending::Complete);
+    }
+
+    /// ´test:unit:windows-workspace-adapter-torn-route-has-an-unknown-outcome´
+    #[test]
+    fn windows_workspace_adapter_torn_route_has_an_unknown_outcome() {
+        let mut sink = Collected::default();
+        let result = drive("torn", &mut sink, 2, HEARTBEAT_INTERVAL).expect("torn call");
+        assert_eq!(result.ending, Ending::Incomplete);
+        assert_eq!(result.result.outcome, Outcome::Unknown);
+        assert!(result.start_ack_at.is_some());
+        assert!(result.output_incomplete);
+        assert_eq!(result.output_bytes, 2);
+        assert_eq!(result.evidence()["ending"], "unknown");
+    }
+
+    /// ´test:unit:windows-workspace-adapter-refuses-crossed-frames´
+    #[test]
+    fn windows_workspace_adapter_refuses_crossed_frames() {
+        for (role, detail) in [
+            ("crossed-ack", "node frame belongs to another request"),
+            ("crossed-started", "node start acknowledgement differs"),
+            (
+                "crossed-terminal",
+                "node terminal belongs to another request",
+            ),
+        ] {
+            let mut sink = Collected::default();
+            let error = drive(role, &mut sink, 2, HEARTBEAT_INTERVAL)
+                .err()
+                .expect(role);
+            assert_eq!(error.kind, "door-workspace-protocol-refusal", "{role}");
+            assert_eq!(error.detail, detail, "{role}");
+        }
+    }
+
+    /// ´test:unit:windows-workspace-adapter-nonces-differ´
+    #[test]
+    fn windows_workspace_adapter_nonces_differ() {
+        let first = random_nonce().expect("first nonce");
+        assert_ne!(first, random_nonce().expect("second nonce"));
+    }
+
+    fn command_line(words: &[&str]) -> RouteCommand {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("system root"));
+        RouteCommand {
+            program: system.join("System32").join("cmd.exe"),
+            arguments: ["/d", "/c"].iter().chain(words).map(Into::into).collect(),
+            environment: vec![("SystemRoot".into(), system.into())],
+            directory: std::env::temp_dir(),
+        }
+    }
+
+    fn refused(command: RouteCommand, lifetime: Duration) -> LaneError {
+        run_command(
+            &call(),
+            command,
+            &mut Collected::default(),
+            stop(&AtomicBool::new(false)),
+            Instant::now() + lifetime,
+        )
+        .err()
+        .expect("route without a frame")
+    }
+
+    /// Undrained diagnostics would keep the noisy entry from reaching its status.
+    ///
+    /// ´test:unit:windows-workspace-adapter-names-a-missing-entry´
+    #[test]
+    fn windows_workspace_adapter_names_a_missing_entry() {
+        for (status, kind) in [
+            ("126", "door-compute-tool-refusal"),
+            ("127", "door-compute-tool-refusal"),
+            ("1", "door-workspace-protocol-refusal"),
+        ] {
+            let error = refused(command_line(&["exit", status]), LONG);
+            assert_eq!(error.kind, kind, "{status}");
+        }
+        let error = refused(route(ROLE_TEST, ROLE, "noisy-missing"), LONG);
+        assert_eq!(error.kind, "door-compute-tool-refusal");
+    }
+
+    /// The route prints nothing for two minutes, so only the call's lifetime ends the
+    /// wait. A test of this binary cannot stand in: its runner writes to the output.
+    ///
+    /// ´test:unit:windows-workspace-adapter-stalled-route-ends-with-its-call´
+    #[test]
+    fn windows_workspace_adapter_stalled_route_ends_with_its_call() {
+        let began = Instant::now();
+        let error = refused(
+            command_line(&[
+                r"%SystemRoot%\System32\ping.exe",
+                "-n",
+                "120",
+                "127.0.0.1",
+                ">nul",
+            ]),
+            Duration::from_secs(1),
+        );
+        assert_eq!(error.kind, "door-workspace-protocol-refusal");
+        assert_eq!(error.detail, "node frame deadline");
+        assert!(began.elapsed() < LONG);
+    }
+
+    /// The descendant would keep its lock for longer than this test waits.
+    ///
+    /// ´test:unit:windows-workspace-adapter-route-ends-with-its-descendants´
+    #[test]
+    fn windows_workspace_adapter_route_ends_with_its_descendants() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("held");
+        let mut command = route(ROLE_TEST, ROLE, "tree");
+        command
+            .environment
+            .push((HELD.into(), path.clone().into_os_string()));
+        assert_eq!(
+            refused(command, LONG).kind,
+            "door-workspace-protocol-refusal"
+        );
+        let held = File::options()
+            .write(true)
+            .open(&path)
+            .expect("the descendant started");
+        let deadline = Instant::now() + LONG;
+        while held.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "the descendant still runs");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }

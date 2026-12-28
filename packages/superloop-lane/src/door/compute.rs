@@ -137,3 +137,25 @@ pub(super) fn finish(reply: &mut Value, words: &[String], bytes: &[u8]) {
     }
     reply["compute"] = detail;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{pending, valid_detail};
+    use serde_json::json;
+
+    /// The checkout lies on the node, so a path of a Windows host is no evidence.
+    ///
+    /// ´test:unit:compute-checkout-path-is-a-node-path-on-every-host´
+    #[test]
+    fn compute_checkout_path_is_a_node_path_on_every_host() {
+        let mut detail = pending(&["make".to_owned(), "check".to_owned()]);
+        for (path, valid) in [
+            ("/srv/runs/alpha", true),
+            (r"D:\runs\alpha", false),
+            ("D:/runs/alpha", false),
+        ] {
+            detail["checkout_path"] = json!(path);
+            assert_eq!(valid_detail(&detail), valid, "{path}");
+        }
+    }
+}

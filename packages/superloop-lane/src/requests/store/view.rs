@@ -5,7 +5,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 use request_core::Collection;
 
+/// Device and inode number of the held lock file.
+#[cfg(unix)]
 type Key = (u64, u64);
+/// Volume and 128-bit file number of the held lock file.
+#[cfg(windows)]
+type Key = superloop_cli_common::platform::dir::FileIdentity;
 struct Slot {
     key: Key,
     active: bool,
@@ -102,10 +107,26 @@ pub(super) fn replace_with_tokens(
 mod tests {
     use super::*;
 
+    /// Key of an open file, as the store derives it from the held lock file.
+    #[cfg(unix)]
+    fn key_of(file: &std::fs::File) -> Key {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = file.metadata().expect("lock metadata");
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// Key of an open file, as the store derives it from the held lock file.
+    #[cfg(windows)]
+    fn key_of(file: &std::fs::File) -> Key {
+        use std::os::windows::io::AsHandle as _;
+        superloop_cli_common::platform::dir::identity(file.as_handle()).expect("lock identity")
+    }
+
     /// ´test:unit:collection-view-ends-with-its-hold-and-tracks-commits´
     #[test]
     fn collection_view_ends_with_its_hold_and_tracks_commits() {
-        let key = (1, 1);
+        let file = tempfile::tempfile().expect("lock file");
+        let key = key_of(&file);
         let guard = Guard::acquired(key);
         assert!(get(key).is_none());
         let first = Arc::new(Collection::default());
@@ -126,11 +147,12 @@ mod tests {
     /// ´test:unit:collection-view-is-separate-for-shared-holds-and-threads´
     #[test]
     fn collection_view_is_separate_for_shared_holds_and_threads() {
-        let key = (2, 2);
+        let files = [(); 2].map(|()| tempfile::tempfile().expect("lock file"));
+        let [key, other_key] = files.each_ref().map(key_of);
         let first = Guard::acquired(key);
         replace(key, Some(Arc::new(Collection::default())));
-        let other = Guard::acquired((2, 3));
-        assert!(get((2, 3)).is_none(), "another lock has no view");
+        let other = Guard::acquired(other_key);
+        assert!(get(other_key).is_none(), "another lock has no view");
         assert_eq!(get(key).expect("first lock retained").revision, 0);
         drop(other);
         let second = Guard::acquired(key);
@@ -151,5 +173,23 @@ mod tests {
         .join()
         .expect("guard drop on another thread");
         assert!(get(key).is_none(), "cross-thread drop retires the view");
+    }
+
+    /// The key follows the file and not its name: a second handle finds the
+    /// view, and a new file under the old name does not.
+    /// ´test:unit:windows-collection-view-follows-the-lock-file-identity´
+    #[cfg(windows)]
+    #[test]
+    fn windows_collection_view_follows_the_lock_file_identity() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("door-requests.lock");
+        let held = std::fs::File::create(&path).expect("lock file");
+        let _guard = Guard::acquired(key_of(&held));
+        replace(key_of(&held), Some(Arc::new(Collection::default())));
+        let again = std::fs::File::open(&path).expect("second handle");
+        assert!(get(key_of(&again)).is_some(), "same file, same view");
+        std::fs::rename(&path, directory.path().join("moved.lock")).expect("move held file");
+        let replaced = std::fs::File::create(&path).expect("replacement");
+        assert!(get(key_of(&replaced)).is_none(), "same name, other file");
     }
 }

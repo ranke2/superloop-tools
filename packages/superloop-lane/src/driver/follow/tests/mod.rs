@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::time::{Duration, SystemTime};
 
@@ -30,6 +31,9 @@ use super::{
 pub mod support;
 
 use support::TestDir;
+
+#[cfg(windows)]
+mod windows;
 
 fn config(directory: &TestDir, cap: u64) -> Config {
     Config {
@@ -1500,14 +1504,20 @@ fn budget_sidecar_parses_expiry_and_keeps_old_format() {
 /// ´test:unit:budget-cursor-refuses-nonregular-and-malformed-targets-before-publication´
 #[test]
 fn budget_cursor_refuses_nonregular_and_malformed_targets_before_publication() {
-    for kind in ["directory", "symlink", "malformed"] {
+    for kind in [
+        "directory",
+        #[cfg(unix)]
+        "symlink",
+        "malformed",
+    ] {
         let directory = TestDir::new(kind);
-        let target = directory.path().join("outside");
         directory.write("outside", b"untouched\n");
         directory.write("events.jsonl", b"event\n");
         match kind {
             "directory" => directory.mkdir(".budget-notice"),
+            #[cfg(unix)]
             "symlink" => {
+                let target = directory.path().join("outside");
                 symlink(&target, directory.path().join(".budget-notice")).expect("symlink");
             }
             _ => directory.write(".budget-notice", b"bad cursor\n"),

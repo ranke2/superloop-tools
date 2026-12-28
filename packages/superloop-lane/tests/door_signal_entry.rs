@@ -1,5 +1,7 @@
 //! Signals interrupt a framed reply in the production library, without cfg(test) helpers.
 
+#![cfg(unix)]
+
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};

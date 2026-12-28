@@ -1,15 +1,24 @@
 //! Resolve an owner-side launch from the registered effective runs root.
 
+#[cfg(unix)]
 use nix::fcntl::{
     AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, readlinkat, renameat2,
 };
+#[cfg(unix)]
 use nix::sys::stat::{Mode, SFlag, fstat, fstatat, mkdirat};
+#[cfg(unix)]
 use nix::unistd::symlinkat;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+pub(super) use super::windows::prepare;
 
 fn previous(selected: &Path) -> bool {
     selected
@@ -17,11 +26,14 @@ fn previous(selected: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b".agy-"))
 }
 
+/// Whether the caller asks for the boxed form, which has no Agy driver.
+pub(super) fn boxed() -> bool {
+    std::env::var_os("LANE_RUN_DIR").is_some() || std::env::var_os("LANE_BOXED_RUNTIME").is_some()
+}
+
 pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
     let explicit = std::env::var_os("AGY_HOME").map(PathBuf::from);
-    if std::env::var_os("LANE_RUN_DIR").is_some()
-        || std::env::var_os("LANE_BOXED_RUNTIME").is_some()
-    {
+    if boxed() {
         return Err("backend-unavailable: agy boxed driver is not available".into());
     }
     if explicit.as_ref().is_some_and(|path| previous(path)) {
@@ -44,6 +56,10 @@ pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
 }
 
 fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let owner = crate::caller_home()
+        .map_err(|error| format!("agy-home-unregistered-loop: {}", error.line()))?;
+    #[cfg(unix)]
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("agy-home-unregistered-loop")?;
@@ -70,6 +86,7 @@ fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBu
 }
 
 /// Prepare the ordinary vendor home after registry selection, before spawn.
+#[cfg(unix)]
 pub(super) fn prepare(home: &Path) -> Result<(), String> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -79,6 +96,7 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     prepare_with_source(home, &charter)
 }
 
+#[cfg(unix)]
 fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
     crate::signin_home::validate_charter(charter).map_err(|_| {
         format!(
@@ -112,6 +130,7 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
     result
 }
 
+#[cfg(unix)]
 fn checked_gemini(home: &Path) -> Result<OwnedFd, String> {
     let directory = nix::fcntl::open(
         home,
@@ -154,6 +173,7 @@ fn checked_gemini(home: &Path) -> Result<OwnedFd, String> {
     Ok(gemini)
 }
 
+#[cfg(unix)]
 fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), String> {
     (|| {
         let current = fstatat(gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
@@ -225,7 +245,7 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
     })()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::prepare_with_source;
     use std::fs;

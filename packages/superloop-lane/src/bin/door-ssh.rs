@@ -1,13 +1,18 @@
+#[cfg(unix)]
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use superloop_lane::door::final_line;
 
+#[cfg(unix)]
 struct CommandStderr<W> {
     writer: W,
     last_byte: Option<u8>,
 }
 
+#[cfg(unix)]
 impl<W: io::Write> io::Write for CommandStderr<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.writer.write(bytes)?;
@@ -22,6 +27,7 @@ impl<W: io::Write> io::Write for CommandStderr<W> {
     }
 }
 
+#[cfg(unix)]
 impl<W: io::Write> CommandStderr<W> {
     fn final_line(&mut self, line: &str, completed: bool) -> io::Result<()> {
         if completed && self.last_byte.is_some_and(|byte| byte != b'\n') {
@@ -31,6 +37,7 @@ impl<W: io::Write> CommandStderr<W> {
     }
 }
 
+#[cfg(unix)]
 fn main() {
     superloop_machine_output::version_or_exit("door-ssh", env!("CARGO_PKG_VERSION"), None);
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -69,6 +76,14 @@ fn main() {
     std::process::exit(status);
 }
 
+/// Refuse by name before any operand, input or path is read.
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    superloop_machine_output::version_or_exit("door-ssh", env!("CARGO_PKG_VERSION"), None);
+    superloop_lane::host_refusal::exit("door-ssh", "a socket whose peers prove their worker group")
+}
+
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;

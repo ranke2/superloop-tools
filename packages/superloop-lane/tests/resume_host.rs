@@ -1,22 +1,32 @@
 //! Public resumed-launch acceptance with production mail custody.
+#[cfg(unix)]
 #[path = "support/resume_host_driver.rs"]
 pub mod driver;
+#[cfg(unix)]
 #[path = "../../loop-home/tests/reply_custody.rs"]
 pub mod fixture;
+#[cfg(unix)]
 #[path = "support/resume_host_fixture.rs"]
 pub mod host;
+#[cfg(unix)]
 #[path = "support/resume_host_install.rs"]
 pub mod install;
+#[cfg(unix)]
 #[path = "support/resume_host_refusals.rs"]
 pub mod refusals;
+#[cfg(unix)]
 #[path = "support/resume_host_retained.rs"]
 pub mod retained;
+#[cfg(unix)]
 #[path = "support/resume_host_scope.rs"]
 pub mod scope;
+#[cfg(unix)]
 use std::io::Write as _;
 
+#[cfg(unix)]
 const PREVIEW: &str = "public_resumed_preview_uses_canonical_custody";
 
+#[cfg(unix)]
 fn public_resumed_preview_uses_canonical_custody() {
     let fixture = host::Host::new();
     let before = fixture.reservation();
@@ -41,11 +51,13 @@ fn public_resumed_preview_uses_canonical_custody() {
     assert_eq!(fixture.inventory(), inventory, "preview publishes nothing");
 }
 
+#[cfg(unix)]
 fn public_resumed_launch_uses_real_work_scope() {
     scope::run("success");
 }
 
 /// The public launch refusal names each in-window worker delivery.
+#[cfg(unix)]
 fn public_missing_reply_refusal_names_in_window_deliveries() {
     for case in [
         "reply-candidates-two",
@@ -56,55 +68,66 @@ fn public_missing_reply_refusal_names_in_window_deliveries() {
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_inspector_refusal_restores_and_retries() {
     for history in ["reply", "failed"] {
         scope::run(&format!("inspector:{history}"));
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_helper_pin_refusal_restores_and_retries() {
     for history in ["reply", "failed"] {
         scope::run(&format!("helper-pin:{history}"));
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_stale_socket_refusal_restores_and_retries() {
     for history in ["reply", "failed"] {
         scope::run(&format!("stale-socket:{history}"));
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_credential_thread_start_refusal_restores_and_retries() {
     for history in ["reply", "failed"] {
         scope::run(&format!("credential:{history}"));
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_helper_readiness_refusal_restores_and_retries() {
     for history in ["reply", "failed"] {
         scope::run(&format!("readiness:{history}"));
     }
 }
 
+#[cfg(unix)]
 fn public_resumed_rollback_retains_live_work_process() {
     scope::run("retained-live-process");
 }
 
+#[cfg(unix)]
 fn public_resumed_rollback_retains_changed_request() {
     scope::run("retained-changed-request");
 }
 
+#[cfg(unix)]
 fn public_resumed_rollback_retains_dispatch_intent() {
     scope::run("retained-intent");
 }
 
+#[cfg(unix)]
 fn public_helper_stop_recovers_resumed_reply() {
     scope::complete_stop_race(true);
 }
+#[cfg(unix)]
 fn public_helper_stop_recovers_resumed_no_reply() {
     scope::complete_stop_race(false);
 }
 
+#[cfg(unix)]
 fn public_failed_round_inspection_uses_allocated_worker() {
     let fixture = host::Host::new();
     refusals::failed_history(&fixture);
@@ -170,18 +193,22 @@ for p in [root,leaf]:os.chown(p,64010,64010)
     );
 }
 
+#[cfg(unix)]
 fn public_late_reply_binds_and_settles_after_readback_refusal() {
     scope::late_reply("success");
 }
 
+#[cfg(unix)]
 fn public_late_reply_settles_after_failed_driver() {
     scope::late_reply("failed");
 }
 
+#[cfg(unix)]
 fn public_over_budget_round_settles_with_delivered_reply() {
     scope::late_reply("over-budget");
 }
 
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|s| s == "--fixture-scope") {
@@ -239,6 +266,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn cases() -> [(&'static str, fn()); 17] {
     [
         (
@@ -307,4 +335,40 @@ fn cases() -> [(&'static str, fn()); 17] {
             public_missing_reply_refusal_names_in_window_deliveries,
         ),
     ]
+}
+
+#[cfg(windows)]
+#[path = "support/windows_refusal.rs"]
+mod windows_refusal;
+
+/// The cases need a Linux user namespace. Windows checks instead that the private
+/// inspector of a round refuses by name, and that a continuation without a configured loop
+/// names the missing folder. The refusal of a configured one for lack of a mail store has
+/// its own unit test, `windows_resume_is_refused_without_a_mail_store`.
+#[cfg(windows)]
+fn main() {
+    use std::io::Write as _;
+
+    let lane = env!("CARGO_BIN_EXE_superloop-lane");
+    windows_refusal::assert_refused(
+        lane,
+        &["_inspect-round"],
+        "_inspect-round",
+        "a Linux user namespace",
+        true,
+    );
+    windows_refusal::assert_refusal(
+        lane,
+        &["launch", "alpha", "r", "--round", "work"],
+        true,
+        |profile| {
+            format!(
+                "protected-path: {}: no object has this name",
+                profile.join(".config").display()
+            )
+        },
+    );
+    std::io::stdout()
+        .write_all(b"resumed launch: refusals checked, 0 custody cases run\n")
+        .expect("fixture result");
 }

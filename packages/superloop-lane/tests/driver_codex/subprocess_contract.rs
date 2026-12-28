@@ -1,6 +1,8 @@
 //! End-to-end contract tests use only an injected Codex executable and
 //! synthetic clock values. No test can contact a provider.
 
+#![cfg(unix)]
+
 mod support;
 
 use support::SerializedCommand as _;

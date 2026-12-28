@@ -1,11 +1,15 @@
 //! Reconcile the installed box inputs and report the boundary they define.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(unix)]
 use nix::unistd::Uid;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 use crate::build::{self, BuildRequest};
 use crate::error::LaneError;
 use crate::install::{self, InstallRequest};
@@ -36,6 +40,7 @@ impl RepairRequest {
     }
 }
 
+#[cfg(unix)]
 fn report_text<'a>(report: &'a Value, key: &str) -> Result<&'a str, LaneError> {
     report[key]
         .as_str()
@@ -43,6 +48,7 @@ fn report_text<'a>(report: &'a Value, key: &str) -> Result<&'a str, LaneError> {
         .ok_or_else(|| LaneError::input("repair-build-report", format!("{key} is absent")))
 }
 
+#[cfg(unix)]
 fn pinned_build(owner_home: &Path, loop_name: &str) -> Result<Value, LaneError> {
     let path = owner_home
         .join(".config/loops")
@@ -83,6 +89,7 @@ fn pinned_build(owner_home: &Path, loop_name: &str) -> Result<Value, LaneError> 
     Ok(report)
 }
 
+#[cfg(unix)]
 pub(crate) fn build_request(
     request: &RepairRequest,
     report: &Value,
@@ -127,6 +134,7 @@ pub(crate) fn build_request(
 /// # Errors
 ///
 /// Refuses an absent entry set or a failed serialization.
+#[cfg(unix)]
 pub(crate) fn inventory_entry_digest(inventory: &Value) -> Result<String, LaneError> {
     let projected = inventory["entries"]
         .as_array()
@@ -155,6 +163,7 @@ pub(crate) fn inventory_entry_digest(inventory: &Value) -> Result<String, LaneEr
     build::sha256_bytes(&bytes, Path::new("/"))
 }
 
+#[cfg(unix)]
 pub(crate) fn boundary_from_plan(document: &Value) -> Result<Value, LaneError> {
     crate::plan::verify_box_attestation(document)?;
     let inventory = &document["mount_inventory"];
@@ -254,12 +263,67 @@ fn actions(build: &Value, install: &Value) -> Vec<Value> {
 /// # Errors
 ///
 /// Refuses an invalid build report, unsafe installed path or unrecoverable image ID.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &RepairRequest) -> Result<Value, LaneError> {
     let lane_bin = std::env::current_exe()
         .map_err(|error| LaneError::operation("repair-program", error.to_string()))?;
     run_with_lane_bin(owner_home, request, &lane_bin, Path::new("/"), 0)
 }
 
+/// Restore the finished installation of a loop from its tool folder.
+///
+/// The build report of the tool folder takes the place of the image report, and the
+/// generation record names the proxy. The installation compares and writes under one
+/// configuration lock, with the supervisor's lock held for the changes, so a preview and
+/// the change follow one comparison. No supervision record is restored, because no
+/// installation of this host writes one.
+///
+/// # Errors
+///
+/// `repair-generation` for an absent, unfinished or different installation, `install-busy`
+/// while a supervisor or another writer holds the loop, and every refusal of
+/// [`install::run`] for a changed tool folder or an unsafe object.
+#[cfg(windows)]
+pub fn run(owner_home: &Path, request: &RepairRequest) -> Result<Value, LaneError> {
+    let began = Instant::now();
+    crate::build::tool_folder::require_owner("repair")?;
+    let install_request = InstallRequest {
+        loop_name: request.loop_name.clone(),
+        pilot: true,
+        scope: install::InstallScope::Full,
+        dry_run: request.dry_run,
+        repair: true,
+        podman_bin: None,
+        data_dir: std::path::PathBuf::new(),
+        proxy_bin: std::path::PathBuf::new(),
+        unit_dir: None,
+    };
+    let installed = install::run(owner_home, &install_request)?;
+    if installed["blocked"] == true {
+        return Ok(
+            json!({"schema":1,"command":"repair","loop":request.loop_name,"dry_run":true,"blocked":true,"busy":installed["busy"],"would_change":[],"wall_seconds":began.elapsed().as_secs_f64()}),
+        );
+    }
+    let (image, programs): (Vec<_>, Vec<_>) = installed["restored_pins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .partition(|key| *key == "image_digest");
+    let action = if image.is_empty() {
+        "reuse"
+    } else {
+        "repair-pin"
+    };
+    let would_change = actions(
+        &json!({"action":action,"would_seed_settings":programs}),
+        &installed,
+    );
+    Ok(
+        json!({"schema":1,"command":"repair","loop":request.loop_name,"dry_run":request.dry_run,"changed":installed["changed"],"would_change":would_change,"image":{"action":action,"pin":installed["image_digest"],"local_image_available":true},"install":{"changed":installed["changed"],"destinations":installed["destinations"],"activation":installed["activation"]},"boundary":{"basis":"unmeasured","reason":"the boundary report reads the attestation of a container, which a confined run does not have"},"wall_seconds":began.elapsed().as_secs_f64()}),
+    )
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_with_lane_bin(
     owner_home: &Path,
@@ -400,10 +464,13 @@ pub(crate) fn run_with_lane_bin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     /// ´test:unit:repair-refuses-an-unrecorded-unit-directory-before-change´
+    #[cfg(unix)]
     #[test]
     fn repair_refuses_an_unrecorded_unit_directory_before_change() {
         let fixture = tempfile::tempdir().expect("fixture");
@@ -484,6 +551,7 @@ mod tests {
     }
 
     /// ´test:unit:repair-boundary-prints-the-pinned-entry-digest-and-controls´
+    #[cfg(unix)]
     #[test]
     fn repair_boundary_prints_the_pinned_entry_digest_and_controls() {
         let plan: Value = serde_json::from_str(include_str!("../tests/fixtures/plan.json"))

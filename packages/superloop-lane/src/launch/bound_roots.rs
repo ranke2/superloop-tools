@@ -1,16 +1,30 @@
 //! Measure recorded sandbox roots against the current driver locks without writes.
 
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, IsTerminal as _, Write as _};
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io;
+#[cfg(windows)]
+use std::io::{ErrorKind, Read as _};
+use std::io::{IsTerminal as _, Write as _};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use superloop_cli_common::bound_roots::record_roots;
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError, EntryKind};
+
+/// Bound of one record, equal to the bound of the scan.
+#[cfg(windows)]
+const RECORD_MAX_BYTES: u64 = 1024 * 1024;
 
 struct Request {
     runs_root: PathBuf,
@@ -26,12 +40,10 @@ impl Request {
             return Err("bound-roots-usage");
         }
         let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
-        if paths.iter().any(|path| {
-            !path.is_absolute()
-                || path.to_str().is_none()
-                || fs::canonicalize(path)
-                    .map_or(true, |canonical| canonical.as_os_str() != path.as_os_str())
-        }) {
+        if paths
+            .iter()
+            .any(|path| !path.is_absolute() || path.to_str().is_none() || !canonical_spelling(path))
+        {
             return Err("bound-roots-path");
         }
         Ok(Self {
@@ -41,10 +53,165 @@ impl Request {
     }
 }
 
+/// Whether an existing path is spelled as the host resolves it.
+#[cfg(unix)]
+fn canonical_spelling(path: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|canonical| canonical.as_os_str() == path.as_os_str())
+}
+
+/// Whether an existing path on a drive is spelled as the host resolves it.
+///
+/// The host resolves links, short names and substituted drives, so none of them passes.
+/// Letter case and a verbatim prefix may differ, because the scan ignores both when it
+/// matches a recorded root. The path may name a file, as on Unix, which a held
+/// directory does not allow.
+#[cfg(windows)]
+fn canonical_spelling(path: &Path) -> bool {
+    compared(path).is_some_and(|spelling| {
+        fs::canonicalize(path).is_ok_and(|canonical| compared(&canonical) == Some(spelling))
+    })
+}
+
+/// The text of a drive path without a verbatim prefix and without letter case.
+///
+/// A share or device path has none: the host resolves a share of a local folder to
+/// itself, so its text never matches the drive path of the same folder.
+#[cfg(windows)]
+fn compared(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let on_drive = matches!(
+        Path::new(plain).components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    on_drive.then(|| plain.to_uppercase())
+}
+
+/// Whether the text of a recorded root shows which requested paths contain it.
+///
+/// The part of a root that does not exist cannot hide a link, so the nearest existing
+/// ancestor decides. Slashes and a trailing separator do not matter to the scan.
+#[cfg(windows)]
+fn resolved_root(root: &Path) -> bool {
+    let root = root.components().collect::<PathBuf>();
+    compared(&root).is_some() && nearest_existing(&root).is_some_and(canonical_spelling)
+}
+
+/// The path itself or its nearest ancestor that exists; a dangling link exists.
+#[cfg(windows)]
+fn nearest_existing(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|path| {
+        !fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    })
+}
+
+/// The spelling under which a driver records a root, so that the scan can place it.
+///
+/// Links, short names and substituted drives of the existing part are resolved; the part
+/// that does not exist keeps its names. A root on a share, behind a link without a target
+/// or without a Unicode name has no such spelling.
+#[cfg(windows)]
+pub(crate) fn resolved_spelling(root: &Path) -> Option<String> {
+    let root = std::path::absolute(root).ok()?;
+    // The text alone rules out a share, so no connection to its host is made.
+    compared(&root)?;
+    let existing = nearest_existing(&root)?;
+    let absent = root.strip_prefix(existing).ok()?;
+    // Joining an empty rest leaves a separator at the end, which the components drop.
+    let resolved = fs::canonicalize(existing)
+        .ok()?
+        .join(absent)
+        .components()
+        .collect::<PathBuf>();
+    let text = resolved.to_str()?;
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    resolved_root(Path::new(plain)).then(|| plain.to_owned())
+}
+
+/// The roots that one run recorded; a run without a record has none.
+#[cfg(windows)]
+fn recorded_roots(runs: &Dir, run: &Path) -> Result<Vec<PathBuf>, ()> {
+    let record = runs
+        .open_dir(run, Access::Traverse)
+        .and_then(|run| run.open_file(Path::new("bound-roots.json"), Access::Read));
+    let record = match record {
+        Ok(record) => record,
+        Err(DirError::NotFound) => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let mut bytes = Vec::new();
+    record
+        .take(RECORD_MAX_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    superloop_cli_common::bound_roots::record_roots(&bytes).map_err(|_| ())
+}
+
+#[cfg(unix)]
 fn scan(request: &Request) -> Result<(Value, u8), &'static str> {
     scan_with_reader(request, &superloop_cli_common::bound_roots::read_proc_stat)
 }
 
+/// Scan the runs below the root, which is held through a descent without links.
+///
+/// The scan compares text, so a live run with a root that is not spelled as the host
+/// resolves it could be bound to any requested path. Such roots join the scan as
+/// further paths, and a live run among them refuses the clearance by its own kind.
+#[cfg(windows)]
+fn scan(request: &Request) -> Result<(Value, u8), &'static str> {
+    let root = std::path::absolute(&request.runs_root).map_err(|_| "bound-roots-read")?;
+    let root = Dir::open_root_with(&root, Access::Read).map_err(|_| "bound-roots-read")?;
+    let mut unresolved = BTreeSet::new();
+    let mut every_record_read = true;
+    for entry in root.read_dir().map_err(|_| "bound-roots-read")? {
+        if entry.kind != EntryKind::Directory {
+            continue;
+        }
+        match recorded_roots(&root, Path::new(&entry.name)) {
+            Ok(roots) => unresolved.extend(roots.into_iter().filter(|root| !resolved_root(root))),
+            Err(()) => every_record_read = false,
+        }
+    }
+    let paths = request
+        .paths
+        .iter()
+        .cloned()
+        .chain(unresolved)
+        .collect::<Vec<_>>();
+    let result = superloop_cli_common::bound_roots::scan(&root, &paths, None)?;
+    // The scan names a lasting read failure itself; this one passed in between.
+    if result.status == 0 && !every_record_read {
+        return Err("bound-roots-read");
+    }
+    let mut report = result.report;
+    let findings = if result.status == 1 {
+        &mut report["evidence"]
+    } else {
+        &mut report
+    };
+    if let Some(rows) = findings["paths"].as_array_mut() {
+        rows.truncate(request.paths.len());
+    }
+    if findings["refusal"]["kind"] == "bound-roots-live" {
+        let requested = findings["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["runs"].as_array())
+            .flatten()
+            .filter(|run| run["live"] == true)
+            .filter_map(|run| run["run"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        if requested.is_empty() {
+            findings["refusal"]["kind"] = json!("bound-roots-unresolved");
+        } else {
+            findings["refusal"]["runs"] = json!(requested);
+        }
+    }
+    Ok((report, result.status))
+}
+
+#[cfg(unix)]
 fn scan_with_reader(
     request: &Request,
     reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
@@ -86,7 +253,7 @@ pub fn command(args: &[OsString]) -> ExitCode {
     ExitCode::from(status)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -508,5 +675,217 @@ mod tests {
             canonical.into_os_string(),
         ];
         assert!(Request::parse(&args).is_ok());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::pinned::fixtures::junction;
+
+    fn parse(root: &Path, path: impl Into<OsString>) -> Result<Request, &'static str> {
+        Request::parse(&["--runs-root".into(), root.into(), path.into()])
+    }
+
+    /// # Panics
+    /// Panics if a spelling that the scan would not match is admitted, or one that it
+    /// matches is refused.
+    /// ´test:unit:windows-bound-roots-path-is-the-resolved-spelling´
+    #[test]
+    fn windows_bound_roots_path_is_the_resolved_spelling() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let verbatim = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let text = verbatim.to_str().expect("UTF-8 path");
+        let plain = text.strip_prefix(r"\\?\").expect("verbatim form");
+        let target = Path::new(plain).join("target");
+        fs::create_dir(&target).expect("target");
+        let link = Path::new(plain).join("link");
+        junction(&link, &target);
+        let (drive, rest) = plain.split_once(':').expect("drive");
+        for path in [
+            text.to_owned(),
+            plain.to_owned(),
+            format!("{}:{rest}", drive.to_lowercase()),
+            plain.to_uppercase(),
+        ] {
+            assert!(parse(&verbatim, &path).is_ok(), "{path}");
+        }
+        for path in [
+            link.to_str().expect("UTF-8 link").to_owned(),
+            format!(r"{plain}\link\..\target"),
+            format!(r"{plain}\target\"),
+            format!(r"{plain}\missing"),
+            plain.replace('\\', "/"),
+            rest.to_owned(),
+            "target".to_owned(),
+            // A short name where the volume keeps them, otherwise an absent path.
+            format!(r"{drive}:\PROGRA~1"),
+        ] {
+            assert_eq!(
+                parse(&verbatim, &path).err(),
+                Some("bound-roots-path"),
+                "{path}"
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics if a share or device spelling of an existing local folder is admitted.
+    /// ´test:unit:windows-bound-roots-share-and-device-paths-refuse´
+    #[test]
+    fn windows_bound_roots_share_and_device_paths_refuse() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let verbatim = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let text = verbatim.to_str().expect("UTF-8 path");
+        let plain = text.strip_prefix(r"\\?\").expect("verbatim form");
+        let (drive, rest) = plain.split_once(':').expect("drive");
+        for path in [
+            format!(r"\\localhost\{drive}${rest}"),
+            format!(r"\\127.0.0.1\{drive}${rest}"),
+            format!(r"\\?\UNC\localhost\{drive}${rest}"),
+            format!(r"\\.\{plain}"),
+        ] {
+            assert_eq!(
+                parse(&verbatim, &path).err(),
+                Some("bound-roots-path"),
+                "{path}"
+            );
+            assert!(!resolved_root(Path::new(&path)), "{path}");
+        }
+    }
+
+    /// # Panics
+    /// Panics if a live run whose root the scan cannot place is called clear, or if a
+    /// placed or ended one blocks another path.
+    /// ´test:unit:windows-bound-roots-unresolved-live-root-is-not-clear´
+    #[test]
+    fn windows_bound_roots_unresolved_live_root_is_not_clear() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let base = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let base = Path::new(
+            base.to_str()
+                .and_then(|text| text.strip_prefix(r"\\?\"))
+                .expect("verbatim form"),
+        );
+        let (runs, clone, other) = (base.join("runs"), base.join("clone"), base.join("other"));
+        for folder in [&runs, &clone, &other] {
+            fs::create_dir(folder).expect("folder");
+        }
+        let link = base.join("link");
+        junction(&link, &clone);
+        let record = |name: &str, root: &str, live: bool| {
+            let run = runs.join(name);
+            fs::create_dir_all(&run).expect("run");
+            let record = json!({"schema":1,"roots":[root]}).to_string();
+            fs::write(run.join("bound-roots.json"), record).expect("record");
+            if live {
+                let lock = format!("{}\n", std::process::id());
+                fs::write(run.join(".codex-lane.lock"), lock).expect("lock");
+            }
+        };
+        let request = Request {
+            runs_root: runs.clone(),
+            paths: vec![clone.clone()],
+        };
+        let inspect = || scan(&request).expect("scan");
+        let text = |path: &Path| path.to_str().expect("UTF-8 path").to_owned();
+
+        record("placed", &text(&other).replace('\\', "/"), true);
+        record("absent", &text(&other.join("absent")), true);
+        record("aliased", &text(&link), false);
+        let (report, status) = inspect();
+        assert_eq!((status, &report["verdict"]), (0, &json!("clear")));
+
+        for root in [
+            text(&link),
+            text(&link.join("absent")),
+            r"\\localhost\share\clone".to_owned(),
+        ] {
+            record("aliased", &root, true);
+            let (report, status) = inspect();
+            assert_eq!(status, 3, "{root}");
+            assert_eq!(report["verdict"], "refused");
+            assert_eq!(
+                report["refusal"],
+                json!({"kind":"bound-roots-unresolved","runs":["aliased"]})
+            );
+            assert_eq!(report["paths"], json!([{"path":clone,"runs":[]}]));
+        }
+
+        record("bound", &text(&clone), true);
+        let (report, status) = inspect();
+        assert_eq!(status, 3);
+        assert_eq!(
+            report["refusal"],
+            json!({"kind":"bound-roots-live","runs":["bound"]})
+        );
+        assert_eq!(report["paths"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// # Panics
+    /// Panics if a root keeps a spelling that the scan cannot place, loses its absent part,
+    /// or receives a spelling although it has none.
+    /// ´test:unit:windows-bound-roots-record-spelling-is-resolved´
+    #[test]
+    fn windows_bound_roots_record_spelling_is_resolved() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let base = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let verbatim = base.to_str().expect("UTF-8 path");
+        let plain = verbatim.strip_prefix(r"\\?\").expect("verbatim form");
+        let target = format!(r"{plain}\Target");
+        fs::create_dir(&target).expect("target");
+        junction(&Path::new(plain).join("link"), Path::new(&target));
+        for (root, expected) in [
+            (target.clone(), target.clone()),
+            (format!(r"{verbatim}\Target"), target.clone()),
+            (format!(r"{plain}\target\"), target.clone()),
+            (target.replace('\\', "/"), target.clone()),
+            (format!(r"{plain}\link"), target.clone()),
+            (
+                format!(r"{plain}\link\absent\.git"),
+                format!(r"{target}\absent\.git"),
+            ),
+        ] {
+            assert_eq!(
+                resolved_spelling(Path::new(&root)).as_deref(),
+                Some(expected.as_str()),
+                "{root}"
+            );
+        }
+        assert!(!resolved_root(&Path::new(plain).join("link")));
+
+        fs::remove_dir(&target).expect("dangling link");
+        for root in [
+            format!(r"{plain}\link"),
+            format!(r"{plain}\link\absent"),
+            r"\\localhost\share\clone".to_owned(),
+        ] {
+            assert_eq!(resolved_spelling(Path::new(&root)), None, "{root}");
+        }
+    }
+
+    /// # Panics
+    /// Panics if a runs root behind a link or an absent one is read as empty.
+    /// ´test:unit:windows-bound-roots-linked-root-is-not-clear´
+    #[test]
+    fn windows_bound_roots_linked_root_is_not_clear() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let runs = fixture.path().join("runs");
+        fs::create_dir(&runs).expect("runs root");
+        let link = fixture.path().join("link");
+        junction(&link, &runs);
+        let inspect = |runs_root: PathBuf| {
+            scan(&Request {
+                runs_root,
+                paths: vec![r"C:\fixture\clone".into()],
+            })
+        };
+        assert_eq!(inspect(runs).expect("empty root").1, 0);
+        for unread in [link, fixture.path().join("missing")] {
+            assert_eq!(
+                inspect(unread).expect_err("unread root"),
+                "bound-roots-read"
+            );
+        }
     }
 }

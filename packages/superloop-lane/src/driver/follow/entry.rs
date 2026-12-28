@@ -16,6 +16,10 @@ pub fn main(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         Ok(config) => config,
         Err(exit) => return emit_cli_exit(&exit),
     };
+    #[cfg(windows)]
+    if let Some(property) = super::refusal(&config.run_dir) {
+        return crate::host_refusal::exit("driver follow", property);
+    }
 
     let stdout = io::stdout();
     let mut output = stdout.lock();

@@ -1,20 +1,40 @@
 //! Unselected node executor. Admission and durable request custody belong to W3.
+//!
+//! The commands run on the Linux node. Every host shares the shapes of the answer.
+#[cfg(unix)]
 use crate::{error::LaneError, plan};
-use execute_command::workspace::{Envelope, Execution, Measurement, Outcome, admit};
+use execute_command::workspace::Measurement;
+#[cfg(unix)]
+use execute_command::workspace::{Envelope, Execution, Outcome, admit};
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// Existing measurement shapes, not a new wire response or durable record.
@@ -63,6 +83,7 @@ impl StartFailureKind {
 }
 
 /// Retained cwd and exact execution context. Preparing this value is not admission.
+#[cfg(unix)]
 pub struct PreparedExecution {
     cwd: File,
     envelope: Envelope,
@@ -73,13 +94,16 @@ pub struct PreparedExecution {
     after_step: Option<fn(&mut Self, usize)>,
 }
 
+#[cfg(unix)]
 fn context(detail: impl std::fmt::Display) -> LaneError {
     LaneError::input("door-workspace-context-differs", detail.to_string())
 }
+#[cfg(unix)]
 fn protocol(error: execute_command::workspace::Refusal) -> LaneError {
     LaneError::input(error.kind, error.detail)
 }
 
+#[cfg(unix)]
 impl PreparedExecution {
     /// The one command deadline, including time spent before start.
     #[must_use]
@@ -321,10 +345,12 @@ impl PreparedExecution {
     }
 }
 
+#[cfg(unix)]
 struct Running {
     child: Child,
     reaped: bool,
 }
+#[cfg(unix)]
 impl Running {
     fn kill_group(&self) {
         if let Ok(pid) = i32::try_from(self.child.id()) {
@@ -332,6 +358,7 @@ impl Running {
         }
     }
 }
+#[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
         if !self.reaped {
@@ -341,12 +368,14 @@ impl Drop for Running {
     }
 }
 
+#[cfg(unix)]
 fn cpu(value: libc::timeval) -> Option<f64> {
     let seconds = u64::try_from(value.tv_sec).ok()?;
     let micros = u32::try_from(value.tv_usec).ok()?;
     (micros < 1_000_000).then(|| Duration::new(seconds, micros * 1000).as_secs_f64())
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn reap(pid: u32, blocking: bool) -> io::Result<Option<Measurement>> {
     if !blocking {
@@ -414,6 +443,6 @@ fn reap(pid: u32, blocking: bool) -> io::Result<Option<Measurement>> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "workspace_executor_tests.rs"]
 mod tests;

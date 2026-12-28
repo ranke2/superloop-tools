@@ -1,20 +1,38 @@
 //! Owner-invoked own-path preparation and read-only placement inventory.
-use super::{Placement, RootIdentity, read_identity, refusal};
+use super::refusal;
+#[cfg(windows)]
+use super::unmeasurable;
+#[cfg(unix)]
+use super::{Placement, RootIdentity, read_identity};
 use crate::error::LaneError;
+#[cfg(unix)]
 use execute_command::workspace::canonical_digest;
+#[cfg(unix)]
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, mkdirat};
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Component, Path};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::Path;
 
 pub const USAGE: &str = "placement prepare --parent DIR --declaration JSON {--dry-run|--expect-digest HEX}; placement inventory --parent DIR; placement census --parent DIR --inventory FILE --loop LOOP";
+#[cfg(unix)]
 const MAX_INPUT: u64 = 8 * 1024 * 1024;
 
+#[cfg(unix)]
 fn path_check(path: &Path) -> Result<(), LaneError> {
     if !path.is_absolute()
         || path == Path::new("/")
@@ -26,6 +44,7 @@ fn path_check(path: &Path) -> Result<(), LaneError> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn open_beneath(root: &File, path: &str) -> Result<File, LaneError> {
     openat2(
         root,
@@ -37,9 +56,11 @@ fn open_beneath(root: &File, path: &str) -> Result<File, LaneError> {
     .map(File::from)
     .map_err(|e| refusal(format!("placement directory open: {e}")))
 }
+#[cfg(unix)]
 fn private(file: &File) -> Result<(), LaneError> {
     private_for(file, nix::unistd::Uid::effective().as_raw())
 }
+#[cfg(unix)]
 fn private_for(file: &File, owner: u32) -> Result<(), LaneError> {
     let m = file.metadata().map_err(|e| refusal(e.to_string()))?;
     if !m.is_dir() || m.uid() != owner || m.mode() & 0o7777 != 0o700 {
@@ -49,6 +70,7 @@ fn private_for(file: &File, owner: u32) -> Result<(), LaneError> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn parent(path: &Path) -> Result<File, LaneError> {
     path_check(path)?;
     let root = File::open("/").map_err(|e| refusal(e.to_string()))?;
@@ -59,6 +81,7 @@ fn parent(path: &Path) -> Result<File, LaneError> {
     private(&file)?;
     Ok(file)
 }
+#[cfg(unix)]
 fn digest(value: &Value) -> Result<String, LaneError> {
     canonical_digest(value).map_err(|e| refusal(e.to_string()))
 }
@@ -66,6 +89,7 @@ fn digest(value: &Value) -> Result<String, LaneError> {
 /// Prepare one exclusive root; receipt loss leaves an enumerable immediate entry.
 /// # Errors
 /// Refuses a foreign/nonprivate parent, existing root, unsupported identity or stale preview.
+#[cfg(unix)]
 pub fn prepare(
     path: &Path,
     declaration: &str,
@@ -163,6 +187,7 @@ pub fn prepare(
     )
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -170,6 +195,20 @@ struct Entry {
     identity: Option<RootIdentity>,
     observation: String,
 }
+/// Refuse the preparation before the declaration or the parent is read.
+/// # Errors
+/// Refuses every call by name.
+#[cfg(windows)]
+pub fn prepare(
+    _path: &Path,
+    _declaration: &str,
+    _expected: Option<&str>,
+    _dry: bool,
+) -> Result<Value, LaneError> {
+    Err(unmeasurable())
+}
+
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
@@ -182,6 +221,7 @@ struct Inventory {
 /// Enumerate only the parent's immediate entries, never workspace contents.
 /// # Errors
 /// Refuses an invalid parent or an incomplete enumeration; no entry is removed.
+#[cfg(unix)]
 pub fn inventory(path: &Path) -> Result<Value, LaneError> {
     let held = parent(path)?;
     let mut entries = Vec::new();
@@ -221,9 +261,18 @@ pub fn inventory(path: &Path) -> Result<Value, LaneError> {
     .map_err(|e| refusal(e.to_string()))
 }
 
+/// Refuse the inventory before the parent is read.
+/// # Errors
+/// Refuses every call by name.
+#[cfg(windows)]
+pub fn inventory(_path: &Path) -> Result<Value, LaneError> {
+    Err(unmeasurable())
+}
+
 /// Join an owner-transported inventory to exact protected reservation names.
 /// # Errors
 /// Refuses malformed inventory. Per-entry read failures remain explicit, never orphans safe to delete.
+#[cfg(unix)]
 pub fn census(path: &Path, bytes: &[u8], loop_name: &str, runs: &Path) -> Result<Value, LaneError> {
     path_check(path)?;
     if bytes.len() > usize::try_from(MAX_INPUT).unwrap_or(0) {
@@ -249,6 +298,7 @@ pub fn census(path: &Path, bytes: &[u8], loop_name: &str, runs: &Path) -> Result
         "point_in_time":true,"changed":false,"entries":rows}),
     )
 }
+#[cfg(unix)]
 fn classify_entry(path: &Path, loop_name: &str, runs: &Path, entry: &Entry) -> &'static str {
     if entry.observation != "directory-candidate" || !crate::valid_run_name(&entry.name) {
         return "unrecognised";
@@ -294,6 +344,7 @@ fn classify_entry(path: &Path, loop_name: &str, runs: &Path, entry: &Entry) -> &
     }
 }
 
+#[cfg(unix)]
 fn census_owner(path: &Path, source: &Path, loop_name: &str) -> Result<Value, LaneError> {
     loop_home::validate_name(loop_name).map_err(|e| refusal(e.message()))?;
     let file = std::fs::OpenOptions::new()
@@ -315,6 +366,13 @@ fn census_owner(path: &Path, source: &Path, loop_name: &str) -> Result<Value, La
     census_at_home(path, &bytes, loop_name, &home)
 }
 
+/// Refuse the census before the inventory file or the loop's records are read.
+#[cfg(windows)]
+fn census_owner(_path: &Path, _source: &Path, _loop_name: &str) -> Result<Value, LaneError> {
+    Err(unmeasurable())
+}
+
+#[cfg(unix)]
 fn census_at_home(
     path: &Path,
     bytes: &[u8],
@@ -367,6 +425,86 @@ pub fn run(args: &[String]) -> Result<Value, LaneError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "commands_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{USAGE, run};
+    use crate::error::LaneError;
+
+    fn refused(words: &[&str]) -> LaneError {
+        let words = words.iter().map(ToString::to_string).collect::<Vec<_>>();
+        run(&words).expect_err("placement on Windows")
+    }
+
+    /// The declaration and the inventory are malformed, so a command that read one of
+    /// them would name another refusal.
+    /// ´test:unit:windows-placement-refuses-each-form-before-reading´
+    #[test]
+    fn windows_placement_refuses_each_form_before_reading() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let parent = fixture.path().to_str().expect("UTF-8 fixture");
+        let source = fixture.path().join("inventory.json");
+        std::fs::write(&source, b"{").expect("malformed inventory");
+        let source = source.to_str().expect("UTF-8 inventory");
+        let digest = "0".repeat(64);
+        for words in [
+            &[
+                "prepare",
+                "--parent",
+                parent,
+                "--declaration",
+                "{",
+                "--dry-run",
+            ][..],
+            &[
+                "prepare",
+                "--parent",
+                parent,
+                "--declaration",
+                "{",
+                "--expect-digest",
+                &digest,
+            ],
+            &["inventory", "--parent", parent],
+            &[
+                "census",
+                "--parent",
+                parent,
+                "--inventory",
+                source,
+                "--loop",
+                "../alpha",
+            ],
+        ] {
+            let error = refused(words);
+            assert_eq!(error.status, 2, "{words:?}");
+            assert_eq!(
+                error.line(),
+                "host-unsupported: placement requires file handles of a Linux file system",
+                "{words:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(fixture.path()).expect("listing").count(),
+            1
+        );
+    }
+
+    /// ´test:unit:windows-placement-keeps-the-usage-answer´
+    #[test]
+    fn windows_placement_keeps_the_usage_answer() {
+        for words in [
+            &[][..],
+            &["unknown"],
+            &["inventory"],
+            &["prepare", "--parent", "/work"],
+        ] {
+            let error = refused(words);
+            assert_eq!(error.kind, "door-workspace-context-differs", "{words:?}");
+            assert_eq!(error.detail, USAGE, "{words:?}");
+        }
+    }
+}

@@ -1,15 +1,37 @@
 //! Descriptor-pinned metadata changes below directories the namespace owner controls.
 
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::Path;
 
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, OFlag, OpenHow, ResolveFlag, open, openat2};
+#[cfg(unix)]
 use nix::sys::stat::{SFlag, fstat};
+#[cfg(unix)]
 use nix::unistd::{Gid, Uid, fchownat};
 
+use crate::account::Account;
 use crate::error::LaneError;
 
+#[cfg(windows)]
+#[path = "pinned_windows.rs"]
+mod windows;
+#[cfg(all(test, windows))]
+pub(crate) use windows::fixtures;
+#[cfg(windows)]
+pub(crate) use windows::{
+    hold_directory, hold_executable, hold_program, image_machine, read_held, trusted,
+};
+#[cfg(windows)]
+pub use windows::{
+    hold_trusted, open_protected, owner_executable, private_policy, read_checked, read_private,
+    read_private_optional, trusted_with,
+};
+
+#[cfg(unix)]
 fn open_component(
     parent: &OwnedFd,
     name: &Path,
@@ -48,6 +70,7 @@ fn open_component(
 /// # Errors
 ///
 /// Refuses a link, a path outside the anchor, or a parent writable by another identity.
+#[cfg(unix)]
 fn open_protected_with(
     anchor: &Path,
     path: &Path,
@@ -108,6 +131,7 @@ fn open_protected_with(
     Ok(parent)
 }
 
+#[cfg(unix)]
 pub fn open_protected(anchor: &Path, path: &Path, owner_uid: u32) -> Result<OwnedFd, LaneError> {
     open_protected_with(anchor, path, owner_uid, false)
 }
@@ -117,6 +141,7 @@ pub fn open_protected(anchor: &Path, path: &Path, owner_uid: u32) -> Result<Owne
 /// # Errors
 ///
 /// Refuses a path whose parent or inode the loop identity could replace.
+#[cfg(unix)]
 pub fn owner_executable(path: &Path, owner_uid: u32) -> Result<(), LaneError> {
     if let Some(result) = crate::container_entry::check(path) {
         return result;
@@ -148,7 +173,7 @@ pub fn path_word(path: &Path, kind: &'static str) -> Result<String, LaneError> {
 /// # Errors
 ///
 /// Refuses a non-UTF-8 or replaceable executable path.
-pub fn owner_executable_word(path: &Path, owner_uid: u32) -> Result<String, LaneError> {
+pub fn owner_executable_word(path: &Path, owner_uid: Account) -> Result<String, LaneError> {
     let word = path_word(path, "owner-program")?;
     owner_executable(Path::new(&word), owner_uid)?;
     Ok(word)
@@ -159,6 +184,7 @@ pub fn owner_executable_word(path: &Path, owner_uid: u32) -> Result<String, Lane
 /// # Errors
 ///
 /// Refuses a linked, foreign, oversized or differently moded file.
+#[cfg(unix)]
 pub fn read_private(
     anchor: &Path,
     path: &Path,
@@ -204,6 +230,7 @@ pub fn read_private(
 /// # Errors
 ///
 /// Refuses a changed component, link, foreign inode, mode, or excess bytes.
+#[cfg(unix)]
 pub fn read_checked(
     anchor: &Path,
     path: &Path,
@@ -246,6 +273,7 @@ pub fn read_checked(
 /// # Errors
 ///
 /// Refuses an unsafe parent, linked file, foreign owner, mode, or size.
+#[cfg(unix)]
 pub fn read_private_optional(
     anchor: &Path,
     path: &Path,
@@ -319,6 +347,7 @@ pub fn read_private_optional(
 /// # Errors
 ///
 /// Refuses an unprotected parent or a failed metadata change.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn set_metadata(
     anchor: &Path,
@@ -356,7 +385,7 @@ pub fn set_metadata(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{owner_executable, owner_executable_word, read_private};
     use std::fs;

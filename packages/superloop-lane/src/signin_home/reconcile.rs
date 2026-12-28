@@ -1,21 +1,37 @@
-use super::{Result, Settings, home_key, name_valid};
+#[cfg(unix)]
+use super::home_key;
+pub(super) use super::ssh_text::{blocks, words};
+use super::{Result, Settings, name_valid};
+#[cfg(unix)]
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2, renameat};
+#[cfg(unix)]
 use nix::sys::stat::{Mode, fstatat};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use serde_json::json;
+#[cfg(unix)]
 use sha2::{Digest as _, Sha256};
 
+#[cfg(windows)]
+pub(super) use super::upkeep::reconcile as run;
+
+#[cfg(unix)]
 struct Home {
     path: PathBuf,
     held: Flock<File>,
 }
 
+#[cfg(unix)]
 impl Home {
     fn check(&self) -> Result<()> {
         let held = self.held.metadata().map_err(|e| e.to_string())?;
@@ -75,72 +91,6 @@ impl Home {
         }
         Ok((Some(metadata), bytes))
     }
-}
-
-pub(super) fn words(line: &str) -> Result<Vec<String>> {
-    // The reviewed grammar accepts quoted option values but no shell expansion.
-    let mut result = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for c in line.chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if quote == Some(c) {
-            quote = None;
-            continue;
-        }
-        if quote.is_none() && matches!(c, '\'' | '"') {
-            quote = Some(c);
-            continue;
-        }
-        if quote.is_none() && c == '#' {
-            break;
-        }
-        if quote.is_none() && c.is_whitespace() {
-            if !word.is_empty() {
-                result.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(c);
-        }
-    }
-    if quote.is_some() || escaped {
-        return Err("malformed SSH quoting".into());
-    }
-    if !word.is_empty() {
-        result.push(word);
-    }
-    Ok(result)
-}
-
-pub(super) fn blocks(text: &str) -> Result<Vec<Vec<String>>> {
-    let mut blocks = vec![Vec::new()];
-    for line in text.split_inclusive('\n') {
-        let tokens = words(line)?;
-        if tokens.first().is_some_and(|word| {
-            word.eq_ignore_ascii_case("match") || word.eq_ignore_ascii_case("include")
-        }) {
-            return Err("reconcile does not support Match or Include scopes".into());
-        }
-        if tokens
-            .first()
-            .is_some_and(|word| word.eq_ignore_ascii_case("host"))
-        {
-            blocks.push(Vec::new());
-        }
-        if let Some(block) = blocks.last_mut() {
-            block.push(line.to_owned());
-        }
-    }
-    Ok(blocks)
 }
 
 const NODE_HEADERS: [&str; 2] = [
@@ -419,6 +369,7 @@ pub(super) fn rewrite(
     Ok(result)
 }
 
+#[cfg(unix)]
 fn lock_home(path: PathBuf) -> Result<Home> {
     let file = OpenOptions::new()
         .read(true)
@@ -439,6 +390,7 @@ fn lock_home(path: PathBuf) -> Result<Home> {
     Ok(home)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(settings: &Settings) -> Result<String> {
     let key = if settings.key.as_os_str().is_empty() {
@@ -747,6 +699,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics only if fixture setup or digest-bound migration violates the asserted contract.
     /// ´test:unit:codex-reconcile-registry-pins-and-removal-plan´
+    #[cfg(unix)]
     #[test]
     fn codex_reconcile_registry_pins_and_removal_plan() {
         let root = tempfile::tempdir().expect("fixture");
@@ -857,7 +810,8 @@ pub(super) mod tests {
         assert_eq!(
             appended,
             format!(
-                "{owner}Host node-worker\n  HostName 192.0.2.1\n  Port 22\n  User worker\n  IdentityFile /owner/worker-key\n  IdentitiesOnly yes\n  UserKnownHostsFile /owner/claude/known_hosts.routes\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  ServerAliveInterval 30\n  ServerAliveCountMax 4\n\n"
+                "{owner}Host node-worker\n  HostName 192.0.2.1\n  Port 22\n  User worker\n  IdentityFile /owner/worker-key\n  IdentitiesOnly yes\n  UserKnownHostsFile /owner/claude/known_hosts.routes\n  GlobalKnownHostsFile {}\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  ServerAliveInterval 30\n  ServerAliveCountMax 4\n\n",
+                crate::routes::NULL_DEVICE
             )
         );
         assert_eq!(

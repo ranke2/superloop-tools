@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;

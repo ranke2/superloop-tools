@@ -1,12 +1,23 @@
+#[cfg(windows)]
+use std::ffi::OsString;
+#[cfg(windows)]
+use std::io;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::error::LaneError;
+#[cfg(windows)]
+use crate::route_child::{RouteChild, RouteCommand, RouteOutput};
+#[cfg(windows)]
+use superloop_cli_common::platform::unit::{INHERITED_ENV, STOP_EVENT_ENV};
 
 use request_core::OWNER_INPUT_CAP as CAP;
 
@@ -98,9 +109,9 @@ impl Client {
     }
 
     pub(super) fn for_registry(registry: &std::path::Path) -> Result<Self, LaneError> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let helper = super::store::test_helper::binary().to_path_buf();
-        #[cfg(not(test))]
+        #[cfg(not(all(test, unix)))]
         let helper = std::env::var_os("SUPERLOOP_LANE_REQUESTS_HELPER")
             .map(PathBuf::from)
             .or_else(|| option_env!("SUPERLOOP_LANE_REQUESTS_HELPER").map(PathBuf::from))
@@ -177,8 +188,7 @@ impl Client {
             }
             _ => super::store::hold::Phase::HelperOther,
         });
-        let mut command = Command::new(&self.helper);
-        command.arg(phase);
+        let mut arguments = vec![phase];
         if !matches!(
             phase,
             "--owner-rows"
@@ -187,16 +197,11 @@ impl Client {
                 | "--owner-rewrite-rows"
                 | "--owner-run-rows"
         ) {
-            command.arg(action);
+            arguments.push(action);
         }
         if phase != "--registry-validate" {
-            command.args(["--loop", loop_name]);
+            arguments.extend(["--loop", loop_name]);
         }
-        command
-            .env("PERMISSION_TRIAGE_LOOP_REGISTRY", &self.registry)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         if bytes.len() as u64 > CAP {
             return Err(failure(format!(
                 "owner input bytes={} exceeds cap={CAP}",
@@ -205,7 +210,7 @@ impl Client {
         }
         #[cfg(test)]
         record_call_phase(phase);
-        if matches!(
+        let owner_read = matches!(
             phase,
             "--owner-rows"
                 | "--owner-pending"
@@ -213,7 +218,27 @@ impl Client {
                 | "--owner-query"
                 | "--owner-rewrite-rows"
                 | "--owner-run-rows"
-        ) {
+        );
+        self.exchange(owner_read, &arguments, bytes)
+    }
+
+    /// Run the helper once. An owner read has a deadline that ends the helper's process
+    /// group; a commit has none, because its effect may already be published.
+    #[cfg(unix)]
+    fn exchange(
+        &self,
+        owner_read: bool,
+        arguments: &[&str],
+        bytes: Vec<u8>,
+    ) -> Result<Value, LaneError> {
+        let mut command = Command::new(&self.helper);
+        command
+            .args(arguments)
+            .env("PERMISSION_TRIAGE_LOOP_REGISTRY", &self.registry)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if owner_read {
             return bounded_owner_read(command, bytes);
         }
         let mut child = command
@@ -263,8 +288,216 @@ impl Client {
         serde_json::from_slice(&output)
             .map_err(|error| failure(format!("invalid helper reply: {error}")))
     }
+
+    /// Run the helper once in a unit of its own, which ends with this call. An owner read
+    /// has a deadline; a commit has none, because its effect may already be published.
+    ///
+    /// The helper decides what the owner sees, so it starts only if it is an executable
+    /// image that no one but the owner and the host can replace.
+    #[cfg(windows)]
+    fn exchange(
+        &self,
+        owner_read: bool,
+        arguments: &[&str],
+        bytes: Vec<u8>,
+    ) -> Result<Value, LaneError> {
+        let _held = crate::pinned::hold_program(&self.helper, crate::account::Account::Owner)
+            .map_err(|error| failure(error.detail))?;
+        let command = RouteCommand {
+            program: self.helper.clone(),
+            arguments: arguments.iter().map(Into::into).collect(),
+            environment: helper_environment(std::env::vars_os(), &self.registry),
+            directory: std::env::current_dir().map_err(|error| failure(error.to_string()))?,
+        };
+        let limit = owner_read.then(read_deadline);
+        interpret(owner_read, run_helper(command, bytes, limit, CAP)?)
+    }
 }
 
+/// The caller's variables with the client's registry in place of any other. The caller's
+/// stop event and its inherited handles stay out, because the start refuses both. Windows
+/// finds a variable under every spelling of its name.
+#[cfg(windows)]
+fn helper_environment(
+    variables: impl Iterator<Item = (OsString, OsString)>,
+    registry: &std::path::Path,
+) -> Vec<(OsString, OsString)> {
+    const REGISTRY: &str = "PERMISSION_TRIAGE_LOOP_REGISTRY";
+    variables
+        .filter(|(name, _)| {
+            [REGISTRY, STOP_EVENT_ENV, INHERITED_ENV]
+                .iter()
+                .all(|left| !name.eq_ignore_ascii_case(left))
+        })
+        .chain([(REGISTRY.into(), registry.into())])
+        .collect()
+}
+
+/// What a helper left behind.
+#[cfg(windows)]
+#[derive(Debug)]
+struct Reply {
+    success: bool,
+    output: Vec<u8>,
+    diagnostic: Vec<u8>,
+    /// How writing the helper's input ended.
+    written: io::Result<()>,
+}
+
+/// Judge the status before the input, because a helper that refuses may leave its input
+/// unread.
+#[cfg(windows)]
+fn interpret(owner_read: bool, reply: Reply) -> Result<Value, LaneError> {
+    if !reply.success {
+        return Err(if owner_read {
+            failure(String::from_utf8_lossy(&reply.diagnostic).into_owned())
+        } else {
+            helper_failure(&reply.diagnostic)
+        });
+    }
+    reply
+        .written
+        .map_err(|error| failure(format!("helper input: {error}")))?;
+    if reply.diagnostic.len() > DIAGNOSTIC_CAP {
+        return Err(failure("helper output exceeds cap"));
+    }
+    serde_json::from_slice(&reply.output)
+        .map_err(|error| failure(format!("invalid helper reply: {error}")))
+}
+
+#[cfg(windows)]
+const DIAGNOSTIC_CAP: usize = 65_536;
+
+/// Time left until a deadline. Without one a stream operation waits for its end.
+#[cfg(windows)]
+fn remaining(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |end| {
+        end.saturating_duration_since(Instant::now())
+    })
+}
+
+/// Read a stream to its end or to the first byte beyond the cap.
+#[cfg(windows)]
+fn collect(mut stream: RouteOutput, cap: u64, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0; 64 * 1024];
+    while bytes.len() as u64 <= cap {
+        let count = stream.read(&mut buffer, remaining(deadline))?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Ok(bytes)
+}
+
+/// Wait for the first process, whose streams already ended.
+#[cfg(windows)]
+fn wait_status(child: &mut RouteChild, deadline: Option<Instant>) -> io::Result<bool> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        let left = remaining(deadline);
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+/// End the helper's unit, whose end closes every stream, and confirm that it is empty.
+///
+/// Each process seen in the unit has ended by then and holds no file or lock.
+#[cfg(windows)]
+fn stop_helper(child: &RouteChild) -> Result<(), LaneError> {
+    match child.end(READER_STOP_GRACE) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failure("helper processes did not end after helper stop")),
+        Err(error) => Err(failure(format!("helper stop: {error}"))),
+    }
+}
+
+/// Start a helper, give it its input and collect both of its streams at the same time.
+///
+/// A deadline or an excess answer ends the helper together with everything it started,
+/// also a descendant that keeps a stream open.
+///
+/// The platform layer's `collect` does not take the place of this exchange: it has one
+/// limit for both streams, requires a deadline, and counts an input that a successful
+/// helper left unread as success.
+#[cfg(windows)]
+fn run_helper(
+    command: RouteCommand,
+    bytes: Vec<u8>,
+    limit: Option<Duration>,
+    cap: u64,
+) -> Result<Reply, LaneError> {
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let name = command.program.display().to_string();
+    let mut child =
+        RouteChild::spawn(command).map_err(|error| failure(format!("{name}: {error}")))?;
+    let mut input = child
+        .input
+        .take()
+        .ok_or_else(|| failure("helper stdin absent"))?;
+    let output = child
+        .output
+        .take()
+        .ok_or_else(|| failure("helper stdout absent"))?;
+    let diagnostics = child
+        .diagnostics
+        .take()
+        .ok_or_else(|| failure("helper stderr absent"))?;
+    // The writer owns the input, so its end closes the stream.
+    let writer = std::thread::spawn(move || input.write_all(&bytes, remaining(deadline)));
+    let errors = std::thread::spawn(move || collect(diagnostics, DIAGNOSTIC_CAP as u64, deadline));
+    let output = collect(output, cap, deadline);
+    let excess = output.as_ref().is_ok_and(|bytes| bytes.len() as u64 > cap);
+    if excess || output.is_err() {
+        stop_helper(&child)?;
+    }
+    let diagnostic = errors
+        .join()
+        .map_err(|_| failure("helper error thread failed"))?;
+    if let Ok(bytes) = &output {
+        super::store::hold::read_bytes(bytes.len());
+    }
+    if let Ok(bytes) = &diagnostic {
+        super::store::hold::read_bytes(bytes.len());
+    }
+    if excess {
+        return Err(failure("helper output exceeds cap"));
+    }
+    let ended = output.and_then(|output| {
+        let diagnostic = diagnostic?;
+        Ok((wait_status(&mut child, deadline)?, output, diagnostic))
+    });
+    let (success, output, diagnostic) = match ended {
+        Ok(ended) => ended,
+        Err(error) => {
+            stop_helper(&child)?;
+            return Err(match limit {
+                Some(limit) if error.kind() == io::ErrorKind::TimedOut => failure(format!(
+                    "owner read did not complete within {} seconds; helper stopped; inspect the helper and request store size",
+                    limit.as_secs()
+                )),
+                _ => failure(format!("helper streams: {error}")),
+            });
+        }
+    };
+    let written = writer
+        .join()
+        .map_err(|_| failure("helper input thread failed"))?;
+    Ok(Reply {
+        success,
+        output,
+        diagnostic,
+        written,
+    })
+}
+
+#[cfg(unix)]
 fn stop_owner_read(child: &mut std::process::Child) {
     // The helper has its own process group, so descendants retaining an output
     // pipe are stopped along with it.
@@ -278,6 +511,7 @@ fn stop_owner_read(child: &mut std::process::Child) {
     let _reaped = child.wait();
 }
 
+#[cfg(unix)]
 fn finish_reader(
     reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
 ) -> Result<Vec<u8>, LaneError> {
@@ -296,6 +530,7 @@ fn finish_reader(
         .map_err(|error| failure(error.to_string()))
 }
 
+#[cfg(unix)]
 fn bounded_owner_read(mut command: Command, bytes: Vec<u8>) -> Result<Value, LaneError> {
     command
         .stdin(if bytes.is_empty() {
@@ -410,9 +645,14 @@ pub(super) fn with_test_client<T>(
     call()
 }
 
+#[cfg(all(test, windows))]
+#[path = "channel_client_windows_tests.rs"]
+mod windows_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
 
     /// ´test:unit:scoped-helper-preserves-conflict-and-uncertain-commit-classes´
@@ -427,6 +667,7 @@ mod tests {
     }
 
     /// ´test:unit:owner-read-deadline-stops-helper-and-output-worker´
+    #[cfg(unix)]
     #[test]
     fn owner_read_deadline_stops_helper_and_output_worker() {
         let temp = tempfile::tempdir().expect("fixture directory");
@@ -477,6 +718,7 @@ mod tests {
     }
 
     /// ´test:unit:owner-read-busy-helper-refuses-without-a-production-retry´
+    #[cfg(unix)]
     #[test]
     fn owner_read_busy_helper_refuses_without_a_production_retry() {
         let temp = tempfile::tempdir().expect("fixture directory");

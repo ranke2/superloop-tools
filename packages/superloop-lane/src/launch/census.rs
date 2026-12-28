@@ -1,6 +1,44 @@
 //! Read protected reservations without traversing loop-owned run directories.
+//!
+//! On Windows a run names the container profile of its worker instead of a worker number,
+//! so there is no allocation to report. The rewrites of earlier record forms and the mail
+//! inventory stay on Linux, because no Windows host wrote what they convert.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    LaneError, Path, PathBuf, RUNS_LOCK, Settings, Value, admission, driver_identity,
+    helper_identity, helper_parent_identity, json, launcher_identity, lock_runs_root,
+    observer_identity, reaping, valid_run_name,
+};
+use crate::account::{Account, caller};
+#[cfg(windows)]
+use crate::door_node::lock_loop_config;
+#[cfg(windows)]
+use crate::held::{HeldDir, HeldLock};
+#[cfg(windows)]
+use crate::host_refusal::detail;
+#[cfg(unix)]
+use crate::install::lock_loop_config;
+#[cfg(windows)]
+use std::{
+    fs,
+    os::windows::io::AsHandle as _,
+    time::{Duration, Instant},
+};
+#[cfg(windows)]
+use superloop_cli_common::platform::{
+    access::{AccessPolicy, verify_exact},
+    dir::{Access, EntryKind},
+    identity::{Principal, Role},
+};
+
+/// The member of a record that names the worker.
+#[cfg(unix)]
+const WORKER: &str = "worker_uid";
+#[cfg(windows)]
+const WORKER: &str = "worker_profile";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DesignationMember {
@@ -74,6 +112,7 @@ fn root_entries(root: &Path) -> Result<Vec<(String, PathBuf)>, LaneError> {
 }
 
 /// Find pending whole-record rewrites holding this run under the caller's runs-root lock.
+#[cfg(unix)]
 pub(super) fn pending_record_rewrites(
     root: &Path,
     loop_name: &str,
@@ -110,12 +149,12 @@ struct DesignationCounts {
 }
 
 impl DesignationCounts {
-    fn preparing(&mut self, root: &Path, record: &Value, loop_name: &str, owner: u32) {
+    fn preparing(&mut self, root: &Path, record: &Value, loop_name: &str, owner: Account) {
         if record["phase"] != "preparing" {
             return;
         }
         let run = record["run"].as_str().unwrap_or_default();
-        let lease = match super::retire::probe_retirement_lease(root, run, owner) {
+        let lease = match probe_retirement_lease(root, run, owner) {
             Ok(Some(_)) => "unheld",
             Ok(None) => "absent",
             Err(error) if error.kind == "retire-busy" => return,
@@ -141,7 +180,7 @@ impl DesignationCounts {
         self.blockers.push(json!({"kind":"preparing-without-launch","run":run,
             "lease":lease,
             "next_command":format!("superloop-lane retire {loop_name} {run}{flag} --dry-run"),
-            "clears_by":format!("Inspect the recovery evidence and confirmation flags in the retirement preview; apply with superloop-lane retire {loop_name} {run}{flag} --expect-digest HEX, carrying before --expect-digest any other confirmation flag that preview needed. Then run superloop-lane census rewrite-replies {loop_name} --dry-run and apply its preview_sha256 with superloop-lane census rewrite-replies {loop_name} --expect-digest HEX.")}));
+            "clears_by":format!("Inspect the recovery evidence and confirmation flags in the retirement preview; apply with superloop-lane retire {loop_name} {run}{flag} --expect-digest HEX, carrying before --expect-digest any other confirmation flag that preview needed.{}", after_retirement(loop_name))}));
     }
 
     fn row(&mut self, record: &Value, retired: bool, loop_name: &str) {
@@ -238,6 +277,7 @@ impl DesignationCounts {
         }
     }
 
+    #[cfg(unix)]
     #[allow(clippy::case_sensitive_file_extension_comparisons)] // Protected journal names are exact.
     #[allow(clippy::too_many_lines)] // Three recorded journal forms have distinct recovery routes.
     fn rewrite(
@@ -418,10 +458,57 @@ impl DesignationCounts {
     }
 }
 
+#[cfg(unix)]
 #[path = "census_reply_rewrite.rs"]
 pub mod reply_rewrite;
+#[cfg(unix)]
 #[path = "census_rewrite.rs"]
 pub mod rewrite;
+
+/// Refuse the journal of a rewrite, which no command of this host writes or completes.
+#[cfg(windows)]
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // Protected journal names are exact.
+fn refuse_rewrite_journal(name: &str, path: &Path) -> Result<(), LaneError> {
+    if [".census-replies-pending.json", ".retire-node-rewrite.json"].contains(&name)
+        || ([".census-rewrite-", ".retire-rewrite-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            && name.ends_with(".json"))
+    {
+        return Err(LaneError::input(
+            "census-record",
+            format!(
+                "{} is a rewrite journal, which no command of this host writes or completes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// What follows the retirement of a preparation whose rows can have an earlier form.
+#[cfg(unix)]
+fn after_retirement(loop_name: &str) -> String {
+    format!(
+        " Then run superloop-lane census rewrite-replies {loop_name} --dry-run and apply its preview_sha256 with superloop-lane census rewrite-replies {loop_name} --expect-digest HEX."
+    )
+}
+
+/// No row of this host has an earlier form, so nothing follows the retirement.
+#[cfg(windows)]
+const fn after_retirement(_loop_name: &str) -> &'static str {
+    ""
+}
+
+use super::retire::probe_retirement_lease;
+
+/// Read a record by the complete rule. Every record of this host has the reply designation,
+/// so one without it is damaged.
+#[cfg(windows)]
+use super::read_reservation as read_record;
+/// Read a record that can predate the reply designation, which the report then counts.
+#[cfg(unix)]
+use super::read_reservation_for_conversion as read_record;
 
 fn identity(result: Result<Option<(u32, u64)>, LaneError>) -> Result<Value, LaneError> {
     let recorded = result.map_err(|error| LaneError::input("census-record", error.line()))?;
@@ -489,7 +576,7 @@ fn row(
     Ok(json!({
         "run":record["run"],
         "phase":record["phase"],
-        "worker_uid":record["worker_uid"],
+        WORKER:record[WORKER],
         "door_scope":record["door_scope"],
         "door_pin_history":record["door_pin_history"],
         "round_door_pins":super::repin_door::round_pins(record)?,
@@ -509,33 +596,9 @@ fn row(
     }))
 }
 
-pub(super) fn retired_name(name: &str) -> bool {
-    retired_base_name(name)
-        || name.rsplit_once('.').is_some_and(|(base, suffix)| {
-            !suffix.starts_with('0')
-                && !suffix.is_empty()
-                && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                && retired_base_name(base)
-        })
-}
+pub(super) use super::retire::retired_name;
 
-fn retired_base_name(name: &str) -> bool {
-    let Some((prefix, inode)) = name.rsplit_once('-') else {
-        return false;
-    };
-    let Some((prefix, device)) = prefix.rsplit_once('-') else {
-        return false;
-    };
-    prefix
-        .strip_prefix(".retired-")
-        .and_then(|part| part.strip_suffix("-20"))
-        .is_some_and(valid_run_name)
-        && !device.is_empty()
-        && device.bytes().all(|byte| byte.is_ascii_digit())
-        && !inode.is_empty()
-        && inode.bytes().all(|byte| byte.is_ascii_digit())
-}
-
+#[cfg(unix)]
 fn credential_refresh(
     runs: &std::os::fd::OwnedFd,
     run: &str,
@@ -562,11 +625,22 @@ fn credential_refresh(
     )
 }
 
+/// No helper of this host records when a sign-in expires, so nothing is read.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix sibling reads the evidence of the helper"
+)]
+fn credential_refresh(_runs: &HeldLock, _run: &str, _owner: Account) -> Result<Value, LaneError> {
+    Ok(unavailable("unmeasured", "not-recorded-on-this-host"))
+}
+
 fn unavailable(state: &str, reason: &str) -> Value {
     json!({"state":state,"reason":reason,"expires_unix":null,"refresh_due_unix":null,
         "evidence_state":null,"refused":null})
 }
 
+#[cfg(unix)]
 fn measurement(evidence: &Value) -> Value {
     if let Some(provenance) = evidence.get("credential_rewrite") {
         return historical_measurement(evidence, &provenance["original"]);
@@ -622,6 +696,7 @@ fn measurement(evidence: &Value) -> Value {
     result
 }
 
+#[cfg(unix)]
 fn historical_measurement(evidence: &Value, original: &Value) -> Value {
     let mut result = unavailable("unmeasured", "historical-helper-did-not-measure");
     result["evidence_state"] = original["state"].clone();
@@ -658,10 +733,12 @@ pub fn run(owner_home: &Path, loop_name: &str) -> Result<Value, LaneError> {
 ///
 /// # Errors
 /// Refuses unsafe or inconsistent protected history under the ordinary census locks.
+#[cfg(unix)]
 pub fn mail_migration(owner_home: &Path, loop_name: &str) -> Result<Value, LaneError> {
     run_with(owner_home, loop_name, true)
 }
 /// Measure the namespace view only for homes that have no custody record.
+#[cfg(unix)]
 fn home_uid(owner_home: &Path, runtime: &Path, path: &Path) -> Result<u32, LaneError> {
     let uid = build::run_checked(
         runtime,
@@ -683,6 +760,7 @@ fn home_uid(owner_home: &Path, runtime: &Path, path: &Path) -> Result<u32, LaneE
         .map_err(|_| LaneError::input("census-homes", "invalid worker uid"))
 }
 
+#[cfg(unix)]
 fn home_bytes(owner_home: &Path, runtime: &Path, path: &Path) -> Result<u64, LaneError> {
     let size = build::run_checked(
         runtime,
@@ -709,6 +787,7 @@ fn home_bytes(owner_home: &Path, runtime: &Path, path: &Path) -> Result<u64, Lan
 }
 
 /// The runtime is selected by the owner, never by an abandoned worker.
+#[cfg(unix)]
 fn unmatched_homes(
     owner_home: &Path,
     loop_name: &str,
@@ -798,14 +877,132 @@ fn unmatched_homes(
     Ok((homes, outside))
 }
 
+/// List the homes under the loop's prefix that no record names.
+///
+/// The exact rule with which a home is created names the identity of its run, so it takes
+/// the place of the worker number. A home whose rule names a run of a longer loop name is
+/// only counted. One whose rule names neither stays listed with an unknown owner.
+#[cfg(windows)]
+fn unmatched_homes(
+    owner_home: &Path,
+    loop_name: &str,
+    known: &std::collections::BTreeSet<&str>,
+) -> Result<(Vec<Value>, usize), LaneError> {
+    let refuse = |reason: String| LaneError::input("census-homes", reason);
+    let cache = owner_home.join(".cache");
+    let root = cache.join("tmp");
+    for component in [&cache, &root] {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), 0));
+            }
+            _ => return Err(refuse("untrusted cache directory".to_owned())),
+        }
+    }
+    let held = crate::home::pin_parent(&root, caller()).map_err(|error| refuse(error.detail))?;
+    let owner = Principal::current().map_err(|error| refuse(detail(&error)))?;
+    let prefix = format!("lane-{loop_name}-");
+    let mut homes = Vec::new();
+    let mut outside = 0;
+    for entry in held.read_dir().map_err(|error| refuse(detail(&error)))? {
+        let Some(run) = entry
+            .name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix.as_str()))
+            .filter(|run| !known.contains(run))
+        else {
+            continue;
+        };
+        let path = root.join(&entry.name);
+        match entry.kind {
+            EntryKind::Link => {
+                homes.push(
+                    json!({"run":run,"home":path,"projection":"unmeasurable","reason":"home-link"}),
+                );
+                continue;
+            }
+            EntryKind::File => continue,
+            EntryKind::Directory => {}
+        }
+        let home = held.open_dir(Path::new(&entry.name), Access::Read).ok();
+        let belongs = |loop_name: &str, run: &str| {
+            home.as_ref()
+                .zip(Principal::for_role(loop_name, Role::Run(run)).ok())
+                .is_some_and(|(home, worker)| {
+                    let rule = AccessPolicy::owner_and_readers(owner.clone(), worker);
+                    verify_exact(home.as_handle(), &rule).is_ok()
+                })
+        };
+        if !belongs(loop_name, run) {
+            if run
+                .match_indices('-')
+                .any(|(at, _)| belongs(&format!("{loop_name}-{}", &run[..at]), &run[at + 1..]))
+            {
+                outside += 1;
+            } else {
+                homes.push(json!({"run":run,"home":path,"projection":"unmeasurable","reason":"owner-unknown"}));
+            }
+            continue;
+        }
+        let bytes = home.and_then(home_bytes);
+        let mut projections = Vec::new();
+        let mut unreadable = Vec::new();
+        for backend in [
+            crate::settings::BoxBackend::Codex,
+            crate::settings::BoxBackend::Claude,
+        ] {
+            match super::retire::inspect_projection(&path, backend) {
+                Ok(projection) if projection["present"] == true => projections.push(projection),
+                Ok(_) => {}
+                Err(_) => unreadable.push(backend.name()),
+            }
+        }
+        let mut row = json!({"run":run,"home":path,"bytes":bytes,"projections":projections});
+        if !unreadable.is_empty() || bytes.is_none() {
+            row["projection"] = json!("unmeasurable");
+            row["unmeasurable_projections"] = json!(unreadable);
+        }
+        homes.push(row);
+    }
+    homes.sort_by(|left, right| left["run"].as_str().cmp(&right["run"].as_str()));
+    Ok((homes, outside))
+}
+
+/// Add up the lengths of the files below a home within the time that Unix allows. A link
+/// is not followed, and an unreadable entry leaves the size unknown.
+#[cfg(windows)]
+fn home_bytes(home: HeldDir) -> Option<u64> {
+    let begun = Instant::now();
+    let mut bytes = 0_u64;
+    let mut pending = vec![home];
+    while let Some(folder) = pending.pop() {
+        for entry in folder.read_dir().ok()? {
+            if begun.elapsed() >= Duration::from_secs(60) {
+                return None;
+            }
+            let name = Path::new(&entry.name);
+            match entry.kind {
+                EntryKind::Directory => pending.push(folder.open_dir(name, Access::Read).ok()?),
+                EntryKind::File => {
+                    let file = folder.open_file(name, Access::Traverse).ok()?;
+                    bytes = bytes.checked_add(file.metadata().ok()?.len())?;
+                }
+                EntryKind::Link => {}
+            }
+        }
+    }
+    Some(bytes)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value, LaneError> {
     loop_home::validate_name(loop_name)
         .map_err(|error| LaneError::input("loop-name", error.message()))?;
     let begun = Instant::now();
     let config = owner_home.join(".config/loops").join(loop_name);
-    let _configuration = crate::install::lock_loop_config(&config, true)?;
-    let owner = Uid::effective().as_raw();
+    let _configuration = lock_loop_config(&config, true)?;
+    let owner = caller();
     let admission = admission::read(&config, owner)?;
     let settings = Settings::read_beneath(&config.join("workers.toml"), owner_home)?;
     settings.validate_grant(owner_home, loop_name)?;
@@ -813,7 +1010,13 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
         LaneError::input("census-grant", "runs_root is absent from loop settings")
     })?;
     let runs = lock_runs_root(root, false, owner)?;
+    #[cfg(unix)]
     let (base, count) = worker_range(owner_home, loop_name)?;
+    #[cfg(unix)]
+    let allocation = json!({"base":base,"count":count});
+    // No worker number exists: the profile of a run follows from its names.
+    #[cfg(windows)]
+    let allocation = Value::Null;
     let mut migration_rows = Vec::new();
     let mut reservations = Vec::new();
     let mut retired = Vec::new();
@@ -835,7 +1038,7 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
                     format!("{} has an invalid run name", path.display()),
                 ));
             }
-            let record = read_reservation_for_conversion(&path)
+            let record = read_record(&path)
                 .map_err(|error| LaneError::input("census-record", error.line()))?
                 .ok_or_else(|| {
                     LaneError::input("census-record", format!("{} vanished", path.display()))
@@ -868,7 +1071,7 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
                 &due,
             )?);
         } else if retired_name(&name) {
-            let record = read_reservation_for_conversion(&path)
+            let record = read_record(&path)
                 .map_err(|error| LaneError::input("census-record", error.line()))?
                 .ok_or_else(|| {
                     LaneError::input("census-record", format!("{} vanished", path.display()))
@@ -903,7 +1106,10 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
                 &due,
             )?);
         } else {
+            #[cfg(unix)]
             designation_counts.rewrite(&name, &path, root, loop_name)?;
+            #[cfg(windows)]
+            refuse_rewrite_journal(&name, &path)?;
             skipped_names.push(name);
         }
     }
@@ -935,12 +1141,16 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
         .filter_map(Value::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     skipped_names.retain(|name| !attributed.contains(name.as_str()));
+    // The lock file of the runs root stands for the directory that Unix locks.
+    #[cfg(windows)]
+    skipped_names.retain(|name| name != RUNS_LOCK);
     skipped_names.sort();
     let known = reservations
         .iter()
         .chain(&retired)
         .filter_map(|row| row["run"].as_str())
         .collect();
+    #[cfg(unix)]
     let (orphans, outside) = unmatched_homes(
         owner_home,
         loop_name,
@@ -948,7 +1158,9 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
         &known,
         Path::new("/usr/bin/podman"),
     )?;
-    let mut result = json!({"schema":1,"command":"census","loop":loop_name,"unrecorded_homes":orphans,"admission":admission,"allocation":{"base":base,"count":count},"reservations":reservations,"retired_records":retired,"skipped_names":skipped_names,"reply_designation_readiness":designation_counts.report(),"wall_seconds":begun.elapsed().as_secs_f64()});
+    #[cfg(windows)]
+    let (orphans, outside) = unmatched_homes(owner_home, loop_name, &known)?;
+    let mut result = json!({"schema":1,"command":"census","loop":loop_name,"unrecorded_homes":orphans,"admission":admission,"allocation":allocation,"reservations":reservations,"retired_records":retired,"skipped_names":skipped_names,"reply_designation_readiness":designation_counts.report(),"wall_seconds":begun.elapsed().as_secs_f64()});
     result["prefix_matches_outside_allocation"] = json!(outside);
     if migration {
         result["mail_migration"] = json!({"records":migration_rows,"unattributed_names":skipped_names,"activation_verified":false});
@@ -956,7 +1168,7 @@ fn run_with(owner_home: &Path, loop_name: &str, migration: bool) -> Result<Value
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1421,5 +1633,55 @@ mod tests {
                 .kind,
             "census-record"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use serde_json::json;
+    use superloop_cli_common::platform::{
+        access::AccessPolicy,
+        identity::{Principal, Role},
+    };
+
+    use super::unmatched_homes;
+    use crate::pinned::fixtures::{file, folder, junction, private};
+
+    /// ´test:unit:windows-census-lists-unrecorded-homes-by-their-rule´
+    #[test]
+    fn windows_census_lists_unrecorded_homes_by_their_rule() {
+        let fixture = tempfile::tempdir().expect("owner");
+        let none = std::collections::BTreeSet::new();
+        let absent = unmatched_homes(fixture.path(), "alpha", &none).expect("no cache");
+        assert_eq!(absent, (Vec::new(), 0));
+        let cache = folder(fixture.path(), ".cache", &private());
+        let parent = folder(&cache, "tmp", &private());
+        let rule = |loop_name: &str, run: &str| {
+            AccessPolicy::owner_and_readers(
+                Principal::current().expect("owner identity"),
+                Principal::for_role(loop_name, Role::Run(run)).expect("run identity"),
+            )
+        };
+        let home = folder(&parent, "lane-alpha-left", &rule("alpha", "left"));
+        let state = folder(&home, ".codex", &private());
+        file(&state, "auth.json", &private(), b"x");
+        junction(&home.join(".claude"), &state);
+        folder(&parent, "lane-alpha-known", &rule("alpha", "known"));
+        folder(&parent, "lane-alpha-beta-r1", &rule("alpha-beta", "r1"));
+        folder(&parent, "lane-alpha-stray", &private());
+        junction(&parent.join("lane-alpha-alias"), &home);
+
+        let (rows, outside) =
+            unmatched_homes(fixture.path(), "alpha", &["known"].into()).expect("inventory");
+        assert_eq!(outside, 1);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0]["reason"], "home-link");
+        assert_eq!(rows[1]["run"], "left");
+        assert_eq!(rows[1]["bytes"], 1);
+        assert_eq!(rows[1]["projections"][0]["name"], "auth.json");
+        assert_eq!(rows[1]["projection"], "unmeasurable");
+        assert_eq!(rows[1]["unmeasurable_projections"], json!(["claude"]));
+        assert_eq!(rows[2]["run"], "stray");
+        assert_eq!(rows[2]["reason"], "owner-unknown");
     }
 }

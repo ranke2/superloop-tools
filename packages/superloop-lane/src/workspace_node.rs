@@ -1,17 +1,37 @@
 //! Protocol-one node entry for an admitted workspace command.
 //! The door owns admission; this entry verifies the received execution context.
+//!
+//! The node side is a Linux program. The frames and the door's bounded reading and
+//! writing of them exist on every host.
+#[cfg(windows)]
+use crate::route_child::{RouteInput, RouteOutput};
+#[cfg(unix)]
 use crate::workspace_executor::{ExecutionMeasurements, PreparedExecution, StartFailure};
+#[cfg(unix)]
 use execute_command::workspace::{Envelope, Grant, Measurement, Outcome, canonical_digest};
+#[cfg(unix)]
 use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(windows)]
+use std::cell::RefCell;
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU8, AtomicUsize};
+#[cfg(unix)]
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -19,21 +39,35 @@ use std::time::{Duration, Instant};
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// The legacy door's aggregate child-output ceiling.
 pub use execute_command::door_record::MAX_OUTPUT_BYTES;
+#[cfg(unix)]
 const OUTPUT_CHUNK: usize = 8192;
+#[cfg(unix)]
 const CONTROL_SILENCE: Duration = Duration::from_secs(120);
+#[cfg(unix)]
 const START_WAIT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const OUTPUT_WRITE_BOUND: Duration = Duration::from_secs(120);
+#[cfg(unix)]
 const OUTPUT_DRAIN_BOUND: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const OUTPUT_DRAIN_TOTAL: Duration = Duration::from_secs(120);
+#[cfg(unix)]
 const OUTPUT_QUEUE: usize = 2;
 
+#[cfg(unix)]
 const CAUSE_NONE: u8 = 0;
+#[cfg(unix)]
 const CAUSE_STOP: u8 = 1;
+#[cfg(unix)]
 const CAUSE_INPUT_GONE: u8 = 2;
+#[cfg(unix)]
 const CAUSE_SILENCE: u8 = 3;
+#[cfg(unix)]
 const CAUSE_MALFORMED: u8 = 4;
+#[cfg(unix)]
 const CAUSE_OUTPUT_LIMIT: u8 = 5;
 
+#[cfg(unix)]
 const fn end_reason(cause: u8, outcome: &Outcome, incomplete: bool) -> &'static str {
     match cause {
         CAUSE_OUTPUT_LIMIT => "node-output-limit",
@@ -47,6 +81,7 @@ const fn end_reason(cause: u8, outcome: &Outcome, incomplete: bool) -> &'static 
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct StreamBounds {
     start_wait: Duration,
@@ -56,6 +91,7 @@ struct StreamBounds {
     drain: Duration,
 }
 
+#[cfg(unix)]
 impl Default for StreamBounds {
     fn default() -> Self {
         Self {
@@ -68,6 +104,7 @@ impl Default for StreamBounds {
     }
 }
 
+#[cfg(unix)]
 struct StreamState {
     cancelled: AtomicBool,
     finished: AtomicBool,
@@ -78,6 +115,7 @@ struct StreamState {
     output_limit: usize,
 }
 
+#[cfg(unix)]
 impl StreamState {
     const fn new(output_limit: usize) -> Self {
         Self {
@@ -127,6 +165,8 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, frame: &T) -> io::Res
     writer.flush()
 }
 
+/// Write a route frame before one deadline, by nonblocking writes to the descriptor.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) fn write_frame_before<W: AsRawFd, T: Serialize>(
     writer: &W,
@@ -204,6 +244,31 @@ pub(crate) fn write_frame_before<W: AsRawFd, T: Serialize>(
     Ok(())
 }
 
+/// Write a route frame before one deadline, through the thread that writes the pipe.
+///
+/// The cell gives both hosts one signature; the input tracks a broken-off write.
+/// # Errors
+/// Refuses a frame outside the protocol bound and an expired deadline without
+/// sending a byte. A write that stalls is `TimedOut`, and later frames are refused
+/// with `BrokenPipe`, because they would follow a gap.
+#[cfg(windows)]
+pub fn write_frame_before<T: Serialize>(
+    writer: &RefCell<RouteInput>,
+    frame: &T,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut encoded = Vec::new();
+    write_frame(&mut encoded, frame)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "workspace route output stalled",
+        ));
+    }
+    writer.borrow_mut().write_all(&encoded, remaining)
+}
+
 /// Read one bounded length-prefixed JSON frame.
 /// # Errors
 /// Refuses an empty, oversized, truncated or malformed frame.
@@ -226,6 +291,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Value> {
 /// Read a route frame before one outer deadline, including a trickling body.
 /// # Errors
 /// Refuses a closed, stalled, oversized or malformed frame.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) fn read_frame_before<R: Read + AsRawFd>(
     reader: &mut R,
@@ -300,9 +366,76 @@ pub(crate) fn read_frame_before<R: Read + AsRawFd>(
         .map_err(|error| refusal("door-workspace-protocol-refusal", error))
 }
 
+/// Read a route frame before one outer deadline, including a trickling body.
+///
+/// The pipe has no wait of its own, so the bytes come from the thread that reads it.
+/// # Errors
+/// `TimedOut` at the deadline, `Interrupted` once `stop` is set, `UnexpectedEof` for
+/// a closed route, and `InvalidData` for an empty, oversized or malformed frame.
+#[cfg(windows)]
+pub fn read_frame_before(
+    reader: &mut RouteOutput,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    read_frame(&mut BoundedOutput {
+        output: reader,
+        deadline,
+        stop,
+    })
+}
+
+#[cfg(windows)]
+struct BoundedOutput<'a> {
+    output: &'a mut RouteOutput,
+    deadline: Instant,
+    stop: &'a AtomicBool,
+}
+
+#[cfg(windows)]
+impl Read for BoundedOutput<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "door request stopped",
+                ));
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "node frame deadline",
+                ));
+            }
+            match self
+                .output
+                .read(bytes, remaining.min(Duration::from_millis(200)))
+            {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                answer => return answer,
+            }
+        }
+    }
+
+    /// The provided method retries `Interrupted`, which here is the stop.
+    fn read_exact(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let count = self.read(bytes)?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            bytes = &mut bytes[count..];
+        }
+        Ok(())
+    }
+}
+
 /// Read the node registry name from its installed, regular, owner-held file.
 /// # Errors
 /// Refuses a link, a writable or foreign file, or a malformed name.
+#[cfg(unix)]
 pub fn installed_node_name(path: &Path, owner: u32) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
@@ -342,6 +475,7 @@ pub fn installed_node_name(path: &Path, owner: u32) -> io::Result<String> {
     Ok(name.to_owned())
 }
 
+#[cfg(unix)]
 fn checked_call(frame: &Value, identity: &str) -> io::Result<(NodeCall, Value, Envelope, String)> {
     let call: NodeCall = serde_json::from_value(frame.clone())
         .map_err(|error| refusal("door-workspace-protocol-refusal", error))?;
@@ -411,6 +545,7 @@ fn checked_call(frame: &Value, identity: &str) -> io::Result<(NodeCall, Value, E
     Ok((call, reservation, envelope, frame_handle))
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Control {
@@ -419,6 +554,7 @@ struct Control {
     kind: String,
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn read_control<R: Read + AsRawFd>(
     reader: &mut R,
@@ -497,12 +633,14 @@ fn read_control<R: Read + AsRawFd>(
     Ok(Some(control))
 }
 
+#[cfg(unix)]
 enum Event {
     Output(&'static str, Vec<u8>),
     Closed(bool),
     Done(ExecutionMeasurements, Instant),
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)] // Each argument is one distinct terminal frame observation.
 fn terminal_frame(
     call: &NodeCall,
@@ -524,6 +662,7 @@ fn terminal_frame(
     })
 }
 
+#[cfg(unix)]
 fn ended_before_spawn<W: Write>(output: &mut W, call: &NodeCall, cause: u8) -> io::Result<()> {
     write_frame(
         output,
@@ -545,6 +684,7 @@ fn ended_before_spawn<W: Write>(output: &mut W, call: &NodeCall, cause: u8) -> i
     )
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn read_child_output(
     descriptor: OwnedFd,
@@ -619,6 +759,7 @@ fn read_child_output(
     }
 }
 
+#[cfg(unix)]
 fn monitor_control<R: Read + AsRawFd>(input: &mut R, state: &StreamState, silence: Duration) {
     let mut deadline = Instant::now() + silence;
     while !state.finished.load(Ordering::Acquire) {
@@ -649,6 +790,7 @@ fn monitor_control<R: Read + AsRawFd>(input: &mut R, state: &StreamState, silenc
     }
 }
 
+#[cfg(unix)]
 fn prestart_timeout_cause(start_bound: Instant, command_deadline: Instant) -> u8 {
     if command_deadline <= start_bound {
         CAUSE_NONE
@@ -657,6 +799,7 @@ fn prestart_timeout_cause(start_bound: Instant, command_deadline: Instant) -> u8
     }
 }
 
+#[cfg(unix)]
 fn drain_expired(
     command_ended: Instant,
     last_byte_read: Option<Instant>,
@@ -668,6 +811,7 @@ fn drain_expired(
         || now.saturating_duration_since(command_ended) >= OUTPUT_DRAIN_TOTAL
 }
 
+#[cfg(unix)]
 fn relay_events<W: AsRawFd>(
     receiver: mpsc::Receiver<Event>,
     output: &W,
@@ -753,10 +897,12 @@ fn relay_events<W: AsRawFd>(
     )
 }
 
+#[cfg(unix)]
 fn duplicate_read_end(descriptor: &OwnedFd) -> io::Result<OwnedFd> {
     descriptor.try_clone()
 }
 
+#[cfg(unix)]
 fn stream_execution<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
     mut input: R,
     output: &W,
@@ -821,6 +967,7 @@ fn stream_execution<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
 /// # Errors
 /// Refuses a malformed call, changed grant or placement, foreign node, or a
 /// broken control route. No workspace path is opened before those checks.
+#[cfg(unix)]
 pub fn serve<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
     input: R,
     output: W,
@@ -834,6 +981,7 @@ pub fn serve<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
 /// The control reader polls this descriptor between a frame's length and body.
 /// # Errors
 /// Refuses an unavailable input descriptor or an invalid workspace call.
+#[cfg(unix)]
 pub fn serve_standard_input<W: Write + AsRawFd>(
     output: W,
     identity_path: &Path,
@@ -845,6 +993,7 @@ pub fn serve_standard_input<W: Write + AsRawFd>(
     serve(input, output, identity_path, owner)
 }
 
+#[cfg(unix)]
 fn serve_with_limits<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
     mut input: R,
     mut output: W,
@@ -916,6 +1065,182 @@ fn serve_with_limits<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
     stream_execution(input, &output, &call, prepared, bounds)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "workspace_node_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests {
+    use super::{
+        MAX_FRAME_BYTES, Value, read_frame, read_frame_before, write_frame, write_frame_before,
+    };
+    use crate::route_child::{RouteChild, RouteCommand, RouteOutput};
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::io::{self, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "SUPERLOOP_LANE_NODE_FRAME_ROLE";
+    const ROLE_TEST: &str = "workspace_node::windows_tests::windows_node_frame_role";
+    const SHORT: Duration = Duration::from_millis(300);
+    /// Shorter than the idle role lives, so only a bound ends the wait for it.
+    pub const LONG: Duration = Duration::from_secs(20);
+    pub const IDLE: Duration = Duration::from_secs(120);
+
+    /// One test of this binary as the route's program.
+    ///
+    /// Its standard error carries the frames, because the test runner writes lines of
+    /// its own to standard output.
+    pub fn route(test: &str, variable: &str, role: &str) -> RouteCommand {
+        let kept = ["SystemRoot", "PATH", "TEMP", "TMP"]
+            .into_iter()
+            .filter_map(|name| Some((name.into(), std::env::var_os(name)?)));
+        RouteCommand {
+            program: std::env::current_exe().expect("test executable"),
+            arguments: ["--exact", test, "--nocapture"].map(Into::into).into(),
+            environment: kept.chain([(variable.into(), role.into())]).collect(),
+            directory: std::env::temp_dir(),
+        }
+    }
+
+    /// Child side of the tests in this module.
+    ///
+    /// ´test:unit:windows-node-frame-role´
+    #[test]
+    fn windows_node_frame_role() {
+        let role = std::env::var(ROLE).unwrap_or_default();
+        let mut output = io::stderr();
+        let raw = |length: usize, body: &[u8]| {
+            let length = u32::try_from(length).expect("length");
+            io::stderr()
+                .write_all(&length.to_be_bytes())
+                .expect("length");
+            io::stderr().write_all(body).expect("body");
+        };
+        match role.as_str() {
+            "echo" => {
+                while let Ok(frame) = read_frame(&mut io::stdin()) {
+                    write_frame(&mut output, &frame).expect("echo");
+                }
+            }
+            "idle" => {
+                write_frame(&mut output, &json!("ready")).expect("ready");
+                std::thread::sleep(IDLE);
+            }
+            "trickle" => {
+                write_frame(&mut output, &json!("ready")).expect("ready");
+                raw(4096, b"");
+                for _ in 0..4096 {
+                    output.write_all(b" ").expect("one byte");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            "empty" => raw(0, b""),
+            "oversized" => raw(MAX_FRAME_BYTES + 1, b"{}"),
+            "malformed" => raw(1, b"{"),
+            "truncated" => raw(10, b"{}"),
+            _ => {}
+        }
+    }
+
+    fn start(role: &str) -> (RouteChild, RefCell<super::RouteInput>, RouteOutput) {
+        let mut child = RouteChild::spawn(route(ROLE_TEST, ROLE, role)).expect("route");
+        let input = RefCell::new(child.input.take().expect("input"));
+        let output = child.diagnostics.take().expect("frames");
+        (child, input, output)
+    }
+
+    fn next(output: &mut RouteOutput, limit: Duration) -> io::Result<Value> {
+        read_frame_before(output, Instant::now() + limit, &AtomicBool::new(false))
+    }
+
+    /// The echo would return a byte of a refused frame before the frame that follows.
+    ///
+    /// ´test:unit:windows-node-frames-cross-real-pipes´
+    #[test]
+    fn windows_node_frames_cross_real_pipes() {
+        let (_child, input, mut output) = start("echo");
+        let expired = write_frame_before(&input, &json!("late"), Instant::now())
+            .expect_err("expired deadline");
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+        let oversized = "x".repeat(MAX_FRAME_BYTES);
+        let refused = write_frame_before(&input, &oversized, Instant::now() + LONG)
+            .expect_err("oversized frame");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        for frame in [
+            json!({"type":"start"}),
+            json!({"bytes":"y".repeat(1024 * 1024)}),
+        ] {
+            write_frame_before(&input, &frame, Instant::now() + LONG).expect("frame");
+            assert_eq!(next(&mut output, LONG).expect("echo"), frame);
+        }
+        drop(input);
+        assert_eq!(
+            next(&mut output, LONG).expect_err("closed route").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    /// A deadline per read would let every single byte renew the wait.
+    ///
+    /// ´test:unit:windows-node-frame-deadline-covers-a-trickling-body´
+    #[test]
+    fn windows_node_frame_deadline_covers_a_trickling_body() {
+        let (_child, _input, mut output) = start("trickle");
+        assert_eq!(next(&mut output, LONG).expect("ready"), "ready");
+        let began = Instant::now();
+        let error = next(&mut output, SHORT).expect_err("trickling body");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < LONG);
+    }
+
+    /// ´test:unit:windows-node-frame-stop-ends-a-waiting-read´
+    #[test]
+    fn windows_node_frame_stop_ends_a_waiting_read() {
+        let (_child, _input, mut output) = start("idle");
+        assert_eq!(next(&mut output, LONG).expect("ready"), "ready");
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(SHORT);
+                stop.store(true, Ordering::Release);
+            });
+            read_frame_before(&mut output, began + LONG, &stop).expect_err("stopped read")
+        });
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(began.elapsed() < LONG);
+    }
+
+    /// ´test:unit:windows-node-frame-write-ends-at-a-stalled-reader´
+    #[test]
+    fn windows_node_frame_write_ends_at_a_stalled_reader() {
+        let (_child, input, _output) = start("idle");
+        let write = |frame: &Value| {
+            write_frame_before(&input, frame, Instant::now() + SHORT)
+                .expect_err("no reader")
+                .kind()
+        };
+        assert_eq!(
+            write(&json!("z".repeat(4 * 1024 * 1024))),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(write(&json!("after the gap")), io::ErrorKind::BrokenPipe);
+    }
+
+    /// ´test:unit:windows-node-frame-shape-is-refused-by-kind´
+    #[test]
+    fn windows_node_frame_shape_is_refused_by_kind() {
+        for (role, kind) in [
+            ("empty", io::ErrorKind::InvalidData),
+            ("oversized", io::ErrorKind::InvalidData),
+            ("malformed", io::ErrorKind::InvalidData),
+            ("truncated", io::ErrorKind::UnexpectedEof),
+        ] {
+            let (_child, _input, mut output) = start(role);
+            let error = next(&mut output, LONG).expect_err(role);
+            assert_eq!(error.kind(), kind, "{role}");
+        }
+    }
+}

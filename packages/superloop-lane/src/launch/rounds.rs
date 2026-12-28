@@ -1,24 +1,46 @@
 //! Choose continuation after failed rounds and settle each reply of record.
 
+#[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
+use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[cfg(unix)]
 use nix::fcntl::{RenameFlags, renameat2};
+#[cfg(unix)]
 use nix::unistd::{Gid, Uid, fchown};
 use serde_json::{Value, json};
 
+use super::settle::WORKER_FIELD;
 use super::{
-    LaunchRequest, admission, entry_argv_round, launch_environment, lock_mailbox,
-    lock_run_preparation, persist_settlement_field, publish_reservation, read_reservation,
+    LaunchRequest, entry_argv_round, lock_mailbox, publish_reservation, read_reservation,
     reservation_path,
 };
+#[cfg(unix)]
+use super::{admission, launch_environment, lock_run_preparation, persist_settlement_field};
+use crate::account::{Account, caller};
 use crate::error::LaneError;
+use crate::held::HeldDir;
 use crate::plan::Plan;
+#[cfg(unix)]
 use crate::{build, home};
 
+#[cfg(windows)]
+#[path = "rounds_windows.rs"]
+mod host;
+#[cfg(windows)]
+pub(super) use host::resume;
+#[cfg(windows)]
+use host::{check_step_directory, report_directory, round_evidence_uid, thread_evidence};
+#[cfg(windows)]
+pub(crate) use host::{prepare_round_request, worker_command};
+
+#[cfg(unix)]
 fn round_evidence_uid(plan: &Plan) -> Result<u32, LaneError> {
     if home::private_is_active() {
         crate::plan::loop_uid(&plan.document)
@@ -27,12 +49,14 @@ fn round_evidence_uid(plan: &Plan) -> Result<u32, LaneError> {
     }
 }
 
+#[cfg(unix)]
 fn held_round_directory(path: &Path, loop_uid: u32) -> Result<std::fs::File, LaneError> {
     let root = home::private_runs_path()
         .ok_or_else(|| LaneError::input("verified-prefix", "private runs anchor is absent"))?;
     home::pin_loop_round(&root, path, Uid::effective().as_raw(), loop_uid).map(std::fs::File::from)
 }
 
+#[cfg(unix)]
 fn thread_evidence(
     dir: &Path,
     loop_uid: u32,
@@ -110,7 +134,7 @@ fn thread_evidence(
 fn step_event_thread(
     backend: crate::settings::BoxBackend,
     dir: &Path,
-    loop_uid: u32,
+    loop_uid: Account,
 ) -> Result<String, LaneError> {
     observed_step_thread(backend, dir, loop_uid)?.ok_or_else(|| {
         LaneError::input(
@@ -126,7 +150,7 @@ fn step_event_thread(
 fn observed_step_thread(
     backend: crate::settings::BoxBackend,
     dir: &Path,
-    loop_uid: u32,
+    loop_uid: Account,
 ) -> Result<Option<String>, LaneError> {
     let Some((mut file, size, start)) = thread_evidence(dir, loop_uid)? else {
         return Ok(None);
@@ -413,10 +437,16 @@ fn recorded_step_dir(plan: &Plan, record: &Value, round: &Value) -> Result<PathB
             "round directory differs from row",
         ));
     }
+    check_step_directory(plan, &path, step)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn check_step_directory(plan: &Plan, path: &Path, step: &str) -> Result<(), LaneError> {
     let meta = if home::private_is_active() {
-        held_round_directory(&path, crate::plan::loop_uid(&plan.document)?)?.metadata()
+        held_round_directory(path, crate::plan::loop_uid(&plan.document)?)?.metadata()
     } else {
-        std::fs::symlink_metadata(&path)
+        std::fs::symlink_metadata(path)
     }
     .map_err(|error| LaneError::input("round-directory", format!("{}: {error}", path.display())))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -425,7 +455,22 @@ fn recorded_step_dir(plan: &Plan, record: &Value, round: &Value) -> Result<PathB
             format!("{step} driver directory is not a directory"),
         ));
     }
-    Ok(path)
+    Ok(())
+}
+
+/// Hold the directory of a step for its report, and name the owner that the report needs.
+#[cfg(unix)]
+fn report_directory(directory: &Path) -> Result<(HeldDir, Account), LaneError> {
+    let held = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(directory)
+        .map_err(|error| LaneError::input("round-directory", error.to_string()))?;
+    let owner = held
+        .metadata()
+        .map_err(|error| LaneError::input("round-directory", error.to_string()))?
+        .uid();
+    Ok((held.into(), owner))
 }
 
 fn verified_report(
@@ -437,16 +482,8 @@ fn verified_report(
         .as_str()
         .ok_or_else(|| LaneError::input("round-directory", "round step is absent"))?;
     let directory = recorded_step_dir(plan, record, round)?;
-    let held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(&directory)
-        .map_err(|error| LaneError::input("round-directory", error.to_string()))?;
-    let owner = held
-        .metadata()
-        .map_err(|error| LaneError::input("round-directory", error.to_string()))?
-        .uid();
-    let file = super::driver_report::open_report(&held.into(), owner).map_err(|error| {
+    let (held, owner) = report_directory(&directory)?;
+    let file = super::driver_report::open_report(&held, owner).map_err(|error| {
         LaneError::input("round-directory", format!("{step}: {}", error.detail))
     })?;
     Ok((directory, file))
@@ -590,7 +627,7 @@ pub(super) fn record_step_directory(
         .parent()
         .ok_or_else(|| LaneError::input("round-directory", "runs root is absent"))?;
     let path = reservation_path(root, run);
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, caller())?;
     let mut record = read_reservation(&path)?
         .ok_or_else(|| LaneError::input("round-record", "reservation is absent"))?;
     let round = record["rounds"]
@@ -652,7 +689,7 @@ pub(super) fn recover_step_directory(plan: &Plan, run: &str) -> Result<(), LaneE
 pub(super) fn check_identity(plan: &Plan, record: &Value) -> Result<(), LaneError> {
     if record["plan"]["home"] != plan.home.display().to_string()
         || record["plan"]["driver_dir"] != plan.driver_dir.display().to_string()
-        || record["worker_uid"] != record["plan"]["worker_uid"]
+        || super::settle::worker_differs(record)
     {
         return Err(LaneError::input(
             "round-home",
@@ -711,8 +748,10 @@ pub(super) fn check_identity(plan: &Plan, record: &Value) -> Result<(), LaneErro
     Ok(())
 }
 
+#[cfg(unix)]
 type InspectionSelection<'a> = (&'a Path, Option<(&'a str, u64)>, Option<&'a str>);
 
+#[cfg(unix)]
 /// Parse the operation body before receiving round inspection custody.
 /// # Errors
 /// Refuses an incomplete vector, relative home or malformed round evidence selection.
@@ -778,6 +817,7 @@ pub(super) fn parse_private_inspect(args: &[String]) -> Result<InspectionSelecti
     Ok((home, evidence, rollback_nonce))
 }
 
+#[cfg(unix)]
 /// Check the driver thread from the namespace that owns the protected directory.
 ///
 /// # Errors
@@ -792,6 +832,7 @@ pub fn private_inspect(
     private_inspect_action(owner_home, loop_name, run, evidence, None)
 }
 
+#[cfg(unix)]
 pub(crate) fn private_inspect_action(
     owner_home: &Path,
     loop_name: &str,
@@ -811,6 +852,7 @@ pub(crate) fn private_inspect_action(
     inspect_current_round(owner_home, loop_name, run, evidence)
 }
 
+#[cfg(unix)]
 pub(super) fn inspect_current_round(
     owner_home: &Path,
     loop_name: &str,
@@ -833,30 +875,47 @@ pub(super) fn inspect_current_round(
     inspect_loaded_round(&plan, &record, evidence)
 }
 
+#[cfg(unix)]
 fn inspection_record(root: &Path, run: &str) -> Result<Value, LaneError> {
     read_reservation(&reservation_path(root, run))?
         .ok_or_else(|| LaneError::input("round-record", "reservation is absent"))
 }
 
+/// Compare the round to record with the active round of a preparing reservation.
+fn check_round_evidence(record: &Value, step: &str, budget: u64) -> Result<(), LaneError> {
+    super::letters::valid_step(step)?;
+    if record["phase"] != "preparing"
+        || record["active_round"] != step
+        || record["rounds"]
+            .as_array()
+            .and_then(|rounds| rounds.last())
+            .is_none_or(|round| round["budget_seconds"] != budget)
+    {
+        return Err(LaneError::input(
+            "round-evidence",
+            "round step or budget differs from the reservation",
+        ));
+    }
+    Ok(())
+}
+
+/// Look for the vendor's files of the thread that a failed round could resume.
+fn choice_thread_files(plan: &Plan, record: &Value) -> Result<Value, LaneError> {
+    if failed_continuation(record) {
+        super::thread_files::inspect(plan, recorded_choice_thread(record).as_str())
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+#[cfg(unix)]
 fn inspect_loaded_round(
     plan: &Plan,
     record: &Value,
     evidence: Option<(&str, u64)>,
 ) -> Result<Value, LaneError> {
     if let Some((step, budget)) = evidence {
-        super::letters::valid_step(step)?;
-        if record["phase"] != "preparing"
-            || record["active_round"] != step
-            || record["rounds"]
-                .as_array()
-                .and_then(|rounds| rounds.last())
-                .is_none_or(|round| round["budget_seconds"] != budget)
-        {
-            return Err(LaneError::input(
-                "round-evidence",
-                "round step or budget differs from the reservation",
-            ));
-        }
+        check_round_evidence(record, step, budget)?;
         let loop_uid = crate::plan::loop_uid(&plan.document)?;
         let (runs_root, runtime_dir) =
             super::pin_runtime_dir(&plan.driver_dir, Uid::effective().as_raw(), loop_uid)?;
@@ -876,17 +935,13 @@ fn inspect_loaded_round(
         super::publish_client_environment_named(&runtime_dir, loop_uid, &bytes, temporary)?;
         request.publish()?;
     }
-    let thread_files = if failed_continuation(record) {
-        super::thread_files::inspect(plan, recorded_choice_thread(record).as_str())?
-    } else {
-        Value::Null
-    };
+    let thread_files = choice_thread_files(plan, record)?;
     Ok(
         json!({"schema":1,"command":"inspect-round","thread_files":thread_files,"thread_id":record["thread_id"],"home":plan.home,"worker_uid":record["worker_uid"]}),
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn publish_round_request(
     plan: &Plan,
     record: &Value,
@@ -905,11 +960,22 @@ fn request_text(plan: &Plan, record: &Value, step: &str, budget: u64) -> Result<
         })?;
     Ok(json!({
         "schema":1,"step":step,"budget_seconds":budget,"mail":binding,
-        "thread_id":if fresh_thread_round(record) { Value::Null } else { record["thread_id"].clone() },"home":plan.home,"worker_uid":record["worker_uid"]
+        "thread_id":if fresh_thread_round(record) { Value::Null } else { record["thread_id"].clone() },"home":plan.home,(WORKER_FIELD):record[WORKER_FIELD]
     })
     .to_string())
 }
 
+/// The final name of a round request and the name under which it is written.
+fn request_names(record: &Value, step: &str) -> Result<[String; 2], LaneError> {
+    let temporary = if record.get("round_rollback").is_some() {
+        format!(".round-launch-{step}-{}.tmp", rollback::nonce(record)?)
+    } else {
+        format!(".round-launch-{step}-{}.tmp", std::process::id())
+    };
+    Ok([format!("round-launch-{step}.json"), temporary])
+}
+
+#[cfg(unix)]
 fn prepare_round_request(
     plan: &Plan,
     record: &Value,
@@ -933,12 +999,7 @@ fn prepare_round_request(
     let parent = directory
         .metadata()
         .map_err(|error| LaneError::operation("round-evidence", error.to_string()))?;
-    let name = format!("round-launch-{step}.json");
-    let temporary = if record.get("round_rollback").is_some() {
-        format!(".round-launch-{step}-{}.tmp", rollback::nonce(record)?)
-    } else {
-        format!(".round-launch-{step}-{}.tmp", std::process::id())
-    };
+    let [name, temporary] = request_names(record, step)?;
     let path = plan.driver_dir.join(&temporary);
     let body = request_text(plan, record, step, budget)?;
     for leaf in [&name, &temporary] {
@@ -967,6 +1028,7 @@ fn prepare_round_request(
     })
 }
 
+#[cfg(unix)]
 struct PreparedRoundRequest {
     directory: std::fs::File,
     name: String,
@@ -976,6 +1038,7 @@ struct PreparedRoundRequest {
     bytes: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl PreparedRoundRequest {
     fn publish(self) -> Result<(), LaneError> {
         let Self {
@@ -1076,7 +1139,7 @@ pub(super) fn record_settlement_with_recovery(
         .parent()
         .ok_or_else(|| LaneError::input("round-record", "runs root is absent"))?;
     let path = reservation_path(root, run);
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, caller())?;
     let mut record = read_reservation(&path)?
         .ok_or_else(|| LaneError::input("round-record", "reservation is absent"))?;
     let step = record["active_round"]
@@ -1215,7 +1278,7 @@ pub(super) fn record_failed_settlement(
         .parent()
         .ok_or_else(|| LaneError::input("round-record", "runs root is absent"))?;
     let path = reservation_path(root, run);
-    let _mailbox = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _mailbox = lock_mailbox(root, run, caller())?;
     let mut record = read_reservation(&path)?
         .ok_or_else(|| LaneError::input("round-record", "reservation is absent"))?;
     let snapshot = record["rounds"]
@@ -1385,6 +1448,7 @@ pub(crate) fn preflight_record(
     Ok(next)
 }
 
+#[cfg(unix)]
 /// Validate publication inputs against the prospective reservation only.
 pub(crate) fn validate_preflight_record(
     owner_home: &Path,
@@ -1406,6 +1470,7 @@ pub(crate) fn validate_preflight_record(
     Ok(())
 }
 
+#[cfg(unix)]
 /// Preview or run the next round, honoring explicit failed-round thread choices.
 ///
 /// # Errors
@@ -1454,7 +1519,7 @@ pub(super) fn interrupted_round(record: &Value, step: &str) -> bool {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume_with_evidence(
     owner_home: &Path,
@@ -1482,6 +1547,7 @@ pub(super) fn resume_with_evidence(
     )
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn resume_with_program(
     owner_home: &Path,
@@ -1793,21 +1859,7 @@ fn resume_with_program(
             ));
         }
         let next_round = continuation_round(&saved, request, &prior_dir, entry)?;
-        saved["phase"] = json!("preparing");
-        saved["active_round"] = json!(step);
-        saved["letter_source"] = json!(super::steering::evidence(&plan, step));
-        saved["rounds"]
-            .as_array_mut()
-            .ok_or_else(|| LaneError::input("round-record", "rounds are absent"))?
-            .push(next_round);
-        saved["launcher_pid"] = json!(std::process::id());
-        saved["launcher_start"] =
-            json!(crate::container_helper::process_start(std::process::id())?);
-        if !cfg!(test) {
-            saved["run_scope"] = super::reaping::current_scope(&request.loop_name)?;
-        }
-        clear_round_evidence(&mut saved)?;
-        saved["helper_spawn_state"] = json!("not-started");
+        begin_round(&mut saved, &plan, &request.loop_name, step, next_round)?;
         let request_bytes = format!("{}\n", request_text(&plan, &saved, step, request.budget)?);
         let nonce = rollback::prepare(&mut saved, &before, &request_bytes)?;
         rollback::snapshot_sockets(&mut saved, &plan)?;
@@ -1996,44 +2048,21 @@ fn resume_with_program(
             Clone::clone,
         ),
     )?;
-    let (round_dir, thread, publication) = {
-        let _mailbox = lock_mailbox(&root, &request.run, caller)?;
-        let mut saved = read_reservation(&path)?
-            .ok_or_else(|| LaneError::input("round-record", "reservation vanished"))?;
-        let success = result.is_ok()
-            && step_directory.is_ok()
-            && settlement.is_ok()
-            && reaping
-                .as_ref()
-                .is_ok_and(|report| super::reaping::reaping_verdict(report).is_ok());
-        if !success {
-            let round = saved["rounds"]
-                .as_array_mut()
-                .and_then(|rounds| rounds.last_mut())
-                .ok_or_else(|| LaneError::input("round-record", "active round is absent"))?;
-            round["phase"] = json!("failed");
-            if round["settlement_error"].is_null()
-                && let Err(error) = &settlement
-            {
-                round["settlement_error"] = json!(error.line());
-            }
-            if let Some(line) = reaping.as_ref().err().map(LaneError::line).or_else(|| {
-                reaping.as_ref().ok().and_then(|report| {
-                    super::reaping::reaping_verdict(report)
-                        .err()
-                        .map(|error| error.line())
-                })
-            }) {
-                round["settlement_error"] = json!(line);
-            }
-        }
-        saved["phase"] = json!(if success { "settled" } else { "failed" });
-        let round_dir = super::report::round_dir(&plan, &saved, Some(step))?;
-        publish_reservation(&path, &saved)?;
-        (round_dir, saved["thread_id"].clone(), saved)
+    let ended = EndedRound {
+        request,
+        step,
+        root: &root,
+        runs: &verified_runs,
+        letter: &letter_name,
+        began,
+        driver: result,
+        directory: step_directory,
+        settlement,
+        reaping,
     };
+    let (round_dir, publication) = ended.publish(&plan, &path)?;
     let mut report_publication = publication.clone();
-    if settlement.as_ref().err().is_some_and(|error| {
+    if ended.settlement.as_ref().err().is_some_and(|error| {
         error
             .line()
             .contains(super::steering::MISSING_REPLY_BINDING)
@@ -2064,57 +2093,164 @@ fn resume_with_program(
         })
         .unwrap_or_else(|error| json!({"error":error.line()}));
     }
-    let report: Result<Value, LaneError> = (|| {
-        let settlement_report = super::report::settlement_result(
-            &settlement,
-            &request.loop_name,
-            &request.run,
-            step,
-            &report_publication,
-        )?;
-        let driver_report = result.as_ref().map_or_else(LaneError::line, Clone::clone);
-        let publication = super::report::credential_publication(&publication)?;
-        Ok(
-            json!({"schema":1,"command":"launch","dry_run":false,"round":step,"round_dir":round_dir,"budget_seconds":request.budget,"letter":letter_name,"letter_reconciliation":letter_reconciliation,"thread_id":thread,"model_request":record.get("model_request"),"driver_report":driver_report,"settlement":settlement_report,"credential_publication":publication,"wall_seconds":began.elapsed().as_secs_f64()}),
-        )
-    })();
-    let report = if settlement.is_err() {
-        let report = report?;
-        super::report::finish_with_fallback(
-            &verified_runs,
-            &request.run,
-            Some(step),
-            report.clone(),
-            on_failure,
-        )?;
-        Ok(report)
-    } else {
-        report
-    };
-    step_directory?;
-    super::reaping::reaping_verdict(&reaping?)?;
-    if let Err(settlement_error) = settlement {
-        let error = result.err().unwrap_or(settlement_error);
-        return Err(super::report::reported_refusal(
-            error,
-            &report?,
-            &root,
-            &request.loop_name,
-            &request.run,
-            Some(step),
-        ));
-    }
-    result?;
-    super::report::finish_with_fallback(
-        &verified_runs,
-        &request.run,
-        Some(step),
-        report?,
-        on_failure,
-    )
+    ended.finish(&round_dir, &publication, &report_publication, on_failure)
 }
 
-fn record_helper_parent(path: &Path, pid: u32, start: u64) -> Result<(), LaneError> {
+/// The parts of an executed round before its reservation closes.
+struct EndedRound<'a> {
+    request: &'a LaunchRequest,
+    step: &'a str,
+    root: &'a Path,
+    runs: &'a HeldDir,
+    letter: &'a str,
+    began: Instant,
+    driver: Result<String, LaneError>,
+    directory: Result<(), LaneError>,
+    settlement: Result<String, LaneError>,
+    reaping: Result<Value, LaneError>,
+}
+
+impl EndedRound<'_> {
+    /// Close the reservation, and return the directory of the round and the closed record.
+    fn publish(&self, plan: &Plan, path: &Path) -> Result<(String, Value), LaneError> {
+        let _mailbox = lock_mailbox(self.root, &self.request.run, caller())?;
+        let mut saved = read_reservation(path)?
+            .ok_or_else(|| LaneError::input("round-record", "reservation vanished"))?;
+        let success = self.driver.is_ok()
+            && self.directory.is_ok()
+            && self.settlement.is_ok()
+            && self
+                .reaping
+                .as_ref()
+                .is_ok_and(|report| super::reaping::reaping_verdict(report).is_ok());
+        if !success {
+            let round = saved["rounds"]
+                .as_array_mut()
+                .and_then(|rounds| rounds.last_mut())
+                .ok_or_else(|| LaneError::input("round-record", "active round is absent"))?;
+            round["phase"] = json!("failed");
+            if round["settlement_error"].is_null()
+                && let Err(error) = &self.settlement
+            {
+                round["settlement_error"] = json!(error.line());
+            }
+            if let Some(line) = self
+                .reaping
+                .as_ref()
+                .err()
+                .map(LaneError::line)
+                .or_else(|| {
+                    self.reaping.as_ref().ok().and_then(|report| {
+                        super::reaping::reaping_verdict(report)
+                            .err()
+                            .map(|error| error.line())
+                    })
+                })
+            {
+                round["settlement_error"] = json!(line);
+            }
+        }
+        saved["phase"] = json!(if success { "settled" } else { "failed" });
+        let round_dir = super::report::round_dir(plan, &saved, Some(self.step))?;
+        publish_reservation(path, &saved)?;
+        Ok((round_dir, saved))
+    }
+
+    /// Publish the launch report, or return the first refusal of the round.
+    fn finish(
+        self,
+        round_dir: &str,
+        publication: &Value,
+        report_publication: &Value,
+        on_failure: &mut dyn FnMut(&Value),
+    ) -> Result<Value, LaneError> {
+        let thread = &publication["thread_id"];
+        let model_request = publication.get("model_request");
+        let report: Result<Value, LaneError> = (|| {
+            let settlement_report = super::report::settlement_result(
+                &self.settlement,
+                &self.request.loop_name,
+                &self.request.run,
+                self.step,
+                report_publication,
+            )?;
+            let driver_report = self
+                .driver
+                .as_ref()
+                .map_or_else(LaneError::line, Clone::clone);
+            let publication = super::report::credential_publication(publication)?;
+            Ok(
+                json!({"schema":1,"command":"launch","dry_run":false,"round":self.step,"round_dir":round_dir,"budget_seconds":self.request.budget,"letter":self.letter,"letter_reconciliation":[],"thread_id":thread,"model_request":model_request,"driver_report":driver_report,"settlement":settlement_report,"credential_publication":publication,"wall_seconds":self.began.elapsed().as_secs_f64()}),
+            )
+        })();
+        let report = if self.settlement.is_err() {
+            let report = report?;
+            super::report::finish_with_fallback(
+                self.runs,
+                &self.request.run,
+                Some(self.step),
+                report.clone(),
+                on_failure,
+            )?;
+            Ok(report)
+        } else {
+            report
+        };
+        self.directory?;
+        super::reaping::reaping_verdict(&self.reaping?)?;
+        if let Err(settlement_error) = self.settlement {
+            let error = self.driver.err().unwrap_or(settlement_error);
+            return Err(super::report::reported_refusal(
+                error,
+                &report?,
+                self.root,
+                &self.request.loop_name,
+                &self.request.run,
+                Some(self.step),
+            ));
+        }
+        self.driver?;
+        super::report::finish_with_fallback(
+            self.runs,
+            &self.request.run,
+            Some(self.step),
+            report?,
+            on_failure,
+        )
+    }
+}
+
+/// Turn a settled reservation into the preparing one of its next round.
+fn begin_round(
+    saved: &mut Value,
+    plan: &Plan,
+    loop_name: &str,
+    step: &str,
+    next_round: Value,
+) -> Result<(), LaneError> {
+    saved["phase"] = json!("preparing");
+    saved["active_round"] = json!(step);
+    saved["letter_source"] = json!(super::steering::evidence(plan, step));
+    saved["rounds"]
+        .as_array_mut()
+        .ok_or_else(|| LaneError::input("round-record", "rounds are absent"))?
+        .push(next_round);
+    let own = std::process::id();
+    saved["launcher_pid"] = json!(own);
+    #[cfg(unix)]
+    let start = crate::container_helper::process_start(own)?;
+    #[cfg(windows)]
+    let start = super::launch_process_start(own)?;
+    saved["launcher_start"] = json!(start);
+    if !cfg!(test) {
+        saved["run_scope"] = super::reaping::current_scope(loop_name)?;
+    }
+    clear_round_evidence(saved)?;
+    saved["helper_spawn_state"] = json!("not-started");
+    Ok(())
+}
+
+pub(crate) fn record_helper_parent(path: &Path, pid: u32, start: u64) -> Result<(), LaneError> {
     let root = path
         .parent()
         .ok_or_else(|| LaneError::input("helper-start", "root absent"))?;
@@ -2124,7 +2260,7 @@ fn record_helper_parent(path: &Path, pid: u32, start: u64) -> Result<(), LaneErr
         .and_then(|s| s.strip_prefix(".reservation-"))
         .and_then(|s| s.strip_suffix(".json"))
         .ok_or_else(|| LaneError::input("helper-start", "reservation name differs"))?;
-    let _lock = lock_mailbox(root, run, Uid::effective().as_raw())?;
+    let _lock = lock_mailbox(root, run, caller())?;
     let mut saved = read_reservation(path)?.ok_or_else(|| {
         LaneError::input(
             "helper-start",
@@ -2141,10 +2277,41 @@ fn record_helper_parent(path: &Path, pid: u32, start: u64) -> Result<(), LaneErr
 pub(crate) mod rollback {
     use super::*;
     use std::fmt::Write as _;
-    use std::os::fd::OwnedFd;
+
+    /// What shows that the processes of a failed attempt are gone.
+    #[cfg(unix)]
+    type Receipts<'a> = (&'a build::LiveChild, &'a build::LiveChild);
+    /// What shows that the processes of a failed attempt are gone.
+    #[cfg(windows)]
+    type Receipts<'a> = &'a super::host::HelperReceipt;
+
+    #[cfg(unix)]
+    fn absent(receipts: Receipts<'_>) -> bool {
+        receipts.0.absent() && receipts.1.absent()
+    }
+
+    #[cfg(windows)]
+    fn absent(receipts: Receipts<'_>) -> bool {
+        receipts.absent()
+    }
+
+    #[cfg(unix)]
+    fn random_bytes() -> Result<[u8; 32], LaneError> {
+        let mut random = [0_u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut random))
+            .map_err(refusal)?;
+        Ok(random)
+    }
+
+    #[cfg(windows)]
+    fn random_bytes() -> Result<[u8; 32], LaneError> {
+        superloop_cli_common::platform::process::random_bytes()
+            .map_err(|error| refusal(crate::host_refusal::detail(&error)))
+    }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn refusal(detail: impl ToString) -> LaneError {
+    pub(super) fn refusal(detail: impl ToString) -> LaneError {
         LaneError::operation("round-rollback", detail.to_string())
     }
     pub(super) enum Publication {
@@ -2200,10 +2367,7 @@ pub(crate) mod rollback {
         before: &[u8],
         request: &str,
     ) -> Result<String, LaneError> {
-        let mut random = [0_u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(&mut random))
-            .map_err(refusal)?;
+        let random = random_bytes()?;
         let mut nonce = String::with_capacity(64);
         for byte in random {
             let _written = write!(nonce, "{byte:02x}");
@@ -2226,7 +2390,7 @@ pub(crate) mod rollback {
         }
         Ok(nonce)
     }
-    fn before(record: &Value, expected: &str) -> Result<Vec<u8>, LaneError> {
+    pub(super) fn before(record: &Value, expected: &str) -> Result<Vec<u8>, LaneError> {
         if nonce(record)? != expected || record["round_rollback"]["schema"] != 1 {
             return Err(refusal("attempt differs"));
         }
@@ -2251,7 +2415,7 @@ pub(crate) mod rollback {
         if prior["phase"] != "settled"
             || prior["loop"] != record["loop"]
             || prior["run"] != record["run"]
-            || prior["worker_uid"] != record["worker_uid"]
+            || prior[WORKER_FIELD] != record[WORKER_FIELD]
         {
             return Err(refusal("before-image identity or phase differs"));
         }
@@ -2265,7 +2429,7 @@ pub(crate) mod rollback {
         let run = record["run"]
             .as_str()
             .ok_or_else(|| refusal("run absent"))?;
-        let _lock = lock_mailbox(root, run, Uid::effective().as_raw())?;
+        let _lock = lock_mailbox(root, run, caller())?;
         let mut record = read_reservation(path)?.ok_or_else(|| refusal("reservation absent"))?;
         let _before = before(&record, expected)?;
         record["dispatch_intent"] = json!({"nonce":expected});
@@ -2279,7 +2443,7 @@ pub(crate) mod rollback {
         let run = record["run"]
             .as_str()
             .ok_or_else(|| refusal("run absent"))?;
-        let _lock = lock_mailbox(root, run, Uid::effective().as_raw())?;
+        let _lock = lock_mailbox(root, run, caller())?;
         let mut record = read_reservation(path)?.ok_or_else(|| refusal("reservation absent"))?;
         if record["dispatch_intent"]["nonce"] != expected
             || record["driver_entry_pid"].as_u64().is_none()
@@ -2293,6 +2457,7 @@ pub(crate) mod rollback {
         fields.remove("dispatch_intent");
         publish_reservation(path, &record)
     }
+    #[cfg(unix)]
     pub fn sockets(path: &Path, identities: Value) -> Result<(), LaneError> {
         let record = read_reservation(path)?.ok_or_else(|| refusal("reservation absent"))?;
         if record.get("round_rollback").is_none() {
@@ -2316,12 +2481,12 @@ pub(crate) mod rollback {
         record["round_rollback"]["sockets"] = identities;
         publish_reservation(path, &record)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn finish(
         primary: LaneError,
         path: &Path,
         expected: &str,
-        receipts: (&build::LiveChild, &build::LiveChild),
+        receipts: Receipts<'_>,
         cleanup: impl FnOnce() -> Result<(), LaneError>,
     ) -> LaneError {
         let root = std::fs::File::open(path.parent().expect("root"))
@@ -2330,12 +2495,12 @@ pub(crate) mod rollback {
         finish_at(primary, path, expected, receipts, &root, cleanup)
     }
 
-    fn finish_at(
+    pub(super) fn finish_at(
         mut primary: LaneError,
         path: &Path,
         expected: &str,
-        receipts: (&build::LiveChild, &build::LiveChild),
-        held: &OwnedFd,
+        receipts: Receipts<'_>,
+        held: &HeldDir,
         cleanup: impl FnOnce() -> Result<(), LaneError>,
     ) -> LaneError {
         let result = restore(path, expected, receipts, &primary.line(), held, cleanup);
@@ -2353,7 +2518,7 @@ pub(crate) mod rollback {
         path: &Path,
         expected: &str,
         reason: &str,
-        held: &OwnedFd,
+        held: &HeldDir,
     ) -> Result<(), LaneError> {
         let run = path
             .file_name()
@@ -2372,14 +2537,14 @@ pub(crate) mod rollback {
     fn restore(
         path: &Path,
         expected: &str,
-        receipts: (&build::LiveChild, &build::LiveChild),
+        receipts: Receipts<'_>,
         reason: &str,
-        held: &OwnedFd,
+        held: &HeldDir,
         cleanup: impl FnOnce() -> Result<(), LaneError>,
     ) -> Result<(), LaneError> {
         // Record the primary refusal even when absence or the embedded record refuses.
         refusal_evidence(path, expected, reason, held)?;
-        if !receipts.0.absent() || !receipts.1.absent() {
+        if !absent(receipts) {
             return Err(refusal("process-absence"));
         }
         let record = read_reservation(path)?.ok_or_else(|| refusal("reservation absent"))?;
@@ -2391,28 +2556,30 @@ pub(crate) mod rollback {
             .as_str()
             .ok_or_else(|| refusal("run absent"))?;
         cleanup()?;
-        let _lock = lock_mailbox(root, run, Uid::effective().as_raw())?;
+        let _lock = lock_mailbox(root, run, caller())?;
         let current = read_reservation(path)?.ok_or_else(|| refusal("reservation absent"))?;
         if before(&current, expected)? != bytes {
             return Err(refusal("before-image changed"));
         }
-        if !receipts.0.absent() || !receipts.1.absent() {
+        if !absent(receipts) {
             return Err(refusal("process-absence"));
         }
         super::super::publish_reservation_bytes_at(path, &bytes, None, Some(held))
     }
 
+    #[cfg(unix)]
     pub(super) struct Host<'a> {
         pub(super) path: &'a Path,
         pub(super) nonce: &'a str,
         pub(super) program: &'a Path,
         pub(super) environment: &'a std::collections::BTreeMap<String, String>,
         pub(super) owner_home: &'a Path,
-        pub(super) home: &'a OwnedFd,
+        pub(super) home: &'a HeldDir,
         pub(super) root: &'a Path,
-        pub(super) runs: &'a OwnedFd,
+        pub(super) runs: &'a HeldDir,
         pub(super) argv: Vec<String>,
     }
+    #[cfg(unix)]
     impl Host<'_> {
         fn quiescent(&self) -> Result<(), LaneError> {
             let record =
@@ -2435,11 +2602,7 @@ pub(crate) mod rollback {
             let _scope = super::super::reaping::retirement_scope(&record)?;
             Ok(())
         }
-        pub(super) fn refuse(
-            &self,
-            error: LaneError,
-            receipts: (&build::LiveChild, &build::LiveChild),
-        ) -> LaneError {
+        pub(super) fn refuse(&self, error: LaneError, receipts: Receipts<'_>) -> LaneError {
             finish_at(error, self.path, self.nonce, receipts, self.runs, || {
                 self.quiescent()?;
                 let mut receipt = build::LiveChild::default();
@@ -2464,6 +2627,7 @@ pub(crate) mod rollback {
             })
         }
     }
+    #[cfg(unix)]
     pub(super) fn snapshot_sockets(record: &mut Value, plan: &Plan) -> Result<(), LaneError> {
         let mut rows = Vec::new();
         for path in [
@@ -2482,6 +2646,7 @@ pub(crate) mod rollback {
         record["round_rollback"]["sockets_before"] = json!(rows);
         Ok(())
     }
+    #[cfg(unix)]
     fn check_unowned_sockets(record: &Value, root: &Path, driver: &Path) -> Result<(), LaneError> {
         let original = record["round_rollback"]["sockets_before"]
             .as_array()
@@ -2516,11 +2681,13 @@ pub(crate) mod rollback {
         Ok(())
     }
 
+    #[cfg(unix)]
     struct Leaf {
         directory: std::fs::File,
         name: String,
         identity: (u64, u64),
     }
+    #[cfg(unix)]
     fn request_leaf(
         directory: &std::fs::File,
         name: String,
@@ -2563,6 +2730,7 @@ pub(crate) mod rollback {
             identity: (meta.dev(), meta.ino()),
         }))
     }
+    #[cfg(unix)]
     impl Leaf {
         fn remove(self) -> Result<(), LaneError> {
             let stat = nix::sys::stat::fstatat(
@@ -2583,6 +2751,7 @@ pub(crate) mod rollback {
             self.directory.sync_all().map_err(refusal)
         }
     }
+    #[cfg(unix)]
     pub(super) fn private_cleanup(
         loop_name: &str,
         run: &str,
@@ -2687,7 +2856,7 @@ pub(crate) mod rollback {
         nix::unistd::fsync(&root_directory).map_err(refusal)?;
         Ok(json!({"schema":1,"state":"cleaned","nonce":expected}))
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use std::fs;
@@ -3290,7 +3459,7 @@ pub(crate) mod rollback {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{
         check_identity, ensure_not_rotated, entry_argv_round, inspect_loaded_round,
@@ -3303,54 +3472,6 @@ mod tests {
     use std::io::Write as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
-
-    /// ´test:unit:awaiting-round-recovery-requires-completed-driver´
-    #[test]
-    fn awaiting_round_recovery_requires_completed_driver() {
-        let good = json!({"phase":"started","active_round":"review",
-            "driver_end":{"state":"completed","successful":true},
-            "rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"settled"},
-                {"reply_designation":{"state":"unmeasured"},"step":"review","phase":"awaiting-settlement"}]});
-        assert!(super::interrupted_round(&good, "review"));
-        for end in [
-            serde_json::Value::Null,
-            json!({"state":"running"}),
-            json!({"state":"not-started"}),
-        ] {
-            let mut record = good.clone();
-            record["driver_end"] = end;
-            assert!(!super::interrupted_round(&record, "review"), "{record}");
-        }
-        let mut record = good.clone();
-        record["driver_end"]["successful"] = json!(false);
-        assert!(
-            !super::interrupted_round(&record, "review"),
-            "unsuccessful driver is not the stop race"
-        );
-        record["driver_end"]["successful"] = serde_json::Value::Null;
-        assert!(
-            !super::interrupted_round(&record, "review"),
-            "driver success must be recorded"
-        );
-        record = good.clone();
-        record["helper_end"] = json!({"state":"completed","successful":false});
-        assert!(
-            !super::interrupted_round(&record, "review"),
-            "unsuccessful helper is not the stop race"
-        );
-        record["helper_end"]["successful"] = json!(true);
-        assert!(super::interrupted_round(&record, "review"));
-        assert!(!super::interrupted_round(&good, "other"));
-        record["phase"] = json!("settled");
-        assert!(!super::interrupted_round(&record, "review"));
-        record = good;
-        record["active_round"] = json!("dispatch");
-        record["rounds"] = json!([{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"awaiting-settlement"}]);
-        assert!(
-            !super::interrupted_round(&record, "dispatch"),
-            "first dispatch uses its own recovery"
-        );
-    }
 
     fn client_environment_fixture() -> (tempfile::TempDir, Plan) {
         let fixture = tempfile::tempdir().expect("fixture");
@@ -4901,6 +5022,54 @@ mod choice_tests {
             "mail":[{"step":"review","inbox_name":"alpha.2026-01-01T00:00:00.000Z.letter","evidence_digest":"a".repeat(64)}]})
     }
 
+    /// ´test:unit:awaiting-round-recovery-requires-completed-driver´
+    #[test]
+    fn awaiting_round_recovery_requires_completed_driver() {
+        let good = json!({"phase":"started","active_round":"review",
+            "driver_end":{"state":"completed","successful":true},
+            "rounds":[{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"settled"},
+                {"reply_designation":{"state":"unmeasured"},"step":"review","phase":"awaiting-settlement"}]});
+        assert!(super::interrupted_round(&good, "review"));
+        for end in [
+            serde_json::Value::Null,
+            json!({"state":"running"}),
+            json!({"state":"not-started"}),
+        ] {
+            let mut record = good.clone();
+            record["driver_end"] = end;
+            assert!(!super::interrupted_round(&record, "review"), "{record}");
+        }
+        let mut record = good.clone();
+        record["driver_end"]["successful"] = json!(false);
+        assert!(
+            !super::interrupted_round(&record, "review"),
+            "unsuccessful driver is not the stop race"
+        );
+        record["driver_end"]["successful"] = serde_json::Value::Null;
+        assert!(
+            !super::interrupted_round(&record, "review"),
+            "driver success must be recorded"
+        );
+        record = good.clone();
+        record["helper_end"] = json!({"state":"completed","successful":false});
+        assert!(
+            !super::interrupted_round(&record, "review"),
+            "unsuccessful helper is not the stop race"
+        );
+        record["helper_end"]["successful"] = json!(true);
+        assert!(super::interrupted_round(&record, "review"));
+        assert!(!super::interrupted_round(&good, "other"));
+        record["phase"] = json!("settled");
+        assert!(!super::interrupted_round(&record, "review"));
+        record = good;
+        record["active_round"] = json!("dispatch");
+        record["rounds"] = json!([{"reply_designation":{"state":"unmeasured"},"step":"dispatch","phase":"awaiting-settlement"}]);
+        assert!(
+            !super::interrupted_round(&record, "dispatch"),
+            "first dispatch uses its own recovery"
+        );
+    }
+
     /// Every finalized failed outcome needs the loop's choice, with absence explicit.
     ///
     /// # Panics
@@ -5002,6 +5171,7 @@ mod choice_tests {
     /// # Panics
     /// Panics if settlement uses a prior thread or changes it without a start event.
     /// ´test:unit:failed-round-fresh-thread-changes-only-with-own-start´
+    #[cfg(unix)]
     #[test]
     fn failed_round_fresh_thread_changes_only_with_own_start() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5160,3 +5330,7 @@ mod choice_tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "rounds_windows_tests.rs"]
+mod windows_tests;

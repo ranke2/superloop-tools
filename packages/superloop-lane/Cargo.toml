@@ -13,25 +13,30 @@ tier = 2
 release-group = "lane"
 
 [dependencies]
-superloop-machine-output.workspace = true
-tracing = { workspace = true }
 execute-command.workspace = true
-superloop-cli-common.workspace = true
-libc.workspace = true
 lane-lifecycle.workspace = true
 loop-home.workspace = true
 request-core.workspace = true
-nix.workspace = true
+sha2.workspace = true
+superloop-cli-common.workspace = true
+superloop-machine-output.workspace = true
+toml.workspace = true
+tracing = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix.workspace = true
 tempfile.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+execute-command.workspace = true
+request-core.workspace = true
+tempfile.workspace = true
 superloop-test-support.workspace = true
 
 [[bin]]

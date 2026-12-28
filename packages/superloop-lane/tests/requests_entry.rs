@@ -1,5 +1,7 @@
 //! Common requests through the production command and separately built helper.
 
+#![cfg(unix)]
+
 #[path = "support/temporary_root.rs"]
 mod temporary_root;
 

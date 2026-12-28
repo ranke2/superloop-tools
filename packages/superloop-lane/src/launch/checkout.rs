@@ -1,31 +1,62 @@
 //! Prepare a clean owner-controlled checkout from one complete preserved checkpoint.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    BTreeMap, LaneError, MAX_RESERVATION_BYTES, Path, PathBuf, Plan, Value, build, checkpoint,
+    json, lock_mailbox, valid_run_name,
+};
+use crate::account::{Account, caller};
+use crate::held::HeldDir;
+#[cfg(windows)]
+use crate::home;
+#[cfg(windows)]
+use crate::host_refusal::{detail, refused};
+#[cfg(windows)]
+use crate::pinned::{private_policy, trusted};
+#[cfg(unix)]
 use nix::sys::memfd::{MFdFlags, memfd_create};
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::io::{Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
+#[cfg(unix)]
 use std::path::Component;
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(windows)]
+use superloop_cli_common::platform::access::{
+    create_dir_with, verify_exact, verify_only_trusted_can_replace,
+};
+#[cfg(windows)]
+use superloop_cli_common::platform::dir::{Access, Dir, DirError, FileIdentity, Kind, identity};
+#[cfg(windows)]
+use superloop_cli_common::platform::publish::{self, Existing};
 
 const LANE_GIT_NAME: &str = "Lane Worker";
 const LANE_GIT_EMAIL: &str = "worker@invalid";
 static NEXT_PUBLICATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static FAIL_PUBLICATION_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_AFTER_OPEN_ONCE: std::cell::Cell<Option<PublicationFault>> = const { std::cell::Cell::new(None) };
     static FAIL_UNLINK_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PublicationFault {
     Write,
     Rename,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CheckoutRequest {
     pub loop_name: String,
     pub run: String,
@@ -177,6 +208,7 @@ impl CheckoutRequest {
     }
 }
 
+#[cfg(unix)]
 fn plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -186,6 +218,12 @@ fn plain_absolute(path: &Path) -> bool {
             .components()
             .skip(1)
             .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Accept a path below a drive root whose every name the host stores as written.
+#[cfg(windows)]
+fn plain_absolute(path: &Path) -> bool {
+    path.to_str().is_some_and(crate::settings::plain_absolute)
 }
 
 fn destination_allowed(into: &Path, home: &Path, runs_root: &Path) -> Result<(), LaneError> {
@@ -201,9 +239,45 @@ fn destination_allowed(into: &Path, home: &Path, runs_root: &Path) -> Result<(),
             ),
         ));
     }
+    #[cfg(windows)]
+    outside_by_identity(into, [homes_root, runs_root])?;
     Ok(())
 }
 
+/// Refuse a destination that is one of the roots or lies below one under another
+/// spelling. The host ignores case, so the comparison of the words does not suffice.
+#[cfg(windows)]
+fn outside_by_identity(into: &Path, roots: [&Path; 2]) -> Result<(), LaneError> {
+    let refusal = |path: &Path, reason: &str| {
+        LaneError::input(
+            "checkout-destination",
+            format!("{}: {reason}", path.display()),
+        )
+    };
+    let of = |path: &Path| match Dir::open_root_with(path, Access::Traverse) {
+        Ok(folder) => identity(folder.as_handle())
+            .map(Some)
+            .map_err(|error| refusal(path, &detail(&error))),
+        Err(DirError::NotFound) => Ok(None),
+        Err(error) => Err(refusal(path, &detail(&error))),
+    };
+    let roots = roots.map(of);
+    let mut known: Vec<FileIdentity> = Vec::new();
+    for root in roots {
+        known.extend(root?);
+    }
+    for above in into.ancestors().filter(|above| above.parent().is_some()) {
+        if of(above)?.is_some_and(|found| known.contains(&found)) {
+            return Err(refusal(
+                into,
+                "names the owner's temporary home root or the runs root, or a folder in one",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn checked_directory(fd: &OwnedFd, path: &Path, owner: u32) -> Result<(), LaneError> {
     let stat = fstat(fd).map_err(|error| {
         LaneError::input(
@@ -226,6 +300,22 @@ fn checked_directory(fd: &OwnedFd, path: &Path, owner: u32) -> Result<(), LaneEr
     Ok(())
 }
 
+/// Require a folder that only the owner, the host and its administrators can replace.
+#[cfg(windows)]
+fn checked_directory(fd: &HeldDir, path: &Path, owner: Account) -> Result<(), LaneError> {
+    verify_only_trusted_can_replace(fd.as_handle(), &trusted(owner)?)
+        .map_err(|error| destination(path, &error))
+}
+
+#[cfg(windows)]
+fn destination(path: &Path, error: &dyn std::error::Error) -> LaneError {
+    LaneError::input(
+        "checkout-destination",
+        format!("{}: {}", path.display(), detail(error)),
+    )
+}
+
+#[cfg(unix)]
 fn target_at(parent: &OwnedFd, into: &Path, owner: u32) -> Result<Option<OwnedFd>, LaneError> {
     let name = into.file_name().ok_or_else(|| {
         LaneError::input("checkout-destination", "destination basename is absent")
@@ -258,26 +348,52 @@ fn target_at(parent: &OwnedFd, into: &Path, owner: u32) -> Result<Option<OwnedFd
     Ok(opened)
 }
 
-pub(super) fn read_record(root: &OwnedFd, run: &str, owner: u32) -> Result<Value, LaneError> {
+/// Hold an existing destination, which must be empty.
+#[cfg(windows)]
+fn target_at(parent: &HeldDir, into: &Path, owner: Account) -> Result<Option<HeldDir>, LaneError> {
+    let name = into.file_name().ok_or_else(|| {
+        LaneError::input("checkout-destination", "destination basename is absent")
+    })?;
+    let target = match parent.open_dir(Path::new(name), Access::Write) {
+        Ok(target) => target,
+        Err(DirError::NotFound) => return Ok(None),
+        Err(error) => return Err(destination(into, &error)),
+    };
+    checked_directory(&target, into, owner)?;
+    if !target
+        .read_dir()
+        .map_err(|error| destination(into, &error))?
+        .is_empty()
+    {
+        return Err(LaneError::input(
+            "checkout-destination",
+            format!("{} is not empty", into.display()),
+        ));
+    }
+    Ok(Some(target))
+}
+
+pub(super) fn read_record(root: &HeldDir, run: &str, owner: Account) -> Result<Value, LaneError> {
     read_record_bound(root, run, owner).map(|(record, _)| record)
 }
 
 pub(super) fn read_record_bound(
-    root: &OwnedFd,
+    root: &HeldDir,
     run: &str,
-    owner: u32,
+    owner: Account,
 ) -> Result<(Value, String), LaneError> {
     read_record_bound_with(root, run, owner, false)
 }
 
 pub(super) fn read_record_bound_for_conversion(
-    root: &OwnedFd,
+    root: &HeldDir,
     run: &str,
-    owner: u32,
+    owner: Account,
 ) -> Result<(Value, String), LaneError> {
     read_record_bound_with(root, run, owner, true)
 }
 
+#[cfg(unix)]
 fn read_record_bound_with(
     root: &OwnedFd,
     run: &str,
@@ -312,12 +428,7 @@ fn read_record_bound_with(
         .take(MAX_RESERVATION_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| LaneError::input("checkout-record", error.to_string()))?;
-    let syntax = |error: serde_json::Error| LaneError::input("checkout-record", error.to_string());
-    let record = if conversion {
-        crate::placement::conversion_reservation_bytes(&bytes, syntax)?
-    } else {
-        crate::placement::reservation_bytes(&bytes, syntax)?
-    };
+    let record = parse_record(&bytes, conversion)?;
     if record["schema"] != 1 || record["worker_uid"].as_u64().is_none() {
         return Err(LaneError::input(
             "checkout-record",
@@ -329,6 +440,71 @@ fn read_record_bound_with(
     Ok((record, format!("{}:{}:{digest}", stat.st_dev, stat.st_ino)))
 }
 
+fn parse_record(bytes: &[u8], conversion: bool) -> Result<Value, LaneError> {
+    let syntax = |error: serde_json::Error| LaneError::input("checkout-record", error.to_string());
+    if conversion {
+        crate::placement::conversion_reservation_bytes(bytes, syntax)
+    } else {
+        crate::placement::reservation_bytes(bytes, syntax)
+    }
+}
+
+/// Read a run's record, whose access rule names the owner alone, and the identity of the
+/// file with the digest of its bytes.
+///
+/// A record holds no worker number here, so its host and the engine of its plan take the
+/// place of that check: a record of a container runtime describes a run of another host.
+#[cfg(windows)]
+fn read_record_bound_with(
+    root: &HeldDir,
+    run: &str,
+    owner: Account,
+    conversion: bool,
+) -> Result<(Value, String), LaneError> {
+    let refusal = |reason: String| LaneError::input("checkout-record", reason);
+    let name = format!(".reservation-{run}.json");
+    let file = root
+        .open_file(Path::new(&name), Access::Read)
+        .map_err(|error| refusal(format!("{name}: {}", detail(&error))))?;
+    let found = identity(file.as_handle()).map_err(|error| refusal(detail(&error)))?;
+    let limit = usize::try_from(MAX_RESERVATION_BYTES).unwrap_or(usize::MAX);
+    let bytes = crate::pinned::read_held(
+        file,
+        Path::new(&name),
+        &private_policy(owner, 0o600)?,
+        limit,
+    )
+    .map_err(|error| refusal(error.detail))?;
+    let record = parse_record(&bytes, conversion)?;
+    if record["schema"] != 1 {
+        return Err(refusal("reservation shape differs".into()));
+    }
+    if record["host"] != super::RECORD_HOST || record["plan"]["engine"] != "confined" {
+        return Err(refused("run record", "a run that this host confined"));
+    }
+    if record.get("door_pin_history").is_some() {
+        return Err(refused("run record", "a reader of door pin histories"));
+    }
+    let digest = crate::build::sha256_bytes(&bytes, Path::new(""))?;
+    Ok((record, format!("{found}:{digest}")))
+}
+
+/// Name the run's paths and hold its runs root.
+#[cfg(windows)]
+pub(super) fn open_run(
+    owner_home: &Path,
+    loop_name: &str,
+    run: &str,
+) -> Result<(Plan, PathBuf, HeldDir), LaneError> {
+    let (plan, settings) = crate::load_plan_for_record(owner_home, loop_name, run)?;
+    let root = settings
+        .runs_root
+        .ok_or_else(|| LaneError::input("runs-grant", "runs_root is absent"))?;
+    let held = home::pin_parent(&root, Account::Owner)?;
+    Ok((plan, root, held))
+}
+
+#[cfg(unix)]
 fn publication_failure(root: &OwnedFd, temporary: &str, step: &str, cause: &str) -> LaneError {
     #[cfg(test)]
     let forced = FAIL_UNLINK_ONCE.with(|fail| fail.replace(false));
@@ -350,6 +526,7 @@ fn publication_failure(root: &OwnedFd, temporary: &str, step: &str, cause: &str)
     }
 }
 
+#[cfg(unix)]
 pub(super) fn publish_record(
     root: &OwnedFd,
     run: &str,
@@ -435,6 +612,53 @@ pub(super) fn publish_record(
     )
     .sync_all()
     .map_err(|error| LaneError::operation("checkout-record", error.to_string()))
+}
+
+/// Replace a run's record as a whole by one that carries the owner's rule alone from its
+/// first moment. The replacement requests write-through; that is no proof of survival.
+#[cfg(windows)]
+pub(super) fn publish_record(
+    root: &HeldDir,
+    run: &str,
+    record: &Value,
+    token: &str,
+) -> Result<(), LaneError> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|error| LaneError::input("checkout-record", error.to_string()))?;
+    if bytes.len() as u64 > MAX_RESERVATION_BYTES {
+        return Err(LaneError::input(
+            "checkout-record",
+            "reservation exceeds reader bound",
+        ));
+    }
+    let sequence = NEXT_PUBLICATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = format!(
+        ".reservation-{run}-checkout-{}-{token}-{sequence}.tmp",
+        std::process::id()
+    );
+    let staged = OsStr::new(&temporary);
+    let policy = private_policy(Account::Owner, 0o600)?;
+    publish::stage(root, staged, &bytes, &policy).map_err(|error| {
+        LaneError::operation("checkout-record", format!("write: {}", detail(&error)))
+    })?;
+    let target = format!(".reservation-{run}.json");
+    crate::held::publish_waiting(root, staged, OsStr::new(&target), Existing::Replace)
+        .map(drop)
+        .map_err(|error| {
+            let cause = detail(&error);
+            match root.remove(staged, Kind::File) {
+                Ok(()) | Err(DirError::NotFound) => {
+                    LaneError::operation("checkout-record", format!("rename: {cause}"))
+                }
+                Err(error) => LaneError::operation(
+                    "checkout-record",
+                    format!(
+                        "temporary-residue={temporary} step=rename cleanup={}; {cause}",
+                        detail(&error)
+                    ),
+                ),
+            }
+        })
 }
 
 fn checkout_fields(record: &Value) -> Result<(Vec<Value>, u64, Vec<Value>, u64), LaneError> {
@@ -624,6 +848,7 @@ fn pending_fits(record: &Value) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn residue(parent: Option<&OwnedFd>, directory: &Path, owner: u32) -> (Option<bool>, bool, String) {
     let Some(parent) = parent else {
         return (None, false, "parent could not be pinned".into());
@@ -655,8 +880,36 @@ fn residue(parent: Option<&OwnedFd>, directory: &Path, owner: u32) -> (Option<bo
     }
 }
 
+/// Report whether the destination exists and is still a folder of the owner.
+#[cfg(windows)]
+fn residue(
+    parent: Option<&HeldDir>,
+    directory: &Path,
+    owner: Account,
+) -> (Option<bool>, bool, String) {
+    let Some(parent) = parent else {
+        return (None, false, "parent could not be pinned".into());
+    };
+    let Some(name) = directory.file_name() else {
+        return (None, false, "basename is absent".into());
+    };
+    match parent.open_dir(Path::new(name), Access::Traverse) {
+        Err(DirError::NotFound) => (Some(false), true, String::new()),
+        // An object of another type has the name.
+        Err(DirError::KindMismatch | DirError::LinkRefused(_)) => {
+            (Some(true), false, String::new())
+        }
+        Err(error) => (None, false, detail(&error)),
+        Ok(found) => (
+            Some(true),
+            checked_directory(&found, directory, owner).is_ok(),
+            String::new(),
+        ),
+    }
+}
+
 fn record_failure(
-    root: &OwnedFd,
+    root: &HeldDir,
     run: &str,
     record: &mut Value,
     token: &str,
@@ -751,7 +1004,7 @@ fn recover_pending(
     token: Option<&str>,
     reason: &str,
 ) -> Result<(), LaneError> {
-    let owner = Uid::effective().as_raw();
+    let owner = caller();
     let root_fd = home::pin_parent(root, owner)?;
     let _mailbox = lock_mailbox(root, run, owner)?;
     let mut record = read_record(&root_fd, run, owner)?;
@@ -767,9 +1020,9 @@ fn recover_pending(
         ));
     }
     let directory = PathBuf::from(marker["directory"].as_str().unwrap_or_default());
-    let parent = directory.parent().and_then(|path| {
-        home::verify_host_launch_root(Path::new("/"), owner_home, path, owner, 0).ok()
-    });
+    let parent = directory
+        .parent()
+        .and_then(|path| destination_parent(owner_home, path, owner).ok());
     let observed = residue(parent.as_ref(), &directory, owner);
     let error = LaneError::input("checkout-private", reason);
     let created = if marker["preexisting"] == true {
@@ -788,6 +1041,28 @@ fn recover_pending(
     )
 }
 
+/// Hold the parent of a destination.
+#[cfg(unix)]
+fn destination_parent(
+    owner_home: &Path,
+    path: &Path,
+    owner: Account,
+) -> Result<HeldDir, LaneError> {
+    home::verify_host_launch_root(Path::new("/"), owner_home, path, owner, 0)
+}
+
+/// Hold the parent of a destination, which only the owner, the host and its
+/// administrators can replace. The descent always begins at the drive root.
+#[cfg(windows)]
+fn destination_parent(
+    _owner_home: &Path,
+    path: &Path,
+    owner: Account,
+) -> Result<HeldDir, LaneError> {
+    home::pin_parent(path, owner)
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn bind_git(command: &mut Command, directory: &OwnedFd) -> Result<(), LaneError> {
     let raw = directory.as_raw_fd();
@@ -818,6 +1093,7 @@ fn bind_git(command: &mut Command, directory: &OwnedFd) -> Result<(), LaneError>
     crate::container_entry::configure(command, Path::new("/usr/bin/git"), &argv, &environment)
 }
 
+#[cfg(unix)]
 fn git(mut command: Command, directory: &OwnedFd, step: &str) -> Result<Vec<u8>, LaneError> {
     command
         .env_clear()
@@ -838,8 +1114,10 @@ fn git(mut command: Command, directory: &OwnedFd, step: &str) -> Result<Vec<u8>,
     Ok(output.stdout)
 }
 
+#[cfg(unix)]
 const PACK_STDERR_TAIL_BYTES: u64 = 4096;
 
+#[cfg(unix)]
 fn pack_stderr_tail(file: &File) -> String {
     let read = (|| -> std::io::Result<Vec<u8>> {
         let mut reader = file.try_clone()?;
@@ -868,6 +1146,7 @@ fn pack_stderr_tail(file: &File) -> String {
     }
 }
 
+#[cfg(unix)]
 fn pack_transfer_detail(
     cause: &str,
     source_status: Option<std::process::ExitStatus>,
@@ -887,6 +1166,7 @@ fn pack_transfer_detail(
     )
 }
 
+#[cfg(unix)]
 fn pack_transfer_cause(absent: Option<&str>, copied: &std::io::Result<u64>) -> String {
     absent.map_or_else(
         || {
@@ -899,6 +1179,7 @@ fn pack_transfer_cause(absent: Option<&str>, copied: &std::io::Result<u64>) -> S
     )
 }
 
+#[cfg(unix)]
 fn copy_pack_stream(
     source: &mut impl std::io::Read,
     receiver: &mut impl std::io::Write,
@@ -928,6 +1209,7 @@ fn copy_pack_stream(
     }
 }
 
+#[cfg(unix)]
 fn transfer_pack(mut pack: Command, mut index: Command) -> Result<(), LaneError> {
     let source_stderr = memfd_create("checkout-pack-stderr", MFdFlags::MFD_CLOEXEC)
         .map(File::from)
@@ -1029,6 +1311,405 @@ fn transfer_pack(mut pack: Command, mut index: Command) -> Result<(), LaneError>
     Err(LaneError::input("checkout-git", detail))
 }
 
+/// The first `git.exe` in the absolute folders of a search path. Its start checks who can
+/// replace it.
+#[cfg(windows)]
+fn git_program(search: &OsStr) -> Result<PathBuf, LaneError> {
+    std::env::split_paths(search)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("git.exe"))
+        .find(|program| program.is_file())
+        .ok_or_else(|| LaneError::input("checkout-git", "no folder of PATH holds git.exe"))
+}
+
+/// The folders in which git is searched.
+#[cfg(windows)]
+fn search_path() -> std::ffi::OsString {
+    #[cfg(test)]
+    if let Some(folder) = SEARCH.with_borrow(Clone::clone) {
+        return folder;
+    }
+    std::env::var_os("PATH").unwrap_or_default()
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static SEARCH: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Search git in one folder instead of those of `PATH` in this thread.
+#[cfg(all(test, windows))]
+pub(crate) fn search_git_in(folder: &Path) {
+    SEARCH.set(Some(folder.into()));
+}
+
+/// Let this thread start the host's own git, whoever can replace it, because tests cannot
+/// choose where the host keeps it. Nothing else of the start changes.
+#[cfg(all(test, windows))]
+pub(crate) fn use_host_git() {
+    crate::pinned::fixtures::accept_program(git_program(&search_path()).expect("host git"));
+}
+
+/// The environment of git: no settings of the host or the account, and no question.
+#[cfg(windows)]
+fn git_environment(objects: &[(&str, &str)]) -> Result<BTreeMap<String, String>, LaneError> {
+    use superloop_cli_common::platform::process::{system_directory, windows_directory};
+    let word = |folder: Result<PathBuf, _>| {
+        folder
+            .map_err(|error| LaneError::operation("checkout-git", detail(&error)))
+            .and_then(|folder| crate::pinned::path_word(&folder, "checkout-git"))
+    };
+    let (search, system) = (word(system_directory())?, word(windows_directory())?);
+    Ok([
+        ("GIT_CONFIG_GLOBAL", "NUL"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("PATH", search.as_str()),
+        ("SystemRoot", system.as_str()),
+    ]
+    .iter()
+    .chain(objects)
+    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+    .collect())
+}
+
+/// The arguments of git. A long path below the destination needs `core.longpaths`. Line
+/// ends come out as on Linux only with both other settings: without `core.eol`, a file
+/// that the tree's own attributes call text gets the line ends of this host.
+#[cfg(windows)]
+fn git_arguments(words: &[&str]) -> Vec<String> {
+    [
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+    ]
+    .iter()
+    .chain(words)
+    .map(|word| (*word).to_owned())
+    .collect()
+}
+
+/// Run git in the destination after checking who can replace the program.
+#[cfg(windows)]
+fn git(
+    target: &Path,
+    objects: &[(&str, &str)],
+    words: &[&str],
+    step: &str,
+) -> Result<String, LaneError> {
+    let program = git_program(&search_path())?;
+    build::run_checked(
+        &program,
+        git_arguments(words),
+        &git_environment(objects)?,
+        target,
+        300,
+        "checkout-git",
+    )
+    .map_err(|error| LaneError {
+        detail: format!(
+            "{step}: {}",
+            error.detail.chars().take(512).collect::<String>()
+        ),
+        ..error
+    })
+}
+
+/// Whether every line is empty, a comment, or a section or setting of a short list that
+/// names no other file, program or repository. A line in any other form counts as foreign,
+/// also where Git would accept it.
+#[cfg(windows)]
+fn plain_settings(text: &str) -> bool {
+    let blank = [' ', '\t'];
+    let mut accepted: &[&str] = &[];
+    text.lines().all(|line| {
+        let line = line.trim_matches(blank).to_ascii_lowercase();
+        match line.as_str() {
+            "[core]" => {
+                accepted = &[
+                    "repositoryformatversion",
+                    "filemode",
+                    "bare",
+                    "symlinks",
+                    "ignorecase",
+                    "logallrefupdates",
+                ];
+                true
+            }
+            "[user]" => {
+                accepted = &["name", "email"];
+                true
+            }
+            // A backslash can continue a value on the next line.
+            _ => {
+                line.is_empty()
+                    || line.starts_with(['#', ';'])
+                    || line.split_once('=').is_some_and(|(key, value)| {
+                        accepted.contains(&key.trim_end_matches(blank))
+                            && !value.contains(['\\', '"'])
+                    })
+            }
+        }
+    })
+}
+
+/// Refuse a bare repository whose settings could lead git elsewhere. While the returned
+/// file lives, nobody can write, replace or remove the checked settings.
+///
+/// Git follows an include while it reads the settings, whatever the call forbids, and the
+/// path of the include may name another machine.
+#[cfg(windows)]
+pub(super) fn require_plain_settings(bare: &HeldDir) -> Result<Option<std::fs::File>, LaneError> {
+    let refuse = |reason: String| LaneError::input("bare-settings", reason);
+    if !matches!(
+        bare.open_file(Path::new("config.worktree"), Access::Traverse),
+        Err(DirError::NotFound)
+    ) {
+        return Err(refuse("config.worktree is forbidden".into()));
+    }
+    let config = match bare.hold_file(Path::new("config")) {
+        Ok(config) => config,
+        // A new repository has no settings before its first call.
+        Err(DirError::NotFound) => return Ok(None),
+        Err(error) => return Err(refuse(format!("config: {}", detail(&error)))),
+    };
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(&config, 65_537), &mut text)
+        .map_err(|error| refuse(format!("config: {error}")))?;
+    if text.len() > 65_536 {
+        return Err(refuse("config exceeds bound".into()));
+    }
+    if !plain_settings(&text) {
+        return Err(refuse(
+            "config holds more than plain core and user settings".into(),
+        ));
+    }
+    Ok(Some(config))
+}
+
+/// Ask git about one bare repository and return its answer with any status.
+///
+/// The repository counts as safe for this one call whoever made its folders. A worker may
+/// have written its settings, so they are checked before every start and held until git has
+/// ended. A repository without settings has nothing to hold, so its first call belongs to
+/// a folder that no worker reaches. The working folder is that of the host's programs,
+/// because a start refuses one with a long path.
+#[cfg(windows)]
+pub(super) fn bare_git(
+    bare: &HeldDir,
+    objects: &[(&str, &str)],
+    words: &[&str],
+) -> Result<std::process::Output, LaneError> {
+    let _settings = require_plain_settings(bare)?;
+    let path = bare
+        .current_path()
+        .map_err(|error| LaneError::operation("bare-git", detail(&error)))?;
+    let path = crate::pinned::path_word(&path, "bare-git")?;
+    let safe = format!("safe.directory={}", path.replace('\\', "/"));
+    let place = format!("--git-dir={path}");
+    let environment = git_environment(
+        &[
+            &[("GIT_ALLOW_PROTOCOL", "none"), ("GIT_NO_LAZY_FETCH", "1")],
+            objects,
+        ]
+        .concat(),
+    )?;
+    let words = git_arguments(&[&["-c", &safe, "-c", "gc.auto=0", &place], words].concat());
+    let folder = PathBuf::from(&environment["PATH"]);
+    let program = git_program(&search_path())?;
+    let child = build::child(&program, words, &environment, &folder, 300, "bare-git");
+    let answer = build::run_child(&child, None)?;
+    Ok(std::process::Output {
+        status: answer.status,
+        stdout: answer.stdout,
+        stderr: answer.stderr,
+    })
+}
+
+/// Two listed paths that the host stores under one name, because it ignores case.
+///
+/// Upper case stands in for the host's own table; where the two differ, the check of the
+/// finished checkout finds the lost file.
+#[cfg(windows)]
+fn case_twin<'a>(paths: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for &path in paths {
+        let folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+        for name in folders.chain([path]) {
+            let first = *seen.entry(name.to_uppercase()).or_insert(name);
+            if first != name {
+                return Some((first, name));
+            }
+        }
+    }
+    None
+}
+
+/// Refuse a tree that this host cannot store as recorded.
+///
+/// Each row of `listing` is a mode, a space and a path, ended by a null character. Git
+/// writes a symbolic link as a text file, and reports a clean checkout, where the account
+/// may not create links; the tree does not say which of the host's two link types it means.
+#[cfg(windows)]
+fn storable_tree(listing: &str) -> Result<(), LaneError> {
+    let mut paths = Vec::new();
+    for row in listing.split_terminator('\0') {
+        let (mode, path) = row
+            .split_once(' ')
+            .ok_or_else(|| LaneError::input("checkout-git", "a listed path has no mode"))?;
+        if mode == "120000" {
+            return Err(refused(
+                &format!("checkout of the symbolic link {path:?}"),
+                "links that this host stores as recorded",
+            ));
+        }
+        paths.push(path);
+    }
+    case_twin(&paths).map_or(Ok(()), |(first, second)| {
+        Err(refused(
+            &format!("checkout of {first:?} and {second:?}"),
+            "a file system that tells upper case from lower case",
+        ))
+    })
+}
+
+/// Name the refusal of a tree whose list of paths exceeds the output limit of a child.
+#[cfg(windows)]
+fn listing_refusal(error: LaneError) -> LaneError {
+    if error.detail.ends_with("exceeded output limit") {
+        return refused(
+            "checkout of a tree with more than 2097152 bytes of modes and paths",
+            "a longer listing than a child process may return",
+        );
+    }
+    error
+}
+
+/// Fill the held destination from the preserved copy and check the result.
+///
+/// The tree is listed from the preserved copy first, so a refused one leaves the
+/// destination empty.
+///
+/// The pack goes through files of the destination's own repository instead of a stream
+/// between two programs; `verify-pack` then reads every object again, as `index-pack`
+/// does on Linux. The packing program writes its unfinished files into its own object
+/// directory, so that is the destination's, and the preserved copy only lends objects.
+#[cfg(windows)]
+fn clone_checkout(
+    bare: &HeldDir,
+    target: &HeldDir,
+    run: &str,
+    expected: &str,
+) -> Result<(), LaneError> {
+    clone_with(git, bare, target, run, expected)
+}
+
+/// Clone with a named way to run git, so that a test can use the host's own git.
+#[cfg(windows)]
+fn clone_with(
+    run_git: impl Fn(&Path, &[(&str, &str)], &[&str], &str) -> Result<String, LaneError>,
+    bare: &HeldDir,
+    target: &HeldDir,
+    run: &str,
+    expected: &str,
+) -> Result<(), LaneError> {
+    let place = |held: &HeldDir| -> Result<PathBuf, LaneError> {
+        held.current_path()
+            .map_err(|error| LaneError::operation("checkout-git", detail(&error)))
+    };
+    let target = place(target)?;
+    let word = |path: &Path| crate::pinned::path_word(path, "checkout-git");
+    let bare = place(bare)?;
+    let objects = target.join(".git").join("objects");
+    let lent = [
+        ("GIT_OBJECT_DIRECTORY", word(&objects)?),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            word(&bare.join("objects"))?,
+        ),
+    ];
+    let lent = lent.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let preserved = format!("--git-dir={}", word(&bare)?);
+    let into = word(&objects.join("pack").join("pack"))?;
+    let git = |words: &[&str], step: &str| run_git(&target, &[], words, step);
+    let words = [
+        "-c",
+        "safe.directory=*",
+        &preserved,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        "--format=%(objectmode) %(path)",
+        expected,
+    ];
+    storable_tree(&git(&words, "list recorded object").map_err(listing_refusal)?)?;
+    git(&["init", "-q"], "initialize external checkout")?;
+    let words = [
+        "-c",
+        "safe.directory=*",
+        &preserved,
+        "pack-objects",
+        "-q",
+        "--all",
+        &into,
+    ];
+    let pack = run_git(&target, &lent, &words, "pack preserved bare")?;
+    git(
+        &[
+            "verify-pack",
+            &format!(".git/objects/pack/pack-{}.idx", pack.trim()),
+        ],
+        "verify preserved pack",
+    )?;
+    for (key, value) in [
+        ("core.longpaths", "true"),
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("user.name", LANE_GIT_NAME),
+        ("user.email", LANE_GIT_EMAIL),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(&["config", "--local", key, value], "set lane identity")?;
+    }
+    git(
+        &["checkout", "-q", "-B", &format!("lane/{run}"), expected],
+        "check out recorded object",
+    )?;
+    if git(&["rev-parse", "HEAD"], "read checked-out object")?.trim() != expected {
+        return Err(LaneError::input(
+            "checkout-object",
+            "checked-out object differs from preserved ref",
+        ));
+    }
+    if git(&["symbolic-ref", "HEAD"], "read checked-out branch")?.trim()
+        != format!("refs/heads/lane/{run}")
+    {
+        return Err(LaneError::input(
+            "checkout-object",
+            "checkout is not on the lane branch",
+        ));
+    }
+    if !git(
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        "inspect checkout cleanliness",
+    )?
+    .is_empty()
+    {
+        return Err(LaneError::input(
+            "checkout-dirty",
+            "external checkout is not clean",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn clone_checkout(
     bare: &OwnedFd,
@@ -1116,6 +1797,7 @@ fn clone_checkout(
 ///
 /// # Errors
 /// Refuses an unsafe destination or private checkout failure.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn run(owner_home: &Path, request: &CheckoutRequest) -> Result<Value, LaneError> {
     let (plan, settings) =
@@ -1211,10 +1893,48 @@ pub fn run(owner_home: &Path, request: &CheckoutRequest) -> Result<Value, LaneEr
         .map_err(|error| LaneError::operation("checkout-private", error.to_string()))
 }
 
+/// Clone from one verified preserved copy in the calling process, which holds the runs
+/// root and the destination's parent. No second identity takes part.
+///
+/// # Errors
+/// Refuses an unsafe destination, and a run without a readable preserved checkpoint.
+#[cfg(windows)]
+pub fn run(owner_home: &Path, request: &CheckoutRequest) -> Result<Value, LaneError> {
+    let (plan, root, _held) = open_run(owner_home, &request.loop_name, &request.run)?;
+    let owner = caller();
+    destination_allowed(&request.into, &plan.home, &root)?;
+    let parent = request
+        .into
+        .parent()
+        .ok_or_else(|| LaneError::input("checkout-destination", "destination parent is absent"))?;
+    let parent = destination_parent(owner_home, parent, owner)?;
+    if !request.dry_run {
+        recover_pending(
+            owner_home,
+            &root,
+            &request.run,
+            None,
+            "interrupted checkout recovered by the next invocation",
+        )?;
+    }
+    target_at(&parent, &request.into, owner)?;
+    let invocation_token = if request.dry_run {
+        None
+    } else {
+        Some(random_token()?)
+    };
+    let request = CheckoutRequest {
+        invocation_token,
+        ..request.clone()
+    };
+    private_run_with_plan(&plan, &root, &request, owner)
+}
+
 /// Clone from one verified preserved bare while holding the mailbox lock.
 ///
 /// # Errors
 /// Refuses an unsafe destination, absent checkpoint, or changed preserved content.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub fn private_run(owner_home: &Path, request: &CheckoutRequest) -> Result<Value, LaneError> {
     if !Uid::effective().is_root() {
@@ -1232,22 +1952,176 @@ pub fn private_run(owner_home: &Path, request: &CheckoutRequest) -> Result<Value
     private_run_with_plan(&plan, root, request, Uid::effective().as_raw())
 }
 
+/// Lock the run's record; a dry run requires the lock file of an earlier writer.
+#[cfg(unix)]
+fn lock_record(
+    root: &Path,
+    request: &CheckoutRequest,
+    owner: Account,
+) -> Result<impl Sized + use<>, LaneError> {
+    if request.dry_run {
+        checkpoint::existing_checkpoint_lock(root, &request.run, owner, "letter", false)
+            .map_err(|error| LaneError::input("checkout-record", error.line()))
+    } else {
+        lock_mailbox(root, &request.run, owner)
+    }
+}
+
+/// Lock the run's record; a dry run requires the lock file of an earlier writer, so that
+/// the lock itself never creates one for it.
+#[cfg(windows)]
+fn lock_record(
+    root: &Path,
+    request: &CheckoutRequest,
+    owner: Account,
+) -> Result<impl Sized + use<>, LaneError> {
+    if request.dry_run {
+        let name = format!(".letter-{}.lock", request.run);
+        home::pin_parent(root, owner)?
+            .open_file(Path::new(&name), Access::Read)
+            .map_err(|error| {
+                LaneError::input("checkout-record", format!("{name}: {}", detail(&error)))
+            })?;
+    }
+    lock_mailbox(root, &request.run, owner)
+}
+
+/// Name the refused step, but keep the refusal of a property that the host lacks.
+pub(super) fn step_refusal(kind: &'static str, error: LaneError) -> LaneError {
+    if error.kind == "host-unsupported" {
+        return error;
+    }
+    LaneError::input(kind, error.line())
+}
+
+/// The complete checkpoints of a run in their order.
+pub(super) fn checkpoint_rows(record: &Value) -> Result<Vec<Value>, LaneError> {
+    checkpoint::checkpoint_fields(record).map(|(_, checkpoints, _)| checkpoints)
+}
+
+/// Open the preserved copy of one repository after comparing it with its recorded files.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preserved_copy(
+    run_dir: &HeldDir,
+    driver_dir: &Path,
+    index: u64,
+    files: &[Value],
+    repo: &str,
+    run: &str,
+    object: &str,
+    account: Account,
+) -> Result<(PathBuf, HeldDir), LaneError> {
+    checkpoint::verify_preserved_copy(
+        run_dir, driver_dir, index, files, repo, run, object, account,
+    )
+    .map(|verified| (verified.path, verified.fd))
+}
+
+/// Open the preserved copy of one repository after comparing it with its recorded files.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preserved_copy(
+    run_dir: &HeldDir,
+    driver_dir: &Path,
+    index: u64,
+    files: &[Value],
+    repo: &str,
+    run: &str,
+    object: &str,
+    account: Account,
+) -> Result<(PathBuf, HeldDir), LaneError> {
+    let owner = checkpoint::party(account)?;
+    checkpoint::verify_preserved_copy(run_dir, driver_dir, index, files, repo, run, object, owner)
+        .map(|verified| (verified.path, verified.fd))
+}
+
+/// A name part that tells one invocation from every other.
+#[cfg(unix)]
+pub(super) fn random_token() -> Result<String, LaneError> {
+    checkpoint::random_token()
+}
+
+/// A name part that tells one invocation from every other.
+#[cfg(windows)]
+pub(super) fn random_token() -> Result<String, LaneError> {
+    superloop_cli_common::platform::process::random_bytes::<16>()
+        .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)))
+        .map_err(|error| LaneError::operation("checkout-record", detail(&error)))
+}
+
+/// Make the destination for its owner alone.
+#[cfg(unix)]
+fn make_target(parent: &HeldDir, into: &Path, name: &std::ffi::OsStr) -> Result<(), LaneError> {
+    nix::sys::stat::mkdirat(parent, name, nix::sys::stat::Mode::S_IRWXU).map_err(|error| {
+        LaneError::input(
+            "checkout-destination",
+            format!("{}: {error}", into.display()),
+        )
+    })
+}
+
+/// Make the destination for its owner alone. Everything created in it later carries the
+/// same rule.
+#[cfg(windows)]
+fn make_target(parent: &HeldDir, into: &Path, name: &OsStr) -> Result<(), LaneError> {
+    let policy = private_policy(Account::Owner, 0o700)?.for_subtree();
+    create_dir_with(parent, name, &policy)
+        .and_then(|made| verify_exact(made.as_handle(), &policy))
+        .map_err(|error| destination(into, &error))
+}
+
+/// What tells the destination from every other directory of the host.
+#[cfg(unix)]
+fn target_identity(target: &HeldDir) -> Result<impl PartialEq + use<>, LaneError> {
+    fstat(target)
+        .map(|stat| (stat.st_dev, stat.st_ino))
+        .map_err(|error| LaneError::input("checkout-destination", error.to_string()))
+}
+
+/// What tells the destination from every other directory of the host.
+#[cfg(windows)]
+fn target_identity(target: &HeldDir) -> Result<impl PartialEq + use<>, LaneError> {
+    identity(target.as_handle())
+        .map_err(|error| LaneError::input("checkout-destination", detail(&error)))
+}
+
+#[cfg(unix)]
+fn reopened_target(parent: &HeldDir, name: &std::ffi::OsStr) -> Result<HeldDir, LaneError> {
+    openat2(
+        parent,
+        name,
+        OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )
+    .map_err(|error| LaneError::input("checkout-destination", error.to_string()))
+}
+
+/// Open the destination by its name once more. The held one excludes a rename, so only a
+/// defect of this program can make the two differ.
+#[cfg(windows)]
+fn reopened_target(parent: &HeldDir, name: &OsStr) -> Result<HeldDir, LaneError> {
+    parent
+        .open_dir(Path::new(name), Access::Read)
+        .map_err(|error| LaneError::input("checkout-destination", detail(&error)))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn private_run_with_plan(
     plan: &crate::plan::Plan,
     root: &Path,
     request: &CheckoutRequest,
-    owner: u32,
+    owner: Account,
 ) -> Result<Value, LaneError> {
     destination_allowed(&request.into, &plan.home, root)?;
-    let loop_uid = crate::plan::loop_uid(&plan.document)?;
+    #[cfg(unix)]
+    let account = crate::plan::loop_uid(&plan.document)?;
+    // No loop has an identity of its own here.
+    #[cfg(windows)]
+    let account = Account::Owner;
     let root_fd = home::pin_parent(root, owner)?;
-    let _mailbox = if request.dry_run {
-        checkpoint::existing_checkpoint_lock(root, &request.run, owner, "letter", false)
-            .map_err(|error| LaneError::input("checkout-record", error.line()))?
-    } else {
-        lock_mailbox(root, &request.run, owner)?
-    };
+    let _mailbox = lock_record(root, request, owner)?;
     let mut record = read_record(&root_fd, &request.run, owner)?;
     if record["loop"] != request.loop_name
         || record["run"] != request.run
@@ -1260,8 +2134,8 @@ pub(super) fn private_run_with_plan(
             "reservation is not this settled run",
         ));
     }
-    let (_, checkpoints, _) = checkpoint::checkpoint_fields(&record)
-        .map_err(|error| LaneError::input("checkout-checkpoint", error.line()))?;
+    let checkpoints =
+        checkpoint_rows(&record).map_err(|error| step_refusal("checkout-checkpoint", error))?;
     let checkpoint = checkpoints
         .last()
         .ok_or_else(|| LaneError::input("checkout-checkpoint", "complete checkpoint is absent"))?;
@@ -1287,8 +2161,8 @@ pub(super) fn private_run_with_plan(
     let files = checkpoint["files"]
         .as_array()
         .ok_or_else(|| LaneError::input("checkout-checkpoint", "checkpoint file list is absent"))?;
-    let run_fd = home::pin_loop_round(root, &plan.driver_dir, owner, loop_uid)?;
-    let verified = checkpoint::verify_preserved_copy(
+    let run_fd = home::pin_loop_round(root, &plan.driver_dir, owner, account)?;
+    let (preserved, bare_fd) = preserved_copy(
         &run_fd,
         &plan.driver_dir,
         index,
@@ -1296,9 +2170,9 @@ pub(super) fn private_run_with_plan(
         &request.repo,
         &request.run,
         object,
-        loop_uid,
+        account,
     )
-    .map_err(|error| LaneError::input("checkout-checkpoint", error.line()))?;
+    .map_err(|error| step_refusal("checkout-checkpoint", error))?;
     let (checkouts, omitted, attempts, next) = checkout_fields(&record)?;
     if pending(&record)?.is_some() {
         return Err(LaneError::input(
@@ -1329,7 +2203,7 @@ pub(super) fn private_run_with_plan(
     let existing = target_at(&parent, &request.into, owner)?;
     if request.dry_run {
         return Ok(
-            json!({"schema":1,"command":"checkout","loop":request.loop_name,"run":request.run,"repo":request.repo,"dry_run":true,"checkpoint_index":index,"object":object,"preserved_bare":verified.path,"directory":request.into,"directory_exists":existing.is_some()}),
+            json!({"schema":1,"command":"checkout","loop":request.loop_name,"run":request.run,"repo":request.repo,"dry_run":true,"checkpoint_index":index,"object":object,"preserved_bare":preserved,"directory":request.into,"directory_exists":existing.is_some()}),
         );
     }
     let name = request.into.file_name().ok_or_else(|| {
@@ -1362,34 +2236,17 @@ pub(super) fn private_run_with_plan(
         let target = if let Some(existing) = existing {
             existing
         } else {
-            nix::sys::stat::mkdirat(&parent, name, nix::sys::stat::Mode::S_IRWXU).map_err(
-                |error| {
-                    LaneError::input(
-                        "checkout-destination",
-                        format!("{}: {error}", request.into.display()),
-                    )
-                },
-            )?;
+            make_target(&parent, &request.into, name)?;
             created = true;
             target_at(&parent, &request.into, owner)?.ok_or_else(|| {
                 LaneError::input("checkout-destination", "created destination disappeared")
             })?
         };
-        let target_stat = fstat(&target)
-            .map_err(|error| LaneError::input("checkout-destination", error.to_string()))?;
-        clone_checkout(&verified.fd, &target, &request.run, object)?;
-        let reopened = openat2(
-            &parent,
-            name,
-            OpenHow::new()
-                .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-        )
-        .map_err(|error| LaneError::input("checkout-destination", error.to_string()))?;
+        let target_found = target_identity(&target)?;
+        clone_checkout(&bare_fd, &target, &request.run, object)?;
+        let reopened = reopened_target(&parent, name)?;
         checked_directory(&reopened, &request.into, owner)?;
-        let fresh_stat = fstat(&reopened)
-            .map_err(|error| LaneError::input("checkout-destination", error.to_string()))?;
-        if fresh_stat.st_dev != target_stat.st_dev || fresh_stat.st_ino != target_stat.st_ino {
+        if target_identity(&reopened)? != target_found {
             return Err(LaneError::input(
                 "checkout-destination",
                 "destination inode changed during clone",
@@ -1433,11 +2290,11 @@ pub(super) fn private_run_with_plan(
         return Err(error);
     }
     Ok(
-        json!({"schema":1,"command":"checkout","loop":request.loop_name,"run":request.run,"repo":request.repo,"dry_run":false,"checkpoint_index":index,"object":object,"preserved_bare":verified.path,"directory":request.into}),
+        json!({"schema":1,"command":"checkout","loop":request.loop_name,"run":request.run,"repo":request.repo,"dry_run":false,"checkpoint_index":index,"object":object,"preserved_bare":preserved,"directory":request.into}),
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{
         CheckoutRequest, clone_checkout, copy_pack_stream, destination_allowed, target_at,
@@ -2477,5 +3334,417 @@ os._exit(0)"
                 original
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+    use superloop_cli_common::platform::access::AccessPolicy;
+
+    use super::{
+        CheckoutRequest, case_twin, clone_with, destination_allowed, git, git_arguments,
+        git_environment, git_program, lock_record, publish_record, random_token, read_record,
+        read_record_bound, require_plain_settings, residue, search_path, target_at,
+    };
+    use crate::account::Account;
+    use crate::error::LaneError;
+    use crate::held::HeldDir;
+    use crate::pinned::fixtures::{
+        file, folder, junction, open_to_stranger, private, shared, system_program,
+    };
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn record() -> Value {
+        json!({"schema":1,"host":"windows","loop":"alpha","run":"r","rounds":[],"plan":{"engine":"confined"}})
+    }
+
+    /// ´test:unit:windows-checkout-target-must-be-absent-or-empty´
+    #[test]
+    fn windows_checkout_target_must_be_absent_or_empty() {
+        let fixture = tempfile::tempdir().expect("parent");
+        let parent = HeldDir::open_root(fixture.path()).expect("held parent");
+        let into = fixture.path().join("out");
+        let target = || target_at(&parent, &into, Account::Owner);
+        assert!(target().expect("absent target").is_none());
+        assert_eq!(
+            residue(Some(&parent), &into, Account::Owner),
+            (Some(false), true, String::new())
+        );
+
+        folder(fixture.path(), "out", &private().for_subtree());
+        assert!(target().expect("empty target").is_some());
+        file(&into, "present", &private(), b"kept");
+        let error = target().expect_err("filled target");
+        assert_eq!((error.status, error.kind), (2, "checkout-destination"));
+        assert!(error.detail.ends_with("is not empty"), "{error}");
+        assert_eq!(fs::read(into.join("present")).expect("kept file"), b"kept");
+
+        fs::remove_dir_all(&into).expect("remove target");
+        junction(&into, fixture.path());
+        assert_eq!(
+            target().expect_err("linked target").kind,
+            "checkout-destination"
+        );
+        let found = residue(Some(&parent), &into, Account::Owner);
+        assert_eq!((found.0, found.1), (Some(true), false));
+    }
+
+    /// ´test:unit:windows-checkout-destination-is-compared-by-identity´
+    #[test]
+    fn windows_checkout_destination_is_compared_by_identity() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixture.path();
+        let runs = folder(root, "runs", &private().for_subtree());
+        let homes = folder(root, "homes", &private().for_subtree());
+        folder(root, "outside", &private());
+        let allowed = |into: PathBuf| destination_allowed(&into, &homes.join("lane"), &runs);
+        allowed(root.join("outside").join("new")).expect("a place outside both roots");
+        // The host finds the same folder under another letter case.
+        for into in [
+            runs.join("new"),
+            root.join("RUNS"),
+            root.join("Runs").join("new"),
+            root.join("HOMES").join("lane").join("new"),
+        ] {
+            let error = allowed(into).expect_err("a place in a root");
+            assert_eq!((error.status, error.kind), (2, "checkout-destination"));
+        }
+    }
+
+    /// ´test:unit:windows-checkout-request-refuses-names-the-host-rewrites´
+    #[test]
+    fn windows_checkout_request_refuses_names_the_host_rewrites() {
+        let parse = |into: &str| {
+            CheckoutRequest::parse(
+                &["alpha", "r", "--repo", "tool", "--into", into].map(str::to_owned),
+            )
+            .map(|request| request.into)
+            .map_err(|error| (error.status, error.kind))
+        };
+        assert_eq!(parse(r"C:\work\out"), Ok(PathBuf::from(r"C:\work\out")));
+        for into in [
+            r"C:\work\..\out",
+            r"C:out",
+            r"\out",
+            r"out",
+            r"C:\work\out.",
+            r"C:\work\out ",
+            r"C:\work\out:stream",
+        ] {
+            assert_eq!(parse(into), Err((2, "checkout-usage")), "{into}");
+        }
+    }
+
+    /// ´test:unit:windows-run-record-needs-the-owners-rule-one-name-and-this-host´
+    #[test]
+    fn windows_run_record_needs_the_owners_rule_one_name_and_this_host() {
+        let attempt = |policy: &AccessPolicy, record: &Value, change: &dyn Fn(&Path)| {
+            let fixture = tempfile::tempdir().expect("runs root");
+            let bytes = serde_json::to_vec(record).expect("record bytes");
+            let path = file(fixture.path(), ".reservation-r.json", policy, &bytes);
+            change(&path);
+            let runs = HeldDir::open_root(fixture.path()).expect("held runs root");
+            read_record_bound(&runs, "r", Account::Owner)
+                .map_err(|error| (error.status, error.kind))
+        };
+        let nothing = |_: &Path| {};
+        attempt(&private(), &record(), &nothing).expect("the owner's record");
+        let refused = Err((2, "checkout-record"));
+        assert_eq!(attempt(&shared(), &record(), &nothing), refused);
+        assert_eq!(
+            attempt(&private(), &record(), &|path| open_to_stranger(path)),
+            refused
+        );
+        assert_eq!(
+            attempt(&private(), &record(), &|path| {
+                fs::hard_link(path, path.with_extension("second")).expect("second name");
+            }),
+            refused
+        );
+        let mut other = record();
+        other["schema"] = json!(2);
+        assert_eq!(attempt(&private(), &other, &nothing), refused);
+
+        let unsupported = Err((2, "host-unsupported"));
+        let mut container = record();
+        container["plan"] = json!({"runtime_argv":["podman"]});
+        assert_eq!(attempt(&private(), &container, &nothing), unsupported);
+        let mut elsewhere = record();
+        elsewhere.as_object_mut().expect("record").remove("host");
+        assert_eq!(attempt(&private(), &elsewhere, &nothing), unsupported);
+        let mut pinned = record();
+        pinned["door_pin_history"] = json!([]);
+        assert_eq!(attempt(&private(), &pinned, &nothing), unsupported);
+    }
+
+    /// ´test:unit:windows-run-record-is-replaced-as-a-whole´
+    #[test]
+    fn windows_run_record_is_replaced_as_a_whole() {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let runs = HeldDir::open_root(fixture.path()).expect("held runs root");
+        publish_record(&runs, "r", &record(), TOKEN).expect("first record");
+        let mut second = record();
+        second["phase"] = json!("settled");
+        publish_record(&runs, "r", &second, TOKEN).expect("second record");
+        assert_eq!(
+            read_record(&runs, "r", Account::Owner).expect("record"),
+            second
+        );
+        assert_eq!(fs::read_dir(fixture.path()).expect("listing").count(), 1);
+
+        // A folder under the record's name is not replaced, and nothing is left beside it.
+        folder(fixture.path(), ".reservation-s.json", &private());
+        let error = publish_record(&runs, "s", &record(), TOKEN).expect_err("occupied name");
+        assert_eq!(error.kind, "checkout-record");
+        assert_eq!(fs::read_dir(fixture.path()).expect("listing").count(), 2);
+
+        let token = random_token().expect("token");
+        assert_eq!(token.len(), 32);
+        assert_ne!(token, random_token().expect("another token"));
+    }
+
+    /// ´test:unit:windows-paths-that-differ-in-case-alone-are-found´
+    #[test]
+    fn windows_paths_that_differ_in_case_alone_are_found() {
+        assert_eq!(case_twin(&["a/one", "a/two", "B"]), None);
+        assert_eq!(case_twin(&["a/One", "a/one"]), Some(("a/One", "a/one")));
+        // Two folders merge although no file name repeats.
+        assert_eq!(case_twin(&["Docs/one", "docs/two"]), Some(("Docs", "docs")));
+    }
+
+    /// ´test:unit:windows-checkout-dry-run-creates-no-lock-file´
+    #[test]
+    fn windows_checkout_dry_run_creates_no_lock_file() {
+        let fixture = tempfile::tempdir().expect("runs root");
+        let request = CheckoutRequest {
+            loop_name: "alpha".into(),
+            run: "r".into(),
+            repo: "tool".into(),
+            into: PathBuf::from(r"C:\work\out"),
+            dry_run: true,
+            invocation_token: None,
+        };
+        let error = lock_record(fixture.path(), &request, Account::Owner)
+            .map(drop)
+            .expect_err("no earlier writer");
+        assert_eq!((error.status, error.kind), (2, "checkout-record"));
+        assert!(error.detail.starts_with(".letter-r.lock: "), "{error}");
+        assert_eq!(fs::read_dir(fixture.path()).expect("listing").count(), 0);
+    }
+
+    /// ´test:unit:windows-git-comes-from-an-absolute-search-folder´
+    #[test]
+    fn windows_git_comes_from_an_absolute_search_folder() {
+        let fixture = tempfile::tempdir().expect("programs");
+        let program = file(fixture.path(), "git.exe", &private(), b"");
+        let search =
+            std::env::join_paths([Path::new("tools"), fixture.path()]).expect("search path");
+        assert_eq!(git_program(&search).expect("program"), program);
+        fs::remove_file(program).expect("remove program");
+        let error = git_program(&search).expect_err("no program");
+        assert_eq!((error.status, error.kind), (2, "checkout-git"));
+    }
+
+    /// Run the host's git as the checkout does, but without the check of who can replace it.
+    fn host_git(
+        target: &Path,
+        objects: &[(&str, &str)],
+        words: &[&str],
+        step: &str,
+    ) -> Result<String, LaneError> {
+        let output = std::process::Command::new("git")
+            .args(git_arguments(words))
+            .env_clear()
+            .envs(git_environment(objects)?)
+            .current_dir(target)
+            .output()
+            .expect("git");
+        if !output.status.success() {
+            return Err(LaneError::input(
+                "checkout-git",
+                format!("{step}: {}", String::from_utf8_lossy(&output.stderr)),
+            ));
+        }
+        Ok(String::from_utf8(output.stdout).expect("git text"))
+    }
+
+    fn commit(source: &Path) -> String {
+        let git = |words: &[&str]| host_git(source, &[], words, "fixture").expect("fixture git");
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-q",
+            "-m",
+            "fixture",
+        ]);
+        git(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    fn cloned(root: &Path, into: &str, object: &str) -> Result<PathBuf, LaneError> {
+        let bare = HeldDir::open_root(&root.join("source").join(".git")).expect("held source");
+        let target = folder(root, into, &private().for_subtree());
+        let held = HeldDir::open_root(&target).expect("held target");
+        clone_with(host_git, &bare, &held, "r", object).map(|()| target)
+    }
+
+    /// ´test:unit:windows-bare-settings-stay-as-checked-while-they-are-held´
+    #[test]
+    fn windows_bare_settings_stay_as_checked_while_they_are_held() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let bare = HeldDir::open_root(fixture.path()).expect("held folder");
+        assert!(require_plain_settings(&bare).expect("new bare").is_none());
+        let config = file(
+            fixture.path(),
+            "config",
+            &private(),
+            b"[core]\n\tbare = true\n",
+        );
+        let held = require_plain_settings(&bare).expect("plain settings");
+        assert!(held.is_some());
+        let include = "[include]\n\tpath = other\n";
+        fs::write(&config, include).expect_err("change during the hold");
+        fs::remove_file(&config).expect_err("removal during the hold");
+        assert!(fs::read(&config).is_ok(), "git reads the settings");
+        drop(held);
+        fs::write(&config, include).expect("change after the hold");
+        let error = require_plain_settings(&bare).expect_err("include");
+        assert_eq!((error.status, error.kind), (2, "bare-settings"));
+    }
+
+    /// The first call lists the tree, so its refusal comes before any other step.
+    ///
+    /// ´test:unit:windows-checkout-names-a-tree-beyond-the-listing-limit´
+    #[test]
+    fn windows_checkout_names_a_tree_beyond_the_listing_limit() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let held = HeldDir::open_root(fixture.path()).expect("held folder");
+        let object = "0".repeat(40);
+        let error = clone_with(
+            |_, _, words, _| {
+                assert!(words.contains(&"ls-tree"), "{words:?}");
+                Err(LaneError::operation(
+                    "checkout-git",
+                    "git.exe exceeded output limit",
+                ))
+            },
+            &held,
+            &held,
+            "r",
+            &object,
+        )
+        .expect_err("a long listing");
+        assert_eq!((error.status, error.kind), (2, "host-unsupported"));
+    }
+
+    /// ´test:unit:windows-checkout-keeps-recorded-bytes-and-refuses-unstorable-trees´
+    #[test]
+    fn windows_checkout_keeps_recorded_bytes_and_refuses_unstorable_trees() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixture.path();
+        let source = folder(root, "source", &private().for_subtree());
+        let git = |words: &[&str]| host_git(&source, &[], words, "fixture").expect("fixture git");
+        git(&["init", "-q"]);
+        let deep = [
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100),
+            "text".into(),
+        ]
+        .iter()
+        .collect::<PathBuf>();
+        fs::create_dir_all(source.join(&deep).parent().expect("folder")).expect("deep folder");
+        fs::write(source.join(&deep), b"one\r\ntwo\n").expect("deep file");
+        let marked = source.join("marked");
+        fs::create_dir(&marked).expect("folder with attributes");
+        fs::write(marked.join(".gitattributes"), b"* text=auto\n").expect("attributes");
+        fs::write(marked.join("lines"), b"one\ntwo\n").expect("text file");
+        git(&["add", "-A"]);
+        let object = commit(&source);
+        let target = cloned(root, "long", &object).expect("checkout");
+        assert!(target.join(&deep).as_os_str().len() > 260);
+        assert_eq!(
+            fs::read(target.join(&deep)).expect("deep copy"),
+            b"one\r\ntwo\n"
+        );
+        assert_eq!(
+            fs::read(target.join("marked").join("lines")).expect("text copy"),
+            b"one\ntwo\n"
+        );
+        cloned(root, "other", &"0".repeat(40)).expect_err("an absent object");
+
+        fs::write(source.join("blob"), b"case").expect("content");
+        let blob = git(&["hash-object", "-w", "blob"]).trim().to_owned();
+        let record = |mode: &str, name: &str| {
+            let entry = format!("{mode},{blob},{name}");
+            git(&[
+                "-c",
+                "core.ignorecase=false",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &entry,
+            ]);
+        };
+        let refusal = |into: &str| {
+            let error = cloned(root, into, &commit(&source)).expect_err(into);
+            assert_eq!((error.status, error.kind), (2, "host-unsupported"));
+            let left = fs::read_dir(root.join(into)).expect("destination").count();
+            assert_eq!(left, 0, "{into}");
+            error.detail
+        };
+        record("100644", "Name");
+        record("100644", "name");
+        let detail = refusal("case");
+        assert!(detail.contains("\"Name\" and \"name\""), "{detail}");
+        record("120000", "pointer");
+        let detail = refusal("link");
+        assert!(detail.contains("symbolic link \"pointer\""), "{detail}");
+    }
+
+    /// ´test:unit:windows-checkout-starts-only-a-protected-git´
+    #[test]
+    fn windows_checkout_starts_only_a_protected_git() {
+        // The word of the refused start stays that of the program check.
+        let fixture = tempfile::tempdir().expect("programs");
+        let bytes = fs::read(system_program("whoami.exe")).expect("system program");
+        let program = file(fixture.path(), "git.exe", &private(), &bytes);
+        crate::pinned::owner_executable(&program, Account::Owner).expect("the owner's program");
+        open_to_stranger(&program);
+        let error = crate::build::run_checked(
+            &program,
+            Vec::new(),
+            &git_environment(&[]).expect("environment"),
+            fixture.path(),
+            30,
+            "checkout-git",
+        )
+        .expect_err("a program that others replace");
+        assert_eq!((error.status, error.kind), (2, "owner-program"));
+    }
+
+    /// A host without a git below its program folder has nothing to show here.
+    ///
+    /// ´test:unit:windows-checkout-starts-the-git-of-the-program-folder´
+    #[test]
+    fn windows_checkout_starts_the_git_of_the_program_folder() {
+        let programs = superloop_cli_common::platform::process::program_files_directory()
+            .expect("program folder");
+        let Ok(program) = git_program(&search_path()) else {
+            return;
+        };
+        if !program.starts_with(&programs) {
+            return;
+        }
+        let fixture = tempfile::tempdir().expect("folder");
+        let version = git(fixture.path(), &[], &["--version"], "version").expect("installed git");
+        assert!(version.starts_with("git version "), "{version}");
     }
 }

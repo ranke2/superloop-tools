@@ -61,3 +61,17 @@
 |(`test:integration:suspend-divergence-threshold-is-strict`)|Timing|The suspend divergence threshold is strict.|
 |(`test:integration:a-suspend-longer-than-the-stall-window-does-not-kill`)|Timing|A suspend longer than the stall window does not kill.|
 |(`test:integration:boxed-codex-starts-without-host-home-and-retains-pool-record`)|Subprocess|A boxed driver starts without CODEX_HOME, uses the runtime child environment, and consults HOME/.codex/lane-pool.json.|
+|(`test:integration:windows-codex-capacity-retry-continues-the-thread`)|Windows|A capacity retry resumes the thread with the saved prompt, and a failed second turn stays a failure.|
+|(`test:integration:windows-codex-capacity-retry-keeps-its-bounds`)|Windows|Capacity retries end with the fourth attempt, before they would spend the budget, and without a thread.|
+|(`test:integration:windows-codex-capacity-retry-keeps-the-resumed-step`)|Windows|A capacity retry stays in the resumed step and leaves the earlier attempts in the archive.|
+|(`test:integration:windows-codex-interrupted-capacity-retry-names-its-cause`)|Windows|A stop request, a lost clock and a failed preparation end a capacity retry under their own cause.|
+|(`test:integration:windows-codex-stop-after-the-last-capacity-attempt-keeps-the-bound`)|Windows|A stop request after the fourth capacity attempt keeps the spent bound as the recorded end.|
+|(`test:integration:windows-codex-boxed-capacity-retry-asks-the-helper-again`)|Windows|A boxed capacity retry hands the same prompt to the recorded helper, and an ended wall is not retried.|
+|(`test:integration:windows-codex-budget-expiry-leaves-the-step-running`)|Windows|Stalled and runaway are readings of a running step, the first reading past the budget stays, and a late failure stays a failure.|
+|(`test:integration:windows-codex-silence-is-explained-by-an-approved-run-only`)|Windows|Only an approved gateway run without a result credits a silent step.|
+|(`test:integration:windows-codex-stop-past-the-budget-keeps-a-finished-turn`)|Windows|A stop request ends the driver with its child, and a finished turn keeps its result and message.|
+|(`test:integration:windows-codex-resume-settles-the-step-of-a-killed-driver`)|Windows|A resume settles the step of a killed driver as crashed or from its terminal event.|
+|(`test:integration:windows-codex-resume-refuses-a-contradicting-run`)|Windows|A resume refuses another thread, a live holder, a used step name and missing evidence without a change.|
+|(`test:integration:windows-codex-resume-fills-a-missing-thread-record`)|Windows|A resume records the agreed thread, and an unwritable record stops nothing.|
+
+The rows of the area Timing run on Linux and Windows. Those of the area Subprocess run on Linux only, because their stand-in for Codex is a shell script and their signals and boundary sockets belong to that host. The area Windows covers the capacity retries, the budget readings, the recovery and the conflicting thread through the built driver, with a stand-in that the test program itself plays.

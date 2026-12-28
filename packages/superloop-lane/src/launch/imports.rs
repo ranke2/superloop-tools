@@ -1,6 +1,12 @@
 //! Keep the preserved checkpoint and checkout evidence that explains an import.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{LaneError, Path, Plan, Value, checkout, json, lock_mailbox_at, valid_run_name};
+use crate::account::{Account, caller};
+#[cfg(windows)]
+use crate::home;
 
 const MAX_IMPORTS: usize = 64;
 
@@ -11,6 +17,7 @@ pub struct MarkImportedRequest {
     pub object: String,
 }
 
+#[cfg(unix)]
 pub(crate) fn parse_private_argv(
     args: &[String],
 ) -> Result<(MarkImportedRequest, &Path), LaneError> {
@@ -49,6 +56,7 @@ pub(crate) fn parse_private_argv(
 /// # Errors
 ///
 /// Refuses an owner home that cannot be passed as a path word.
+#[cfg(unix)]
 pub fn private_import_argv(
     request: &MarkImportedRequest,
     owner_home: &Path,
@@ -116,7 +124,7 @@ pub(super) fn validated(record: &Value) -> Result<Vec<Value>, LaneError> {
         })?
         .as_array()
         .ok_or_else(|| LaneError::input("import-record", "imports key is malformed"))?;
-    let (_, checkpoints, _) = checkpoint::checkpoint_fields(record)?;
+    let checkpoints = checkout::checkpoint_rows(record)?;
     if imports.len() > MAX_IMPORTS {
         return Err(LaneError::input(
             "import-record",
@@ -182,6 +190,7 @@ pub(super) fn validated(record: &Value) -> Result<Vec<Value>, LaneError> {
 /// # Errors
 ///
 /// Refuses an unsafe root, failed private mark, or malformed private report.
+#[cfg(unix)]
 pub fn run(owner_home: &Path, request: &MarkImportedRequest) -> Result<Value, LaneError> {
     let (plan, settings) =
         crate::load_plan_for_record(owner_home, &request.loop_name, &request.run, (0, 0))?;
@@ -236,12 +245,23 @@ pub fn run(owner_home: &Path, request: &MarkImportedRequest) -> Result<Value, La
         .map_err(|error| LaneError::operation("import-private", error.to_string()))
 }
 
+/// Verify the preserved copy and publish one bounded import mark in the calling process.
+///
+/// # Errors
+///
+/// Refuses an unsafe root, a run of another host, a missing checkpoint, or a changed copy.
+#[cfg(windows)]
+pub fn run(owner_home: &Path, request: &MarkImportedRequest) -> Result<Value, LaneError> {
+    let (plan, root, _held) = checkout::open_run(owner_home, &request.loop_name, &request.run)?;
+    mark(&plan, &root, request, caller())
+}
+
 /// Verify the copied bare and publish one bounded import mark under the mailbox lock.
 ///
 /// # Errors
 ///
 /// Refuses a missing checkpoint, changed copy, or unexplainable checkout history.
-#[allow(clippy::too_many_lines)]
+#[cfg(unix)]
 pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<Value, LaneError> {
     if !Uid::effective().is_root() {
         return Err(LaneError::input(
@@ -255,11 +275,20 @@ pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<V
         .runs_root
         .as_deref()
         .ok_or_else(|| LaneError::input("import-grant", "runs_root is absent"))?;
-    let owner = Uid::effective().as_raw();
+    mark(&plan, root, request, caller())
+}
+
+#[allow(clippy::too_many_lines)]
+fn mark(
+    plan: &Plan,
+    root: &Path,
+    request: &MarkImportedRequest,
+    owner: Account,
+) -> Result<Value, LaneError> {
     let root_fd = home::pin_parent(root, owner)?;
     let _mailbox = lock_mailbox_at(&root_fd, &request.run, owner)?;
     let mut record = checkout::read_record(&root_fd, &request.run, owner)
-        .map_err(|error| LaneError::input("import-record", error.line()))?;
+        .map_err(|error| checkout::step_refusal("import-record", error))?;
     if record["loop"] != request.loop_name
         || record["run"] != request.run
         || record["plan"]["driver_dir"] != plan.driver_dir.display().to_string()
@@ -277,7 +306,7 @@ pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<V
         ));
     }
     let mut imports = validated(&record)?;
-    let (_, checkpoints, _) = checkpoint::checkpoint_fields(&record)?;
+    let checkpoints = checkout::checkpoint_rows(&record)?;
     let (checkpoint, bare) = checkpoints
         .iter()
         .rev()
@@ -328,12 +357,12 @@ pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<V
             "an omitted checkout might be needed to explain this import",
         ));
     }
-    let loop_uid = super::recorded_loop_uid(&record)?;
-    let run_fd = home::pin_loop_round_at(&root_fd, root, &plan.driver_dir, loop_uid)?;
+    let account = super::follow::round_account(&record)?;
+    let run_fd = home::pin_loop_round_at(&root_fd, root, &plan.driver_dir, account)?;
     let files = checkpoint["files"]
         .as_array()
         .ok_or_else(|| LaneError::input("import-record", "checkpoint file list is malformed"))?;
-    checkpoint::verify_preserved_copy(
+    checkout::preserved_copy(
         &run_fd,
         &plan.driver_dir,
         index,
@@ -341,7 +370,7 @@ pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<V
         repo,
         &request.run,
         &request.object,
-        loop_uid,
+        account,
     )?;
     let instant = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -349,7 +378,7 @@ pub fn private_run(owner_home: &Path, request: &MarkImportedRequest) -> Result<V
         .as_nanos();
     imports.push(json!({"checkpoint_index":index,"repo":repo,"object":request.object,"instant_unix_ns":instant}));
     record["imports"] = json!(imports);
-    let token = checkpoint::random_token()?;
+    let token = checkout::random_token()?;
     checkout::publish_record(&root_fd, &request.run, &record, &token)
         .map_err(|error| LaneError::operation("import-record", error.line()))?;
     Ok(
@@ -377,5 +406,19 @@ mod tests {
         assert_eq!(absent.kind, "import-record");
         assert!(absent.detail.contains("imports"));
         assert!(absent.detail.contains("predates"));
+    }
+
+    /// ´test:unit:windows-import-request-takes-one-full-object-name´
+    #[cfg(windows)]
+    #[test]
+    fn windows_import_request_takes_one_full_object_name() {
+        let parse = |object: &str| {
+            MarkImportedRequest::parse(&["alpha", "r", "--object", object].map(str::to_owned))
+        };
+        parse(&"a".repeat(40)).expect("an object name");
+        for object in ["a".repeat(39), "A".repeat(40), "g".repeat(40)] {
+            let error = parse(&object).expect_err("no object name");
+            assert_eq!((error.status, error.kind), (2, "mark-imported-usage"));
+        }
     }
 }

@@ -1,6 +1,12 @@
 //! Vendor payloads share the image and installation lifecycle.
 
+#[cfg(unix)]
 use super::*;
+#[cfg(windows)]
+use super::{
+    LaneError, Path, PathBuf, Settings, Value, digest, exec_help_has_option,
+    image_program_from_report, json, validate_image_program,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vendor {
@@ -227,6 +233,7 @@ pub(super) fn validate_program(input: &ProgramInput, vendor: Vendor) -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) struct Prepared {
     pub vendors: Vec<Vendor>,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -236,6 +243,7 @@ pub(super) struct Prepared {
     pub checks: serde_json::Map<String, Value>,
 }
 
+#[cfg(unix)]
 impl Prepared {
     pub fn new(
         home: &Path,
@@ -440,6 +448,7 @@ impl Prepared {
     }
 }
 
+#[cfg(unix)]
 fn native_claude(bytes: &[u8]) -> Result<(), LaneError> {
     if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF\x02\x01\x01") {
         return Err(LaneError::input(
@@ -463,7 +472,7 @@ pub const CLAUDE_EXEC_OPTIONS: [&str; 10] = [
     "--help",
 ];
 
-fn claude_help(help: &str) -> Result<(), LaneError> {
+pub(super) fn claude_help(help: &str) -> Result<(), LaneError> {
     if help.len() > 65_536
         || CLAUDE_EXEC_OPTIONS
             .iter()
@@ -481,6 +490,7 @@ fn claude_help(help: &str) -> Result<(), LaneError> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn claude_probe_spec(
     request: &BuildRequest,
     home: &Path,
@@ -507,6 +517,7 @@ pub(super) fn claude_probe_spec(
     ))
 }
 
+#[cfg(unix)]
 pub(super) fn probe_claude(
     request: &BuildRequest,
     home: &Path,
