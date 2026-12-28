@@ -285,16 +285,17 @@ pub fn require_record(user_root: &Path, checked: Checked<'_>) -> Result<(), Refu
     let (windows, program) =
         recorded(&bytes).map_err(|_| Refusal::with_detail(Word::HostBuildUnchecked, UNREADABLE))?;
     let other = if windows != checked.windows {
-        "the exposure check passed on another Windows build or revision; run superloop-entry exposure LOOP again in an ordinary window"
+        "the exposure check passed on another Windows build or revision; the service strength is not offered"
     } else if program != checked.program {
-        "the exposure check passed with another installed program file; run superloop-entry exposure LOOP again in an ordinary window"
+        "the exposure check passed with another installed program file; the service strength is not offered"
     } else {
         return Ok(());
     };
     Err(Refusal::with_detail(Word::HostBuildUnchecked, other))
 }
 
-const UNREADABLE: &str = "the record of the exposure check is not readable; run superloop-entry exposure LOOP again in an ordinary window";
+const UNREADABLE: &str =
+    "the record of the exposure check is not readable; the service strength is not offered";
 
 /// Windows version and program digest of a record.
 fn recorded(bytes: &[u8]) -> Result<(String, String), Refusal> {

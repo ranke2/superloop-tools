@@ -1,6 +1,6 @@
 # Entry broker for loop homes · `guide:entry:entry-broker`
 
-`superloop-entry` starts a command for one loop on a Windows host, in an area that is closed while nobody has entered it (`lock`) or without a separation (`owner`). A third strength, `service`, is present in the code and is not offered: the program refuses to set it up and to enter by it (``test:unit:the-service-strength-is-refused-before-any-step``). The entry protects against accident and misdirection, not against a malicious entered process.
+`superloop-entry` starts a command for one loop on a Windows host, in an area that is closed while nobody has entered it and the last entry ended by itself (`lock`) or without a separation (`owner`). A third strength, `service`, is present in the code and is not offered: the program refuses to set it up and to enter by it (``test:unit:the-service-strength-is-refused-before-any-step``). The entry protects against accident and misdirection, not against a malicious entered process.
 
 An entered process keeps the account of its owner. The step itself is not controlled: any unconfined program of the owner may enter. In the `service` strength a system service would add one group mark per loop to the token of the process, and the private area would admit only that mark and the system.
 
@@ -28,7 +28,7 @@ An entered program can bring processes to life outside the kill unit: a packaged
 
 When one of them outlives its forced end, a program that ended with 0 is reported as `job-failed`, and every other value of the program is passed on. The wait takes up to ten seconds in the `lock` and `owner` strengths and five in `service`. The area is closed in either case. In `service` the stage looks more often than the service. When only the stage has seen the process that remains, `enter` returns the status 2 of `job-failed` without the word.
 
-The end of `enter` therefore does not prove that nobody works in the area any more. Whoever deletes, renames or releases something there afterwards must not rely on the exit value alone. The group mark of the `service` strength says nothing about the kill unit either: a measured process that the management service had started carried the mark and lay outside the innermost job of the program that asked for it.
+The end of `enter` therefore does not prove that nobody works in the area any more. Whoever deletes, renames or releases something there afterwards must not rely on the exit value alone. The group mark of the `service` strength says nothing about the kill unit either: on Windows 11 build 26300, with an account with an elevated half at the local console, a process that the management service starts for an entered program carries the mark and lies outside the innermost job of that program.
 
 A process that joins and leaves the unit between two looks is not seen and not awaited. The looks are 50 milliseconds apart, and half a second in the service. While the system counts more processes than it lists, the entry goes on waiting.
 
@@ -40,11 +40,11 @@ A process that joins and leaves the unit between two looks is not seen and not a
 
 ## Why the service strength is not offered · `sec:entry:service-limits`
 
-In the measuring run on Windows 11 build 26300, with an account with an elevated half at the local console, an entered program that connected to its own pipe by the network name of the host appeared there with active administrators and 19 further privileges. An ordinary program appeared with its own ordinary token. Whether the entered program can act with those rights was not measured. The points L2, L4, L10 and L11 of that run do not use this token and prove nothing about it.
+Measured on Windows 11 build 26300, with an account with an elevated half at the local console: an entered program that connects to its own pipe by the network name of the host appears there with active administrators and 19 further privileges. An ordinary program appears with its own ordinary token. Whether the entered program can act with those rights is unmeasured. The points L2, L4, L10 and L11 do not use this token and prove nothing about it.
 
 `setup`, `service`, `exposure`, and `enter` and `area create` with this strength therefore refuse with `host-unsupported`. The `lock` and `owner` strengths and everything that looks at a service of an earlier build or takes it away stay open (``test:unit:weaker-strengths-and-every-way-back-stay-open``). This holds for programs of this source. An earlier build with administrator rights can still set the service up and enter by it.
 
-The rest of this section and the next one describe the code as it was measured, not a service that can be set up. That run tolerated the four absent groups that the contract below names. `status` names the same limits in one sentence each.
+The rest of this section and the next one describe the measured code, not a service that can be set up. The measurement tolerates the four absent groups that the contract below names. `status` names the main limits in one sentence each.
 
 **Reach of the protection.**
 
@@ -64,15 +64,15 @@ The rest of this section and the next one describe the code as it was measured, 
 
 **Ways in and their end.**
 
-- An entry from an elevated window is refused. An ordinary window is the way in.
+- An entry from an elevated window is refused.
 - Only entries from the local console are measured. One from a remote session is refused when its token lacks the group of that session.
-- The caller of an account with an elevated half has the elevation type `Limited`, the entered process `Default`. Registering a task that the task scheduler would start with administrator rights was refused to the entered program. What happens when it asks the person for them is unmeasured. The exposure check asks neither; the measuring run asks the first as `L11`, and the second only with `--ask-elevation`. The exposure check does read whether the token has a linked elevated one that can act.
+- The caller of an account with an elevated half has the elevation type `Limited`, the entered process `Default`. Registering a task that the task scheduler would start with administrator rights is refused to the entered program, as measured on Windows 11 build 26300. What happens when it asks the person for them is unmeasured. The exposure check asks neither; the measuring run asks the first as `L11`, and the second only with `--ask-elevation`. The exposure check does read whether the token has a linked elevated one that can act.
 - Background processes that an entered program leaves behind end with it, except those outside the kill unit, which the section on the end of an entry names. A process of the management service keeps the group mark; whether one from an app package does is unmeasured. The mark says nothing about elevation, because the logon carries it before the service mirrors the token.
 - The maker of the host does not document the way of the logon. An update or a policy can end it, or weaken it, which nothing in the finished token would show. Every exposure check therefore holds only for the Windows version on which it ran and for the program file that was installed then. After an update a service that an earlier build set up starts again and admits only the entry of its exposure check. Some changes change neither version nor program file, and nothing asks for a new check then: another account, such as a local one in place of an online one, a changed security policy, or remote management that was turned on.
 
 ## Contract of the service strength · `sec:entry:service-contract`
 
-The service refuses by name whenever one of these obligations does not hold. A change that drops one of them changes the contract.
+This is the contract of the code behind a strength that is not offered. The service refuses by name whenever one of these obligations does not hold. A change that drops one of them changes the contract.
 
 - **Caller.** The service reads the token at the pipe and the token of the calling process, and both must name the same identity. It refuses a caller that is not enrolled, elevated, not at medium integrity, in an app container, restricted, forbidden to create processes, already entered, in session 0 or not signed in interactively.
 - **Server.** The caller sends its request only after the pipe object proves to belong to the system. The service never receives a token that it could act with.
@@ -107,11 +107,11 @@ With `--with-areas` the areas go first. When one cannot be deleted, the service 
 superloop-entry status [--json]
 ```
 
-`status` changes nothing and needs no administrator rights. It says that the `service` strength is not offered, whether the `lock` strength works, and the limits of each. `service: available` appears only when a service of an earlier build answers; this program does not enter through it. A further line says whether an exposure check passed on the running Windows version with the installed program file. With `--json` the fields `service` and `host_checked` carry both answers. Neither field allows an entry by the `service` strength.
+`status` changes nothing and needs no administrator rights. It says that the `service` strength is not offered, whether the `lock` strength works, and the limits of each. `service: available` appears only when a service of an earlier build answers, and the next line says that this program does not enter through it (``test:unit:status-names-the-untried-entry-and-the-checked-host``). A further line says whether an exposure check passed on the running Windows version with the installed program file. With `--json` the fields `service` and `host_checked` carry both answers. Neither field allows an entry by the `service` strength.
 
 ## Exposure check · `sec:entry:exposure-check`
 
-`exposure` refuses with `host-unsupported`. Its points are those of the measuring run, and this section describes the code behind them.
+`exposure` refuses with `host-unsupported`, so no command of this program gives a passed check. Its points are those of the measuring run, and this section describes the code behind them.
 
 The logon behind an entry is elevated before the service mirrors the token of the caller. The service compares the finished token, but not what the host gives a program that connects back to it. The check asks that question from an ordinary window, without administrator rights. It enters an existing loop with the installed program file, and that inner part writes one line per point with `no`, `yes` or `open` and the system value.
 
@@ -137,7 +137,7 @@ The record belongs to the owner. It protects against forgetting the check, not a
 
 Both programs refuse on other hosts with `host-unsupported`. The loop home package holds the entry there.
 
-`superloop-entry-measure` answers which assumptions of the service strength hold on one host. Its run creates a temporary system service, registers short-lived tasks, asks once for administrator consent and removes what it created. No test starts a run. One test, left out of ordinary runs because it creates a container profile, starts the program as the caller in an app container of `X3`, without a service.
+`superloop-entry-measure` answers which assumptions of the service strength hold on the host where it runs. Whatever it answers, `superloop-entry` refuses that strength. Its run creates a temporary system service, registers short-lived tasks and asks once for administrator consent. It removes what it created, except the report with its test value and the lines about a failed end that its service writes to the application event log. No test starts a run. One test, left out of ordinary runs because it creates a container profile, starts the program as the caller in an app container of `X3`, without a service.
 
 ## Measuring run · `sec:entry:measuring-run`
 
@@ -147,11 +147,11 @@ superloop-entry-measure value --file FILE
 superloop-entry-measure clean --expect SHA256
 ```
 
-On Windows 11 build 26300, with an account with an elevated half, the verdict is `not usable: L1`. A repetition with the same logon would answer nothing new.
+On Windows 11 build 26300, with an account with an elevated half at the local console, the verdict is `not usable: L1`. A repetition with the same logon answers nothing new.
 
 `run` and `clean` compare the program file with the expected digest before Windows asks for consent, and nobody can change the file until the elevated helper is connected. Another content is refused with `copy-mismatch`. The program file must lie alone in its folder, else `program-not-alone` refuses the start; the report belongs in another folder. These checks do not protect against a malicious program that already runs under the same account.
 
-A run is the rehearsal of the installed service. Its service has exactly the four privileges of the installed one, and a token that breaks any rule ends the run. The first line of the report is the verdict. A required step from `M1` to `X3` without its `yes` ends the run; a point L does not, and the verdict stays `not usable` all the same (``test:unit:only-a-required-step-before-the-points-ends-the-run``). A run counts as usable only when every required step is affirmed: the logon, the marks and the token (`M1` to `M3`), the start and the end of the tree (`M4a`, `M4d`), the area (`X2`), the wrong callers (`X3`) and these points:
+A run tries the code of the `service` strength in a service of its own. That service has exactly the four privileges that `setup` would give, does not start with the host, is not started again after a failure, starts only probes of the measuring program for an entry and ends with the program that leads the run. A token that breaks any rule ends the run. The first line of the report is the verdict. A required step from `M1` to `X3` without its `yes` ends the run; a point L does not, and the verdict stays `not usable` all the same (``test:unit:only-a-required-step-before-the-points-ends-the-run``). The verdict speaks of the measured assumptions and offers nothing. It is `usable` only when every required step is affirmed: the logon, the marks and the token (`M1` to `M3`), the start and the end of the tree (`M4a`, `M4d`), the area (`X2`), the wrong callers (`X3`) and these points:
 
 | Point | Question | Passed when |
 |---|---|---|

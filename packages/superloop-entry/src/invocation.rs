@@ -50,7 +50,7 @@ pub enum Invocation {
         /// Owner account when it is not the user of the token.
         owner: Option<String>,
     },
-    /// `exposure LOOP`, the check that admits entries on this Windows version.
+    /// `exposure LOOP`, the check of the service strength, which is not offered.
     Exposure {
         /// Loop to enter; its area exists.
         name: LoopName,
@@ -223,7 +223,7 @@ fn parse_enter(mut arguments: impl Iterator<Item = OsString>) -> Result<Invocati
     if helper.is_some() && strength != Strength::Service {
         return Err(Refusal::with_detail(
             Word::IdentityStrength,
-            "a helper requires the service strength",
+            "a helper requires the service strength, which is not offered",
         ));
     }
     Ok(Invocation::Enter {
@@ -311,7 +311,10 @@ fn strength(given: &mut Given) -> Result<Strength, Refusal> {
         .take("--strength")
         .map_or(Ok(Strength::Service), |text| {
             Strength::parse(&text).ok_or_else(|| {
-                Refusal::with_detail(Word::Usage, "the strength must be service, lock or owner")
+                Refusal::with_detail(
+                    Word::Usage,
+                    "the strength must be lock or owner; the service strength is not offered",
+                )
             })
         })
 }

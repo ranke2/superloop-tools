@@ -261,7 +261,7 @@ fn judge_version(
     }
     Err(Refusal::with_detail(
         Word::HostBuildUnchecked,
-        "setup did not release the running Windows version; run superloop-entry exposure LOOP in an ordinary window and, only after it passed, superloop-entry setup again",
+        "the running Windows version is not released; the service strength is not offered",
     ))
 }
 

@@ -33,9 +33,10 @@ pub(super) type Entered = Result<Result<u32, Refusal>, Refusal>;
 /// Send `request` to the attested service and wait for the end of the program and of
 /// every process that the service saw in its tree.
 ///
-/// The installed service is asked only on a Windows version on which the exposure check
-/// passed with the installed program file. This is the one place of that rule. A measuring service has another pipe and
-/// is asked without a record, because its run answers the same points.
+/// The main program refuses the service strength before this step. The installed service is
+/// asked only on a Windows version on which the exposure check passed with the installed
+/// program file, and this is the one place of that rule. A measuring service has another pipe
+/// and is asked without a record, because its run answers the same points.
 ///
 /// # Errors
 /// Returns `host-build-unchecked` before anything is sent, the refusal of the service,

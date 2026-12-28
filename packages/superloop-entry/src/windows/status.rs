@@ -18,7 +18,7 @@ const LIMITS: &[&str] = &[
     "lock: during an entry other programs of the owner can read the area, and a file they opened stays readable.",
     "lock: after a crash the area stays open until the next entry or sweep.",
     "lock: a file with a further name outside the area is not closed; it stays as readable as it is there.",
-    "service: not offered. An entered program appeared over the network name of the host with active administrators; whether it can act with those rights is unmeasured.",
+    "service: not offered. On Windows 11 build 26300, with an account with an elevated half at the local console, an entered program appears over the network name of the host with active administrators; whether it can act with those rights is unmeasured.",
     "service: a program of the owner may duplicate the token or the open files of an entered process, and that process may pass them on.",
     "service: a program that sets its own access rules, as ssh-keygen does, takes its files out of the protection; area check lists them, but only inside an entry and only afterwards.",
     "service: a private key with the inherited rule of the area is not usable for ssh-keygen, and ssh.exe is unmeasured; ssh and signing belong outside the entry.",
@@ -27,13 +27,13 @@ const LIMITS: &[&str] = &[
     "service: an entered program may fill its area and replace everything in it, so nothing that must bind the loop belongs there.",
     "service: some groups of the caller are absent or only refuse, so a program that needs INTERACTIVE or network access to a local pipe may fail.",
     "service: only entries from the local console are measured; one that lacks the group of a remote session is refused.",
-    "service: whether an entered program gets administrator rights by asking the person is unmeasured; registering a scheduled task with them was refused to it. The exposure check asks neither.",
-    "service: the maker of the host does not document the way of the logon; the exposure check holds for one Windows version and one installed program file, and a changed account, a changed security policy or remote management that was turned on needs a new one.",
+    "service: whether an entered program gets administrator rights by asking the person is unmeasured; on Windows 11 build 26300, with an account with an elevated half at the local console, registering a scheduled task with them is refused to it. The exposure check asks neither.",
+    "service: the maker of the host does not document the way of the logon; an exposure check holds for one Windows version and one installed program file, and it does not notice a changed account, a changed security policy or remote management that was turned on.",
     "service: a passed exposure check says nothing about ways that it does not try, such as remote management, the remote registry and the network address of the host.",
     "service: after a Windows update a service that an earlier build set up admits only the exposure check.",
     "service: a service that an earlier build set up does not read the record of the exposure check, so on the released Windows version a program that speaks to its pipe itself can enter without a passed check.",
     "service: a backup under the account of the owner does not reach the areas.",
-    "service: an entry from an elevated window is refused; an ordinary window is the way in.",
+    "service: an entry from an elevated window is refused.",
     "service: the limits of a job around the caller do not apply to the entered program.",
     "every strength: processes that the program leaves behind end with it, except those that the management service or an app package starts for it; the end of an entry does not prove that nobody works in the area.",
     "every strength: administrators and system services can read the area.",
@@ -84,7 +84,7 @@ impl Status {
             }
         };
         let answer = if self.service {
-            "the service answers; an entry is not tried\n"
+            "a service of an earlier build answers; this program does not enter through it\n"
         } else {
             ""
         };
@@ -192,7 +192,9 @@ mod tests {
             let lines: Vec<_> = text.lines().collect();
             assert_eq!(lines.contains(&"service: available"), service);
             assert_eq!(
-                lines.contains(&"the service answers; an entry is not tried"),
+                lines.contains(
+                    &"a service of an earlier build answers; this program does not enter through it"
+                ),
                 service
             );
             assert_eq!(

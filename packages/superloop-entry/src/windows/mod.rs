@@ -1,11 +1,14 @@
 //! System side of the entry broker. Every system call of the package lives here.
 
+// Setup, service, exposure check and caller side of the service strength are private to this
+// module, so that other code reaches them only through `dispatch`, which refuses that strength, or
+// through the measuring program.
 pub mod accounts;
 pub mod area;
-pub mod client;
+mod client;
 pub mod directory;
 pub mod dispatch;
-pub mod exposure;
+mod exposure;
 pub mod handle;
 pub mod held;
 pub mod job;
@@ -15,8 +18,8 @@ pub mod measure;
 pub mod pipe;
 pub mod program;
 pub mod security;
-pub mod service;
-pub mod setup;
+mod service;
+mod setup;
 pub mod sid;
 pub mod stage;
 pub mod start;

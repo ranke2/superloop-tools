@@ -82,7 +82,7 @@ pub fn check(name: LoopName) -> Result<u32, Refusal> {
         exposure::withdraw_record(&root)?;
         outcome = Err(Refusal::with_detail(
             Word::HostBuildUnchecked,
-            "the installed program file changed during the check or is not readable any more; run superloop-entry exposure LOOP again in an ordinary window",
+            "the installed program file changed during the check or is not readable any more; the service strength is not offered",
         ));
     }
     for point in &points {

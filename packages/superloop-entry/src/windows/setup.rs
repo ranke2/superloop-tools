@@ -1,8 +1,8 @@
-//! Installation and removal of the service, both with administrator rights.
+//! Installation of the service, which the main program refuses before it gets here, and
+//! its removal, both with administrator rights.
 //!
-//! From an ordinary window a command checks and holds its own program file, starts it
-//! again with administrator rights and shows what that part answers through a pipe. The
-//! window of the elevated part is hidden, so nothing is told there.
+//! From an ordinary window a command checks and holds its own program file, starts it again
+//! with administrator rights in a hidden window and shows what that part answers.
 
 use super::accounts;
 use super::area;
@@ -663,7 +663,7 @@ fn occupied(refusal: Refusal) -> Refusal {
         STATUS_SHARING_VIOLATION.cast_unsigned(),
     ];
     let detail = if refusal.os.is_some_and(|code| in_use.contains(&code)) {
-        "the installed program file is in use; end the program that holds it and repeat setup"
+        "the installed program file is in use; end the program that holds it"
     } else {
         "the installed program file could not be moved aside"
     };
