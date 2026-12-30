@@ -97,6 +97,9 @@ pattern = "docs/design/scope-floor-location-and-expansion.md"
 pattern = "docs/design/shared-library-publication.md"
 
 [[include.rows]]
+pattern = "docs/design/windows-loop-isolation.md"
+
+[[include.rows]]
 pattern = "docs/meson.build"
 
 [[include.rows]]

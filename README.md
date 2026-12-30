@@ -68,6 +68,8 @@ The host-worker launch design connects the session to the current durable driver
 
 The shared-library publication record describes a generated source distribution and its acceptance; it is not an implemented distribution (`rec:publictools:shared-library-publication-design`).
 
+The Windows loop isolation design runs each loop under its own non-service account and places a one-time machine-wide COM restriction on that account before it first starts; it is a conceptual plan, not an implemented feature (`rec:publictools:windows-loop-isolation`).
+
 The container CPU design proposes an estate-owned weighted slice, leaves out a toolbox that also hosts a desktop application, and records the creation and migration prerequisites (`rec:containercpu:desktop-yield`).
 
 The lasting contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
